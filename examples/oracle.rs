@@ -5,8 +5,10 @@ fn main() {
     let mut b = String::new();
     std::io::stdin().read_to_string(&mut b).unwrap();
     for s in b.split('\0') {
-        if std::env::args().any(|a| a == "--slop") {
-            let e = slopsql::check_script(s, slopsql::Dialect::Slop).1;
+        let args: Vec<String> = std::env::args().collect();
+        if args.len() > 1 {
+            let d = if args[1] == "--slop" { slopsql::Dialect::Slop } else { slopsql::Dialect::Ansi };
+            let e = slopsql::check_script(s, d).1;
             println!("{}", e.first().map_or("ok".into(), |e| format!("err {} {}", e.rule, e.message.replace('\n', " "))));
             continue;
         }

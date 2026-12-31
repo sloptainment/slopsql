@@ -125,14 +125,43 @@ pub fn check_script(sql: &str, dialect: Dialect) -> (Vec<Statement>, Vec<Error>)
                     p = end;
                     continue;
                 }
-                // report whichever grammar understood more of the statement
-                Err(f) if !e[0].rule && f.pos >= e[0].pos => e = vec![Error { pos: f.pos, message: f.message, rule: false, ansi_only: false }],
-                Err(_) => {}
+                Err(f) => match mixed(sql, p) {
+                    Ok(tree) => {
+                        let r: Vec<Error> = rules::check(sql, &tree).into_iter().filter(|e| !e.ansi_only).collect();
+                        let end = tree.end;
+                        if r.is_empty() { out.push(Statement { start: p, end, tree }) }
+                        errs.extend(r);
+                        p = end;
+                        continue;
+                    }
+                    // report whichever grammar understood more of the statement
+                    Err(m) => {
+                        let pg = Error { pos: f.pos, message: f.message, rule: false, ansi_only: false };
+                        if !e[0].rule && pg.pos >= e[0].pos { e = vec![pg] }
+                        if !e[0].rule && m.pos > e[0].pos { e = vec![m] }
+                    }
+                },
             }
         }
         p = end.unwrap_or_else(|| next_statement(sql, e[0].pos.max(p), &ctx));
         errs.extend(e);
     }
+}
+
+fn slop_ctx() -> Ctx {
+    let g = grammar::slop();
+    let banned = ["host parameter name", "host parameter specification", "embedded variable name", "embedded variable specification", "dynamic parameter specification"];
+    Ctx { banned: banned.iter().map(|n| g.ids[*n]).collect(), slop: true, ..Ctx::default() }
+}
+
+/// Parses one statement with ISO's grammar plus dialect/slopsql.bnf. The final `;` is optional.
+pub fn mixed(sql: &str, p: usize) -> Result<Tree, Error> {
+    let (g, ctx) = (grammar::slop(), slop_ctx());
+    let r = earley::parse(g, g.ids["direct SQL statement"], sql, p, &ctx, Stop::First).or_else(|f| {
+        if f.pos < sql.len() { return Err(f) }
+        earley::parse(g, g.ids["directly executable statement"], sql, p, &ctx, Stop::Full).map_err(|_| f)
+    });
+    r.map_err(|f| syntax_error(g, sql, &f, &ctx))
 }
 
 /// Offset just past the next `;` outside strings, quoted identifiers and comments.
@@ -201,10 +230,10 @@ pub fn line_col(s: &str, p: usize) -> (usize, usize) {
 
 impl Tree {
     pub fn is(&self, n: u32, name: &str) -> bool {
-        matches!(self.nodes[n as usize].kind, Kind::Nt(s) if grammar::token().name(s) == name)
+        matches!(self.nodes[n as usize].kind, Kind::Nt(s) if s == name)
     }
     pub fn name(&self, n: u32) -> &'static str {
-        match self.nodes[n as usize].kind { Kind::Nt(s) => grammar::token().name(s), Kind::Pg(s) => pg::name(s), Kind::Token => "" }
+        match self.nodes[n as usize].kind { Kind::Nt(s) => s, Kind::Pg(s) => pg::name(s), Kind::Token => "" }
     }
     pub fn text<'s>(&self, n: u32, sql: &'s str) -> &'s str {
         let x = &self.nodes[n as usize];

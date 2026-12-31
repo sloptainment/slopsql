@@ -22,6 +22,12 @@ fn keyword(w: &str) -> Option<u16> {
     KEYWORDS.binary_search_by(|k| k.0.cmp(w)).ok().map(|i| KEYWORDS[i].1)
 }
 
+/// Words PostgreSQL does not allow as a column or table name.
+pub fn is_reserved(w: &str) -> bool {
+    let w = w.to_ascii_lowercase();
+    KEYWORDS.binary_search_by(|k| k.0.cmp(&w)).is_ok_and(|i| KEYWORDS[i].3)
+}
+
 #[derive(Clone, Copy)]
 struct Tok { sym: u16, start: usize, end: usize }
 
@@ -209,6 +215,11 @@ fn next(s: &str, p: usize) -> Result<Tok, Fail> {
 trait FilterKw<'a> { fn filter_kw(self, k: &str) -> Result<&'a Tok, ()>; }
 impl<'a> FilterKw<'a> for Result<&'a Tok, &'a Fail> {
     fn filter_kw(self, k: &str) -> Result<&'a Tok, ()> { self.ok().filter(|t| t.sym == sym(k)).ok_or(()) }
+}
+
+/// End of an E'...' or $tag$...$tag$ string.
+pub fn string(s: &str, p: usize) -> Option<usize> {
+    lex(s, p).ok().filter(|t| t.start == p && t.sym == sym("SCONST")).map(|t| t.end)
 }
 
 // ---- LR driver ----

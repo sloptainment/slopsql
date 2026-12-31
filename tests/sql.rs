@@ -199,3 +199,22 @@ fn postgres_syntax() {
     // structural rules hold in both
     assert!(!slop("CREATE TABLE t (a INTEGER, a INTEGER);").is_empty());
 }
+
+/// Both syntaxes inside one statement.
+#[test]
+fn mixed_syntax() {
+    for q in [
+        "SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A+) DEFINE A AS A.x > 1) AS m WHERE m.id != 3 ORDER BY id LIMIT 5;",
+        "SELECT a::int, d.items[0].price FROM j AS d OFFSET 2 LIMIT 5;",
+        "SELECT TRIM(BOTH 'x' FROM a) COLLATE c, b::text FROM t FOR SYSTEM_TIME AS OF TIMESTAMP '2024-01-01 00:00:00' WHERE b ILIKE '%x%';",
+        "INSERT INTO t (a) SELECT x FROM u FOR SYSTEM_TIME AS OF CURRENT_TIMESTAMP ON CONFLICT (a) DO NOTHING RETURNING a;",
+        "SELECT LISTAGG(a, ',' ON OVERFLOW TRUNCATE WITH COUNT) WITHIN GROUP (ORDER BY a), value % 2 FROM t GROUP BY 2 LIMIT 1;",
+        "CREATE TABLE IF NOT EXISTS t (id serial PRIMARY KEY, tags text MULTISET, date date DEFAULT now() NOT NULL);",
+        "SELECT E'a\\n' || $$b$$ FROM t WHERE x MEMBER OF y LIMIT ALL;",
+        "SELECT * FROM (SELECT 1 AS n) WHERE (n) IS NOT NULL AND n SUBMULTISET OF n;",
+    ] { let e = slop(q); assert!(e.is_empty(), "{q}\n{e:?}"); assert!(!errs(q).is_empty(), "already ANSI: {q}") }
+    for q in [
+        "SELECT * FROM t MATCH_RECOGNIZE (PATTERN (A+) DEFINE A AS A.x > 1) LIMIT 5 5;", "SELECT a FROM t FOR SYSTEM_TIME AS OF LIMIT 5 5;",
+        "SELECT a MEMBER OF b !! c FROM t;",
+    ] { assert!(!slop(q).is_empty(), "{q}") }
+}

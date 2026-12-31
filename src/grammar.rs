@@ -51,6 +51,8 @@ pub struct Grammar {
     pub symbols: HashMap<u8, Vec<u32>>,   // everything else, by upper-cased first byte
     pub classes: Vec<(Class, u32)>,
     pub reserved: std::collections::HashSet<String>,
+    /// words that some production follows with `(`
+    pub called: std::collections::HashSet<String>,
     /// productions ISO defines only in prose and that have no scanner; they match nothing
     pub unscanned: Vec<Sym>,
     /// Part 15 rules of the form `<md-array value expression> [ ... ]`. A primary that starts
@@ -234,7 +236,59 @@ fn collect_words(e: &El, out: &mut std::collections::HashSet<String>) {
     e.kids.iter().for_each(|k| collect_words(k, out));
 }
 
-pub fn load(level: Level) -> Grammar {
+/// Reads the notation of dialect/slopsql.bnf into the same shape as ISO's XML.
+/// Returns (name, extends an ISO production, alternatives).
+fn read_bnf(src: &str) -> Vec<(String, bool, El)> {
+    let mut toks: Vec<String> = vec![];
+    for l in src.lines().filter(|l| !l.starts_with('#')) {
+        let mut r = l.trim_start();
+        while let Some(c) = r.chars().next() {
+            let n = match c {
+                '<' => r.find('>').unwrap() + 1,
+                '\'' => r[1..].find('\'').unwrap() + 2,
+                _ => r.find(char::is_whitespace).unwrap_or(r.len()),
+            };
+            // `x...` after a name or bracket
+            toks.push(r[..n].to_string());
+            r = r[n..].trim_start();
+        }
+    }
+    let toks: Vec<String> = toks.into_iter().flat_map(|t| match t.strip_suffix("...") { Some(h) if !h.is_empty() => vec![h.into(), "...".into()], _ => vec![t] }).collect();
+    fn alts(t: &[String], i: &mut usize) -> Vec<El> {
+        let (mut all, mut cur) = (vec![], El { tag: "alt".into(), ..El::default() });
+        while *i < t.len() {
+            let x = t[*i].as_str();
+            if x == "]" || x == "}" || t.get(*i + 1).is_some_and(|n| n == "+=" || n == "::=") { break }
+            *i += 1;
+            let el = |tag: &str| El { tag: tag.into(), ..El::default() };
+            match x {
+                "|" => { all.push(std::mem::replace(&mut cur, el("alt"))) }
+                "[" | "{" => {
+                    let kids = alts(t, i);
+                    *i += 1;
+                    cur.kids.push(El { kids, ..el(if x == "[" { "opt" } else { "group" }) });
+                }
+                "..." => cur.kids.push(el("repeat")),
+                _ if x.starts_with('<') => cur.kids.push(El { name: x[1..x.len() - 1].into(), ..el("BNF") }),
+                _ if x.starts_with('\'') => cur.kids.push(El { text: x[1..x.len() - 1].into(), ..el("terminalsymbol") }),
+                _ => cur.kids.push(El { text: x.into(), ..el("kw") }),
+            }
+        }
+        all.push(cur);
+        all
+    }
+    let (mut i, mut out) = (0, vec![]);
+    while i < toks.len() {
+        let name = toks[i][1..toks[i].len() - 1].to_string();
+        let add = toks[i + 1] == "+=";
+        i += 2;
+        let kids = alts(&toks, &mut i);
+        out.push((name, add, El { kids, ..El::default() }));
+    }
+    out
+}
+
+pub fn load(level: Level, dialect: Option<&str>) -> Grammar {
     let mut b = Build { level, terms: vec![], term_ids: HashMap::new(), names: vec![], ids: HashMap::new(), rules: vec![] };
     let mut reserved = Default::default();
     let mut prose = vec![];
@@ -248,6 +302,14 @@ pub fn load(level: Level) -> Grammar {
             if d.kids[0].kids.iter().all(|k| k.tag == "seeTheRules") { prose.push(lhs); continue }
             b.alts(lhs, &d.kids[0].kids);
         }
+    }
+    if let Some(src) = dialect {
+        for (name, add, d) in read_bnf(src) {
+            assert_eq!(b.ids.contains_key(&name) && b.rules.iter().any(|r| r.0 == b.ids[&name]), add, "<{name}>: `+=` is for ISO's productions, `::=` for new ones");
+            let lhs = b.nt(&name);
+            b.alts(lhs, &d.kids);
+        }
+        for (n, i) in &b.ids { assert!(prose.contains(i) || Class::of(n, level).is_some() || b.rules.iter().any(|r| r.0 == *i), "<{n}> is not defined") }
     }
     // Class-defined names get their single class rule even if never referenced.
     for name in Class::names(level) {
@@ -321,6 +383,12 @@ pub fn load(level: Level) -> Grammar {
         }
         if !ch { break }
     }
+    let mut called = std::collections::HashSet::new();
+    for r in &rules {
+        for w in r.rhs.windows(2) {
+            if let (true, Some(Term::Lit { text, .. })) = (w[1] >= nt0 && b.names[(w[1] - nt0) as usize] == "left paren", b.terms.get(w[0] as usize)) { called.insert(text.to_uppercase()); }
+        }
+    }
     let (mut words, mut symbols, mut classes) = (HashMap::<_, Vec<u32>>::new(), HashMap::<_, Vec<u32>>::new(), vec![]);
     for (i, t) in b.terms.iter().enumerate() {
         match t {
@@ -333,7 +401,7 @@ pub fn load(level: Level) -> Grammar {
     }
     Grammar {
         ids: b.ids.into_iter().map(|(k, v)| (k, v + nt0)).collect(),
-        terms: b.terms, names: b.names, rules, by_lhs, nullable, first, rule_first, words, symbols, classes, reserved, rank, cyclic, needs_bracket, slow,
+        terms: b.terms, names: b.names, rules, by_lhs, nullable, first, rule_first, words, symbols, classes, reserved, called, rank, cyclic, needs_bracket, slow,
         unscanned: prose.into_iter().map(|x| x + nt0).collect(),
     }
 }
@@ -348,9 +416,15 @@ impl Grammar {
 
 pub fn token() -> &'static Grammar {
     static G: std::sync::OnceLock<Grammar> = std::sync::OnceLock::new();
-    G.get_or_init(|| load(Level::Token))
+    G.get_or_init(|| load(Level::Token, None))
 }
 pub fn chars() -> &'static Grammar {
     static G: std::sync::OnceLock<Grammar> = std::sync::OnceLock::new();
-    G.get_or_init(|| load(Level::Char))
+    G.get_or_init(|| load(Level::Char, None))
+}
+
+/// ISO's grammar plus the additions in dialect/slopsql.bnf.
+pub fn slop() -> &'static Grammar {
+    static G: std::sync::OnceLock<Grammar> = std::sync::OnceLock::new();
+    G.get_or_init(|| load(Level::Token, Some(include_str!("../dialect/slopsql.bnf"))))
 }

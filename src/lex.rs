@@ -388,6 +388,23 @@ fn java(s: &str, p: usize, j: JavaPiece) -> Option<usize> {
     }
 }
 
+/// An identifier in the slopsql dialect: PostgreSQL's reserved words stay reserved, and an
+/// ANSI reserved word becomes usable unless it is written like one of ANSI's own functions.
+fn slop_word(s: &str, p: usize) -> Option<usize> {
+    let part = |c: char| c == '$' || is_part(c);
+    let mut it = s[p..].char_indices();
+    if !it.next().is_some_and(|(_, c)| c == '_' || is_start(c)) { return None }
+    let e = it.find(|x| !part(x.1)).map_or(s.len(), |x| p + x.0);
+    let w = s[p..e].to_uppercase();
+    if crate::pg::is_reserved(&w) { return None }
+    let g = grammar::token();
+    if g.reserved.contains(&w) {
+        let rest = &s[skip(s, e, &Ctx::default()).0..];
+        if rest.starts_with('\'') || (rest.starts_with('(') && g.called.contains(&w)) { return None }
+    }
+    Some(e)
+}
+
 fn scan(c: &Class, s: &str, p: usize, ctx: &Ctx) -> Option<usize> {
     use Class::*;
     let b = s.as_bytes()[p];
@@ -405,6 +422,7 @@ fn scan(c: &Class, s: &str, p: usize, ctx: &Ctx) -> Option<usize> {
     }
     match c {
         Word => word_end(s, p),
+        Ident if ctx.slop => slop_word(s, p),
         Ident => word_end(s, p).filter(|e| !grammar::token().reserved.contains(&s[p..*e].to_uppercase())),
         SqlLanguageIdent => word_end(s, p).filter(|e| s[p..*e].is_ascii() && !grammar::token().reserved.contains(&s[p..*e].to_uppercase())),
         Delimited => quoted(s, p, b'"').filter(|e| e - p > 2),
@@ -412,6 +430,7 @@ fn scan(c: &Class, s: &str, p: usize, ctx: &Ctx) -> Option<usize> {
             if !prefixed(s, p, b'U') || s.as_bytes().get(p + 1) != Some(&b'&') { return None }
             quoted(s, p + 2, b'"').filter(|e| e - p > 4).map(|e| uescape(s, e, ctx))
         }
+        Str if ctx.slop && matches!(b, b'e' | b'E' | b'$') => crate::pg::string(s, p),
         Str => { if b != b'\'' && b != b'_' { return None } string_run(s, introducer(s, p, ctx), ctx, |_| true) }
         NStr => { if !prefixed(s, p, b'N') { return None } string_run(s, p + 1, ctx, |_| true) }
         UStr => {

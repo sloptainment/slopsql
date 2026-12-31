@@ -10,6 +10,8 @@ pub struct Ctx {
     pub host: Option<Host>,
     pub json: bool,
     pub chars: bool,
+    /// PostgreSQL's lexical rules for identifiers and strings, on top of ISO's
+    pub slop: bool,
     /// nonterminals not allowed in this context (e.g. `?` in direct SQL)
     pub banned: HashSet<Sym>,
 }
@@ -49,8 +51,8 @@ pub enum Stop { Full, First, Longest }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
-    /// an ISO nonterminal
-    Nt(Sym),
+    /// a nonterminal of ISO's grammar or of dialect/slopsql.bnf
+    Nt(&'static str),
     /// a nonterminal of PostgreSQL's gram.y
     Pg(u16),
     Token,
@@ -62,21 +64,23 @@ pub struct Node { pub kind: Kind, pub start: usize, pub end: usize, pub kids: Ve
 /// Concrete syntax tree in an arena; node 0 is the root.
 pub struct Tree { pub nodes: Vec<Node>, pub end: usize }
 
-struct Chart<'a> { g: &'a Grammar, sets: BTreeMap<usize, State> }
+struct Chart { g: &'static Grammar, sets: BTreeMap<usize, State> }
 
-pub fn recognize_chars(g: &Grammar, start: Sym, s: &str) -> bool {
+pub fn recognize_chars(g: &'static Grammar, start: Sym, s: &str) -> bool {
     parse(g, start, s, 0, &Ctx { chars: true, ..Ctx::default() }, Stop::Full).is_ok()
 }
 
-pub fn parse(g: &Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop) -> Result<Tree, Fail> {
+pub fn parse(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop) -> Result<Tree, Fail> {
     // The fast pass accepts a subset, so its success is final. `Longest` needs every reading.
     if stop != Stop::Longest && !ctx.chars && !ctx.json {
-        if let Ok(t) = run(g, start, s, from, ctx, stop, true) { return Ok(t) }
+        let r = run(g, start, s, from, ctx, stop, true);
+        // the dialect grammar leaves those readings to ANSI statements
+        if r.is_ok() || ctx.slop { return r }
     }
     run(g, start, s, from, ctx, stop, false)
 }
 
-fn run(g: &Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop, fast: bool) -> Result<Tree, Fail> {
+fn run(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop, fast: bool) -> Result<Tree, Fail> {
     let nt0 = g.nt0();
     let mut c = Chart { g, sets: BTreeMap::new() };
     c.sets.insert(from, State::default());
@@ -184,7 +188,7 @@ fn push(g: &Grammar, st: &mut State, can: &Bits, it: Item) {
     if st.seen.insert((it.rule, it.dot as u32, it.origin as u64)) { st.items.push(it) }
 }
 
-impl Chart<'_> {
+impl Chart {
     fn tree(&self, end: usize, root: u32) -> Tree {
         let g = self.g;
         let lhs = |i: &Item| g.rules[i.rule as usize].lhs;
@@ -198,7 +202,7 @@ impl Chart<'_> {
         let root = best(end, root);
         let mut nodes = vec![];
         let first = &self.sets[&end].items[root as usize];
-        nodes.push(Node { kind: Kind::Nt(lhs(first)), start: first.origin, end, kids: vec![] });
+        nodes.push(Node { kind: Kind::Nt(g.name(lhs(first))), start: first.origin, end, kids: vec![] });
         let mut work = vec![(end, root, 0u32)];
         while let Some((mut e, mut i, node)) = work.pop() {
             let mut kids = vec![];
@@ -212,7 +216,7 @@ impl Chart<'_> {
                     Via::Done(k) => {
                         let k = best(e, k);
                         let ch = &self.sets[&e].items[k as usize];
-                        nodes.push(Node { kind: Kind::Nt(lhs(ch)), start: ch.origin, end: e, kids: vec![] });
+                        nodes.push(Node { kind: Kind::Nt(g.name(lhs(ch))), start: ch.origin, end: e, kids: vec![] });
                         kids.push(id);
                         work.push((e, k, id));
                     }
@@ -223,7 +227,7 @@ impl Chart<'_> {
             nodes[node as usize].kids = kids;
         }
         // splice out auxiliary nodes created by [ ], { } and ...
-        let aux = |n: &Node| matches!(n.kind, Kind::Nt(s) if g.name(s).is_empty());
+        let aux = |n: &Node| n.kind == Kind::Nt("");
         let mut out: Vec<Node> = vec![];
         let mut work = vec![(0u32, None::<u32>)];
         while let Some((n, parent)) = work.pop() {

@@ -23,6 +23,7 @@ fn main() {
     fs::write(Path::new(&dir).join("parts.rs"), out).unwrap();
 
     println!("cargo:rerun-if-changed=pg");
+    println!("cargo:rerun-if-changed=dialect");
     println!("cargo:rerun-if-changed=build");
     let g = lalr::read(&fs::read_to_string(Path::new(&root).join("pg/gram.y")).unwrap(), "toplevel_stmt");
     let t = lalr::build(&g);
@@ -40,10 +41,10 @@ fn main() {
         if let Some(r) = l.strip_prefix("PG_KEYWORD(") {
             let f: Vec<&str> = r.split(',').map(str::trim).collect();
             let sym = g.syms.iter().position(|s| s == f[1]).unwrap();
-            kw.push((f[0].trim_matches('"').to_string(), sym as u16, f[2] == "RESERVED_KEYWORD"));
+            kw.push((f[0].trim_matches('"').to_string(), sym as u16, matches!(f[2], "RESERVED_KEYWORD"), matches!(f[2], "RESERVED_KEYWORD" | "TYPE_FUNC_NAME_KEYWORD")));
         }
     }
     kw.sort();
-    o += &format!("pub static KEYWORDS: &[(&str, u16, bool)] = &{kw:?};\n");
+    o += &format!("pub static KEYWORDS: &[(&str, u16, bool, bool)] = &{kw:?};\n");
     fs::write(Path::new(&dir).join("pg.rs"), o).unwrap();
 }

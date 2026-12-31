@@ -36,11 +36,13 @@ let (statements, errors) = slopsql::check_script(sql, slopsql::Dialect::Slop);
 
 1. It is parsed as SQL:2023. If it parses, the Syntax Rules below are applied.
 2. If that fails, it is parsed as PostgreSQL.
-3. If both fail, you get the error from whichever grammar got further.
+3. If that fails too, it is parsed with both at once: ISO's grammar plus the additions in
+   [`dialect/slopsql.bnf`](dialect/slopsql.bnf). So `MATCH_RECOGNIZE (...) ... LIMIT 5` works.
+4. If nothing fits, you get the error from whichever grammar got furthest.
 
-So one script can mix `MATCH_RECOGNIZE` and `ON CONFLICT`, but one statement cannot: each
-statement has to be wholly valid in one of the two. Where the same text is legal in both,
-the ANSI reading wins (`FROM t LIMIT;` is a table aliased `LIMIT`).
+`dialect/slopsql.bnf` lists every PostgreSQL spelling that can be combined with ANSI in one
+statement. Where the same text is legal in both, the ANSI reading wins (`FROM t LIMIT;` is a
+table aliased `LIMIT`).
 
 "PostgreSQL syntax" means what its grammar accepts, not what the server supports. Checks the
 server makes later, or in C code ("multiple ORDER BY clauses not allowed"), are not made.

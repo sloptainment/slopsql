@@ -1,0 +1,182 @@
+# The slopsql dialect: PostgreSQL spellings added to SQL:2023, production by production.
+#
+#   <name> +=   adds alternatives to an ISO production
+#   <name> ::=  defines a new one
+#
+# ISO's own alternatives always come first, so text that both can read keeps its ANSI meaning.
+# Statements that are pure PostgreSQL do not need this file: pg/gram.y already covers them. This
+# is what lets both be used in the same statement, and what the engine executes.
+
+# ---- queries ----
+
+<query expression> +=
+    [ <with clause> ] <query expression body> [ <order by clause> ] <limit clause>
+<query primary> +=
+    <left paren> [ <with clause> ] <query expression body> [ <order by clause> ] <limit clause> <right paren>
+<limit clause> ::=
+    LIMIT <limit count> [ OFFSET <value expression> [ ROW | ROWS ] ]
+  | OFFSET <value expression> [ ROW | ROWS ] LIMIT <limit count>
+  | OFFSET <value expression> [ <fetch first clause> ]
+  | <fetch first clause> OFFSET <value expression> [ ROW | ROWS ]
+<limit count> ::=
+    <value expression>
+  | ALL
+<query specification> +=
+    SELECT [ <set quantifier> ] <select list>
+         [ <where clause> ] [ <group by clause> ] [ <having clause> ] [ <window clause> ]
+  | SELECT DISTINCT ON <left paren> <distinct on list> <right paren> <select list> <table expression>
+<distinct on list> ::=
+    <value expression> [ { <comma> <value expression> }... ]
+<ordinary grouping set> +=
+    <value expression>
+<table primary> +=
+    <derived table>
+  | <lateral derived table>
+  | <routine invocation> [ <correlation or recognition> ]
+<direct select statement: multiple rows> +=
+    <query expression> <locking clause>
+<locking clause> ::=
+    FOR { UPDATE | NO KEY UPDATE | SHARE | KEY SHARE } [ OF <table name> ] [ NOWAIT | SKIP LOCKED ]
+
+# ---- expressions ----
+
+<non-parenthesized value expression primary> +=
+    NULL
+  | <type cast>
+  | <typed literal>
+  | <pg function>
+  | <json operation>
+  | <array slice>
+<type cast> ::=
+    <value expression primary> <double colon> <data type>
+<typed literal> ::=
+    <regular identifier> <character string literal>
+<interval literal> +=
+    INTERVAL <character string literal>
+<array slice> ::=
+    <value expression primary> <left bracket> [ <value expression> ] <colon> [ <value expression> ] <right bracket>
+<json operation> ::=
+    <value expression primary> <json operator> <value expression primary>
+<json operator> ::=
+    '->' | '->>' | '#>' | '#>>'
+<term> +=
+    <term> '%' <factor>
+<factor> +=
+    [ <sign> ] <power>
+<power> ::=
+    <numeric primary> '^' <numeric primary>
+  | <power> '^' <numeric primary>
+<pg function> ::=
+    SUBSTRING <left paren> <value expression> <comma> <value expression> [ <comma> <value expression> ] <right paren>
+  | LEFT <left paren> <value expression> <comma> <value expression> <right paren>
+  | RIGHT <left paren> <value expression> <comma> <value expression> <right paren>
+  | LOG <left paren> <value expression> <right paren>
+<aggregate function> +=
+    <ordered aggregate> [ <filter clause> ]
+<ordered aggregate> ::=
+    <routine name> <left paren> [ <set quantifier> ] <value expression> [ { <comma> <value expression> }... ]
+         ORDER BY <sort specification list> <right paren>
+  | <routine name> <left paren> DISTINCT <value expression> [ { <comma> <value expression> }... ] <right paren>
+<extract field> +=
+    <identifier>
+
+# ---- predicates ----
+
+<comp op> +=
+    '!='
+<predicate> +=
+    <ilike predicate>
+  | <regular expression predicate>
+  | <containment predicate>
+  | <array comparison predicate>
+<ilike predicate> ::=
+    <row value predicand> [ NOT ] ILIKE <character pattern> [ ESCAPE <escape character> ]
+<regular expression predicate> ::=
+    <row value predicand> { '~' | '~*' | '!~' | '!~*' } <character value expression>
+<containment predicate> ::=
+    <row value predicand> { '@>' | '<@' | '&&' } <row value predicand>
+<array comparison predicate> ::=
+    <row value predicand> <comp op> <quantifier> <left paren> <value expression> <right paren>
+
+# ---- types ----
+
+<collection type> +=
+    <data type> <left bracket> [ <unsigned integer> ] <right bracket>
+<interval type> +=
+    INTERVAL
+
+# ---- data change ----
+
+<insert statement> +=
+    INSERT INTO <insertion target> [ AS <correlation name> ] <insert columns and source>
+         [ <on conflict clause> ] [ <returning clause> ]
+<on conflict clause> ::=
+    ON CONFLICT [ <conflict target> ] DO <conflict action>
+<conflict target> ::=
+    <left paren> <column name list> <right paren> [ <where clause> ]
+  | ON CONSTRAINT <constraint name>
+<conflict action> ::=
+    NOTHING
+  | UPDATE SET <set clause list> [ <where clause> ]
+<returning clause> ::=
+    RETURNING <select list>
+<update statement: searched> +=
+    [ <with clause> ] UPDATE <target table> [ [ AS ] <correlation name> ] SET <set clause list>
+         [ <from clause> ] [ WHERE <search condition> ] [ <returning clause> ]
+<delete statement: searched> +=
+    [ <with clause> ] DELETE FROM <target table> [ [ AS ] <correlation name> ]
+         [ USING <table reference list> ] [ WHERE <search condition> ] [ <returning clause> ]
+<truncate table statement> +=
+    TRUNCATE [ TABLE ] <target table> [ <drop behavior> ]
+
+# ---- schemas ----
+
+<table definition> +=
+    CREATE [ <table scope> | TEMP | TEMPORARY ] TABLE [ IF NOT EXISTS ] <table name> <table contents source>
+  | CREATE [ TEMP | TEMPORARY ] TABLE [ IF NOT EXISTS ] <table name> AS <query expression>
+<table element list> +=
+    <left paren> <right paren>
+<column definition> +=
+    <column name> <data type> <column option>...
+<column option> ::=
+    <column constraint definition>
+  | <default clause>
+  | <identity column specification>
+  | <generation clause> [ STORED | VIRTUAL ]
+  | <collate clause>
+  | NULL
+<default option> +=
+    <value expression>
+<view definition> +=
+    CREATE OR REPLACE [ RECURSIVE ] VIEW <table name> <view specification> AS <query expression>
+<drop table statement> +=
+    DROP TABLE [ IF EXISTS ] <table name> [ { <comma> <table name> }... ] [ <drop behavior> ]
+<drop view statement> +=
+    DROP VIEW [ IF EXISTS ] <table name> [ { <comma> <table name> }... ] [ <drop behavior> ]
+<drop schema statement> +=
+    DROP SCHEMA [ IF EXISTS ] <schema name> [ <drop behavior> ]
+<schema definition> +=
+    CREATE SCHEMA IF NOT EXISTS <schema name>
+<drop column definition> +=
+    DROP [ COLUMN ] [ IF EXISTS ] <column name> [ <drop behavior> ]
+<alter table action> +=
+    RENAME TO <identifier>
+  | RENAME [ COLUMN ] <column name> TO <identifier>
+<SQL schema statement> +=
+    <index definition>
+  | <drop index statement>
+<index definition> ::=
+    CREATE [ UNIQUE ] INDEX [ IF NOT EXISTS ] [ <qualified identifier> ] ON <table name>
+         [ USING <identifier> ] <left paren> <sort specification list> <right paren> [ <where clause> ]
+<drop index statement> ::=
+    DROP INDEX [ IF EXISTS ] <table name> [ <drop behavior> ]
+
+# ---- transactions ----
+
+<start transaction statement> +=
+    BEGIN [ WORK | TRANSACTION ] [ <transaction characteristics> ]
+<commit statement> +=
+    COMMIT TRANSACTION
+  | END [ WORK | TRANSACTION ]
+<rollback statement> +=
+    ROLLBACK TRANSACTION
