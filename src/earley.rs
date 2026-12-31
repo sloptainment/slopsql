@@ -1,0 +1,243 @@
+//! Earley recognizer with on-demand scanning, first-set pruning and back pointers.
+//! Accepts exactly the language of the grammar: any CFG, no precedence hacks.
+use crate::grammar::{Bits, Grammar, Sym};
+use crate::lex::{self, Host};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+#[derive(Clone, Default)]
+pub struct Ctx {
+    pub host: Option<Host>,
+    pub json: bool,
+    pub chars: bool,
+    /// nonterminals not allowed in this context (e.g. `?` in direct SQL)
+    pub banned: HashSet<Sym>,
+}
+
+#[derive(Default)]
+pub struct Fx(u64);
+impl Hasher for Fx {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, b: &[u8]) { for x in b { self.write_u64(*x as u64) } }
+    fn write_u32(&mut self, x: u32) { self.write_u64(x as u64) }
+    fn write_u64(&mut self, x: u64) { self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517cc1b727220a95) }
+}
+type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
+type Set<K> = HashSet<K, BuildHasherDefault<Fx>>;
+
+#[derive(Clone, Copy)]
+enum Via { Start, Null, Term(usize, usize), Done(u32) }
+
+#[derive(Clone, Copy)]
+struct Item { rule: u32, dot: u16, origin: usize, prev: (usize, u32), via: Via }
+
+#[derive(Default)]
+struct State {
+    items: Vec<Item>,
+    seen: Set<(u32, u32, u64)>,
+    waiting: Map<Sym, Vec<u32>>,
+    /// completed items by (nonterminal, origin): every alternative reading
+    done: Map<(Sym, u64), Vec<u32>>,
+    /// symbols after the dot that could not start here, for error messages
+    wanted: Vec<Sym>,
+}
+
+pub struct Fail { pub pos: usize, pub expected: Vec<Sym> }
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Stop { Full, First, Longest }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// an ISO nonterminal
+    Nt(Sym),
+    /// a nonterminal of PostgreSQL's gram.y
+    Pg(u16),
+    Token,
+}
+
+#[derive(Clone, Debug)]
+pub struct Node { pub kind: Kind, pub start: usize, pub end: usize, pub kids: Vec<u32> }
+
+/// Concrete syntax tree in an arena; node 0 is the root.
+pub struct Tree { pub nodes: Vec<Node>, pub end: usize }
+
+struct Chart<'a> { g: &'a Grammar, sets: BTreeMap<usize, State> }
+
+pub fn recognize_chars(g: &Grammar, start: Sym, s: &str) -> bool {
+    parse(g, start, s, 0, &Ctx { chars: true, ..Ctx::default() }, Stop::Full).is_ok()
+}
+
+pub fn parse(g: &Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop) -> Result<Tree, Fail> {
+    let nt0 = g.nt0();
+    let mut c = Chart { g, sets: BTreeMap::new() };
+    c.sets.insert(from, State::default());
+    let mut best: Option<(usize, u32)> = None;
+    let mut cur = from;
+    let mut last = (from, vec![start]);
+    let mut segment = (0, 0); // (next `;`, last `[` before it)
+    loop {
+        let mut st = c.sets.remove(&cur).unwrap();
+        let p = if ctx.chars { cur } else { lex::skip(s, cur, ctx).0 };
+        let (can, toks) = lex::matches(g, s, p, ctx);
+        if p >= segment.0 { segment = lex::bracket_ahead(s, p, ctx) }
+        let bracket = p < segment.1;
+        let mut predicted: Set<Sym> = Set::default();
+        let mut todo: Vec<Sym> = vec![];
+        if cur == from { todo.push(start) }
+        let mut i = 0;
+        let mut finished: Option<u32> = None;
+        loop {
+            while let Some(n) = todo.pop() {
+                if !predicted.insert(n) || ctx.banned.contains(&n) { continue }
+                for &r in &g.by_lhs[(n - nt0) as usize] {
+                    if g.rule_first[r as usize].hits(&can) && (bracket || !g.needs_bracket[r as usize]) {
+                        push(g, &mut st, &can, Item { rule: r, dot: 0, origin: cur, prev: (0, 0), via: Via::Start });
+                    }
+                }
+            }
+            if i >= st.items.len() { break }
+            let it = st.items[i];
+            let rule = &g.rules[it.rule as usize];
+            match rule.rhs.get(it.dot as usize) {
+                Some(&n) if n >= nt0 => {
+                    st.waiting.entry(n).or_default().push(i as u32);
+                    todo.push(n);
+                    if g.nullable[(n - nt0) as usize] {
+                        push(g, &mut st, &can, Item { dot: it.dot + 1, prev: (cur, i as u32), via: Via::Null, ..it });
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    if it.origin == from && rule.lhs == start && finished.is_none() { finished = Some(i as u32) }
+                    let same = st.done.entry((rule.lhs, it.origin as u64)).or_default();
+                    same.push(i as u32);
+                    if it.origin != cur && same.len() == 1 {
+                        let o = &c.sets[&it.origin];
+                        if let Some(w) = o.waiting.get(&rule.lhs) {
+                            for &j in w {
+                                let k = o.items[j as usize];
+                                push(g, &mut st, &can, Item { dot: k.dot + 1, prev: (it.origin, j), via: Via::Done(i as u32), ..k });
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        // scan
+        for (j, it) in st.items.iter().enumerate() {
+            let Some(&t) = g.rules[it.rule as usize].rhs.get(it.dot as usize) else { continue };
+            if t >= nt0 { continue }
+            for &(m, e) in &toks {
+                if m == t {
+                    // the completing set's lookahead is unknown until visited: defer pruning
+                    let n = c.sets.entry(e).or_default();
+                    let k = Item { dot: it.dot + 1, prev: (cur, j as u32), via: Via::Term(p, e), ..*it };
+                    if n.seen.insert((k.rule, k.dot as u32, k.origin as u64)) { n.items.push(k) }
+                }
+            }
+        }
+        // symbols that kernel items wanted here
+        if p >= last.0 {
+            let mut w = std::mem::take(&mut st.wanted);
+            for it in &st.items {
+                if it.dot > 0 {
+                    if let Some(&n) = g.rules[it.rule as usize].rhs.get(it.dot as usize) { w.push(n) }
+                }
+            }
+            if cur == from { w.push(start) }
+            w.sort_unstable();
+            w.dedup();
+            last = (p, w);
+        }
+        c.sets.insert(cur, st);
+        if let Some(f) = finished {
+            let ok = stop != Stop::Full || p == s.len();
+            if ok { best = Some((cur, f)); }
+            if ok && stop != Stop::Longest { break }
+        }
+        match c.sets.range(cur + 1..).next() { Some((&n, _)) => cur = n, None => break }
+    }
+    match best {
+        Some((e, i)) => Ok(c.tree(e, i)),
+        None => Err(Fail { pos: last.0, expected: last.1 }),
+    }
+}
+
+fn push(g: &Grammar, st: &mut State, can: &Bits, it: Item) {
+    let r = &g.rules[it.rule as usize];
+    // drop items whose next symbol cannot start with what is actually here
+    if let Some(&n) = r.rhs.get(it.dot as usize) {
+        let nt0 = g.nt0();
+        let live = if n < nt0 { can.get(n as usize) } else { g.nullable[(n - nt0) as usize] || g.first[(n - nt0) as usize].hits(can) };
+        if !live { if it.dot > 0 { st.wanted.push(n) } return }
+    }
+    if st.seen.insert((it.rule, it.dot as u32, it.origin as u64)) { st.items.push(it) }
+}
+
+impl Chart<'_> {
+    fn tree(&self, end: usize, root: u32) -> Tree {
+        let g = self.g;
+        let lhs = |i: &Item| g.rules[i.rule as usize].lhs;
+        let best = |e: usize, k: u32| -> u32 {
+            let it = &self.sets[&e].items[k as usize];
+            let n = lhs(it);
+            if g.cyclic[(n - g.nt0()) as usize] { return k }
+            let st = &self.sets[&e];
+            st.done.get(&(n, it.origin as u64)).and_then(|v| v.iter().copied().min_by_key(|i| g.rank[st.items[*i as usize].rule as usize])).unwrap_or(k)
+        };
+        let root = best(end, root);
+        let mut nodes = vec![];
+        let first = &self.sets[&end].items[root as usize];
+        nodes.push(Node { kind: Kind::Nt(lhs(first)), start: first.origin, end, kids: vec![] });
+        let mut work = vec![(end, root, 0u32)];
+        while let Some((mut e, mut i, node)) = work.pop() {
+            let mut kids = vec![];
+            loop {
+                let it = &self.sets[&e].items[i as usize];
+                let id = nodes.len() as u32;
+                match it.via {
+                    Via::Start => break,
+                    Via::Null => {}
+                    Via::Term(a, b) => { nodes.push(Node { kind: Kind::Token, start: a, end: b, kids: vec![] }); kids.push(id) }
+                    Via::Done(k) => {
+                        let k = best(e, k);
+                        let ch = &self.sets[&e].items[k as usize];
+                        nodes.push(Node { kind: Kind::Nt(lhs(ch)), start: ch.origin, end: e, kids: vec![] });
+                        kids.push(id);
+                        work.push((e, k, id));
+                    }
+                }
+                (e, i) = it.prev;
+            }
+            kids.reverse();
+            nodes[node as usize].kids = kids;
+        }
+        // splice out auxiliary nodes created by [ ], { } and ...
+        let aux = |n: &Node| matches!(n.kind, Kind::Nt(s) if g.name(s).is_empty());
+        let mut out: Vec<Node> = vec![];
+        let mut work = vec![(0u32, None::<u32>)];
+        while let Some((n, parent)) = work.pop() {
+            let id = out.len() as u32;
+            let src = &nodes[n as usize];
+            out.push(Node { kids: vec![], ..src.clone() });
+            if let Some(p) = parent { out[p as usize].kids.push(id) }
+            let mut stack: Vec<u32> = src.kids.iter().rev().copied().collect();
+            let mut flat = vec![];
+            while let Some(k) = stack.pop() {
+                if aux(&nodes[k as usize]) { stack.extend(nodes[k as usize].kids.iter().rev()) } else { flat.push(k) }
+            }
+            // reverse so that children pop, and hence attach, left to right
+            work.extend(flat.into_iter().rev().map(|k| (k, Some(id))));
+        }
+        // tighten starts past leading separators
+        for i in (0..out.len()).rev() {
+            if let (Some(&a), Some(&b)) = (out[i].kids.first(), out[i].kids.last()) {
+                out[i].start = out[a as usize].start;
+                out[i].end = out[b as usize].end;
+            }
+        }
+        Tree { nodes: out, end }
+    }
+}
