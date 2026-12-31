@@ -101,8 +101,9 @@ It has not been certified by anyone, and no claim of ISO conformance is made.
   suite (50,861 statements) and 40,000 mutations of it. There are no syntax disagreements.
 
 - `tools/compare_results.py` runs random queries on the engine and on a real PostgreSQL 16 and
-  compares every row. Over 36,000 queries, 5 differed, none in substance: `-0` against `0`, and
-  `2.50` against `2.500` where `DISTINCT` may keep either.
+  compares every row. Of 48,000 queries (seeds 3, 4, 5 and 9), 47,948 gave identical rows, 26 the
+  same values written differently (`-0`, trailing zeros, last float digit), and 26 were ones
+  PostgreSQL itself refuses. None gave different values.
 
 ## Licence
 

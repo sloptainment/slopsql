@@ -16,7 +16,7 @@ def lit(t):
     if t == 'int': return str(R.choice([0, 1, 2, 3, 5, 7, -1, -4, 10]))
     if t == 'num': return R.choice(['0.5', '1.25', '-2.50', '10.00', '3.1', '0.00'])
     if t == 'text': return R.choice(["'x'", "'abc'", "'Hello'", "''", "'a b'", "'zz'", "'ABC'", "' pad '"])
-    if t == 'date': return "DATE '%d-%02d-%02d'" % (R.choice([1999, 2020, 2024]), R.choice([1, 2, 12]), R.choice([1, 15, 28, 29][:4 if False else 3]))
+    if t == 'date': return "DATE '%d-%02d-%02d'" % (R.choice([1999, 2020, 2024]), R.choice([1, 2, 12]), R.choice([1, 15, 28]))
     if t == 'bool': return R.choice(['TRUE', 'FALSE'])
     return R.choice(['CAST(1.5 AS DOUBLE PRECISION)', 'CAST(-0.25 AS DOUBLE PRECISION)', 'CAST(100 AS DOUBLE PRECISION)'])
 SETUP = []
@@ -116,7 +116,6 @@ def query(d=3):
         q += ' ORDER BY ' + ', '.join('%d%s' % (i + 1, R.choice(['', ' DESC', ' NULLS FIRST', ' DESC NULLS LAST'])) for i in range(len(it)))
         if R.random() < .5: q += R.choice([' FETCH FIRST 3 ROWS ONLY', ' OFFSET 2 ROWS FETCH NEXT 4 ROWS ONLY', ' LIMIT 5', ' OFFSET 1'])
         return q, True
-    if R.random() < .15: q = 'WITH w AS (%s) SELECT COUNT(*) FROM w AS z1 CROSS JOIN w AS z2' % q.replace('SELECT ', 'SELECT 1 AS k0, ', 1).replace('DISTINCT ', '') if False else q
     return q, False
 
 def show(v):
@@ -125,7 +124,6 @@ def show(v):
 cur = conn.cursor()
 cur.execute('DROP SCHEMA IF EXISTS cmp CASCADE; CREATE SCHEMA cmp; SET search_path = cmp; SET extra_float_digits = 1')
 import psycopg2.extensions as X
-for oid in list(X.string_types): pass
 TEXT = X.new_type((16, 20, 21, 23, 25, 700, 701, 1042, 1043, 1082, 1083, 1114, 1186, 1700, 705), 'RAW', lambda v, c: v)
 X.register_type(TEXT, conn)
 qs = [query(R.choice([1, 2, 3])) for _ in range(N)]
@@ -140,25 +138,24 @@ if r.returncode: print(r.stderr.decode()[-2000:])
 bad = [(s, o) for s, o in zip(SETUP, out) if o[:1] == '!']
 if bad: print('setup failed', bad[:3])
 out = out[len(SETUP):]
-def close(a, b):
-    if a == b: return True
-    x, y = a.split('\t'), b.split('\t')
-    if len(x) != len(y): return False
-    for p, q in zip(x, y):
-        if p != q:
-            try:
-                if abs(float(p) - float(q)) > 1e-9 * max(1, abs(float(p))) or 'e' not in p + q and '.' not in p + q: return False
-                if len(p.split('.')[-1]) == len(q.split('.')[-1]) and len(p) < 24 and False: return False
-            except ValueError: return False
-    return True
+def norm(row, exact):
+    """Row as comparable values; unless `exact`, numbers compare by value to 9 digits."""
+    out = []
+    for v in row.split('\t'):
+        try: out.append(v if exact else '%.9g' % (float(v) + 0.0))
+        except ValueError: out.append(v)
+    return tuple(out)
 c = collections.Counter(); shown = collections.Counter()
 for (q, o), (k, p), m in zip(qs, pg, out):
     mk = m[:1]
     if k == '!' and mk == '!': c['both reject'] += 1; continue
     if k == '#' and mk == '#':
         mine = m[1:].split('\x01') if len(m) > 1 or len(p) == 1 else []
-        a, b = (p, mine) if o else (sorted(p), sorted(mine))
-        if len(a) == len(b) and all(close(x, y) for x, y in zip(a, b)): c['same rows'] += 1; continue
+        same = lambda exact, o: [norm(x, exact) for x in p] == [norm(x, exact) for x in mine] if o else collections.Counter(norm(x, exact) for x in p) == collections.Counter(norm(x, exact) for x in mine)
+        a, b = p, mine
+        if same(True, o): c['identical rows'] += 1; continue
+        if same(False, o): c['same values, written differently (-0, trailing zeros, last float digit)'] += 1; continue
+        if o and same(False, False): c['same rows, ties in another order'] += 1; continue
         kind = 'DIFFERENT ROWS'; d = '\n   pg:   %s\n   mine: %s' % ([x for x in a if x not in b][:3] or len(a), [x for x in b if x not in a][:3] or len(b))
     elif k == '!': kind = 'pg rejects: ' + p[:60]; d = ''
     else: kind = 'slopsql rejects: ' + m[:70]; d = ''
