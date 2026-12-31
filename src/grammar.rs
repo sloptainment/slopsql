@@ -57,6 +57,10 @@ pub struct Grammar {
     /// with a whole expression makes parsing quadratic, so they are only tried when a `[`
     /// really lies ahead. This cannot change which text is accepted.
     pub needs_bracket: Vec<bool>,
+    /// Alternatives the first, fast pass leaves out. Part 15 lets an unparenthesized array
+    /// expression stand wherever a value may, so `a AND b AND c` has quadratically many
+    /// readings. Nearly every statement parses without them; if not, the full grammar runs.
+    pub slow: Vec<bool>,
     /// tree preference among alternatives when text is ambiguous: lower wins
     pub rank: Vec<u32>,
     /// nonterminals that may derive themselves over the same text
@@ -300,6 +304,10 @@ pub fn load(level: Level) -> Grammar {
         let nm = |s: u32| if s >= nt0 { b.names[(s - nt0) as usize].as_str() } else { "" };
         r.rhs.len() > 1 && nm(r.rhs[0]) == "md-array value expression" && nm(r.rhs[1]) == "left bracket or trigraph"
     }).collect();
+    let slow = rules.iter().map(|r| {
+        let nm = |s: u32| if s >= nt0 { b.names[(s - nt0) as usize].as_str() } else { "" };
+        nm(r.lhs) == "collection value expression" && r.rhs.len() == 1 && nm(r.rhs[0]) == "md-array value expression"
+    }).collect();
     // Peel off nonterminals with no same-span successor; what remains can reach a cycle.
     let mut cyclic = vec![true; nn];
     loop {
@@ -325,7 +333,7 @@ pub fn load(level: Level) -> Grammar {
     }
     Grammar {
         ids: b.ids.into_iter().map(|(k, v)| (k, v + nt0)).collect(),
-        terms: b.terms, names: b.names, rules, by_lhs, nullable, first, rule_first, words, symbols, classes, reserved, rank, cyclic, needs_bracket,
+        terms: b.terms, names: b.names, rules, by_lhs, nullable, first, rule_first, words, symbols, classes, reserved, rank, cyclic, needs_bracket, slow,
         unscanned: prose.into_iter().map(|x| x + nt0).collect(),
     }
 }

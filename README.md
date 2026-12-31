@@ -70,9 +70,6 @@ It has not been certified by anyone, and no claim of ISO conformance is made.
 - `tools/compare_pg.py` compares against the real PostgreSQL 18 parser on its regression
   suite (50,861 statements) and 40,000 mutations of it. There are no syntax disagreements.
 
-Known slow case: one expression with thousands of `AND`s is quadratic (2,000 takes about 25 s),
-because Part 15's grammar for arrays is ambiguous there.
-
 ## Licence
 
 MIT, except `pg/`, which is from PostgreSQL under the [PostgreSQL Licence](pg/COPYRIGHT).

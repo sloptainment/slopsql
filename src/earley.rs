@@ -69,6 +69,14 @@ pub fn recognize_chars(g: &Grammar, start: Sym, s: &str) -> bool {
 }
 
 pub fn parse(g: &Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop) -> Result<Tree, Fail> {
+    // The fast pass accepts a subset, so its success is final. `Longest` needs every reading.
+    if stop != Stop::Longest && !ctx.chars && !ctx.json {
+        if let Ok(t) = run(g, start, s, from, ctx, stop, true) { return Ok(t) }
+    }
+    run(g, start, s, from, ctx, stop, false)
+}
+
+fn run(g: &Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop, fast: bool) -> Result<Tree, Fail> {
     let nt0 = g.nt0();
     let mut c = Chart { g, sets: BTreeMap::new() };
     c.sets.insert(from, State::default());
@@ -91,7 +99,7 @@ pub fn parse(g: &Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Sto
             while let Some(n) = todo.pop() {
                 if !predicted.insert(n) || ctx.banned.contains(&n) { continue }
                 for &r in &g.by_lhs[(n - nt0) as usize] {
-                    if g.rule_first[r as usize].hits(&can) && (bracket || !g.needs_bracket[r as usize]) {
+                    if g.rule_first[r as usize].hits(&can) && (bracket || !g.needs_bracket[r as usize]) && !(fast && g.slow[r as usize]) {
                         push(g, &mut st, &can, Item { rule: r, dot: 0, origin: cur, prev: (0, 0), via: Via::Start });
                     }
                 }
