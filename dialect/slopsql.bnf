@@ -53,6 +53,12 @@
     <value expression primary> <double colon> <data type>
 <typed literal> ::=
     <regular identifier> <character string literal>
+<date literal> +=
+    DATE <character string literal>
+<time literal> +=
+    TIME <character string literal>
+<timestamp literal> +=
+    TIMESTAMP <character string literal>
 <interval literal> +=
     INTERVAL <character string literal>
 <array slice> ::=
@@ -138,7 +144,7 @@
 
 <table definition> +=
     CREATE [ <table scope> | TEMP | TEMPORARY ] TABLE [ IF NOT EXISTS ] <table name> <table contents source>
-  | CREATE [ TEMP | TEMPORARY ] TABLE [ IF NOT EXISTS ] <table name> AS <query expression>
+  | CREATE [ TEMP | TEMPORARY ] TABLE [ IF NOT EXISTS ] <table name> AS <query expression> [ WITH [ NO ] DATA ]
 <table element list> +=
     <left paren> <right paren>
 <column definition> +=
@@ -164,6 +170,8 @@
     CREATE SCHEMA IF NOT EXISTS <schema name>
 <drop column definition> +=
     DROP [ COLUMN ] [ IF EXISTS ] <column name> [ <drop behavior> ]
+<alter column data type clause> +=
+    TYPE <data type>
 <alter table action> +=
     RENAME TO <identifier>
   | RENAME [ COLUMN ] <column name> TO <identifier>

@@ -2,8 +2,11 @@
 
 A SQL dialect: all of SQL:2023 (ISO/IEC 9075:2023, every part), plus PostgreSQL syntax.
 
-This is the front end only: a parser and validator in Rust with no dependencies. It tells
-you whether SQL is valid and gives you a syntax tree. It does not run queries.
+Written in Rust with no dependencies. It does three things:
+
+- **validates** SQL and gives you a syntax tree (all of the dialect);
+- **checks names and types** against your tables (most of it);
+- **runs** SQL in memory (the everyday part, listed below).
 
 Neither grammar was retyped by hand. The ANSI side runs ISO's own published BNF, and the
 PostgreSQL side is generated from PostgreSQL 18's `gram.y`.
@@ -20,6 +23,8 @@ cargo build --release
 ```sh
 slopsql check file.sql                 # SQL:2023 + PostgreSQL syntax
 slopsql check --strict file.sql        # SQL:2023 and nothing else
+slopsql check --catalog file.sql       # also check names and types against the file's own tables
+slopsql run file.sql                   # execute; with no file, a prompt
 slopsql tree file.sql                  # syntax tree (--full for every production)
 slopsql check --as prepared q.sql      # allows ? parameters
 slopsql check --as module m.sql        # SQL-client modules
@@ -30,7 +35,30 @@ slopsql check --as '<query expression>' q.sql   # any ISO nonterminal
 
 ```rust
 let (statements, errors) = slopsql::check_script(sql, slopsql::Dialect::Slop);
+
+let mut db = slopsql::engine::Engine::new();
+let results = db.execute("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1); TABLE t;")?;
 ```
+
+## The engine
+
+In memory only: nothing is saved, and there is no network server or concurrency.
+
+**Runs:** `SELECT` with every kind of join, `LATERAL`, grouping sets, window functions, set
+operations, correlated subqueries and recursive `WITH`; `INSERT` (with `ON CONFLICT`), `UPDATE`,
+`DELETE`, `MERGE` and `RETURNING`; tables, views, `ALTER TABLE`; primary, unique, foreign key,
+check and not-null constraints with cascades; identity and generated columns; transactions and
+savepoints. Types: integers, `NUMERIC` (38 digits), `REAL`, `DOUBLE PRECISION`, character types,
+`BOOLEAN`, `DATE`, `TIME`, `TIMESTAMP`, `INTERVAL`.
+
+**Does not run yet:** functions, procedures and triggers, JSON, XML, arrays, time zones,
+`MATCH_RECOGNIZE`, graph queries, system-versioned tables, regular expressions. These parse, and
+the engine answers `0A000 not supported` rather than guessing.
+
+Where ANSI and PostgreSQL disagree on meaning, ANSI wins: unquoted names fold to upper case,
+`1e3` is approximate, uniqueness is checked when the statement ends (so `SET id = id + 1` works),
+`GREATEST` with a NULL is NULL, `LIKE` has no escape character unless you give one, and a failed
+statement does not abort its transaction.
 
 ## How a statement is judged
 
@@ -58,7 +86,7 @@ is covered:
 - **Syntax Rules: partial.** Those that need no catalog and are public knowledge: duplicate
   names, column counts, one primary key, aggregates in `WHERE`, literal ranges, JSON paths,
   datetime templates, PSM labels and so on.
-- **Not covered:** anything needing table or type definitions, conformance flagging by feature,
+- **Not covered:** conformance flagging by feature,
   and the 2026 corrigenda (ISO has not updated the grammar files for them).
 
 It has not been certified by anyone, and no claim of ISO conformance is made.
@@ -71,6 +99,10 @@ It has not been certified by anyone, and no claim of ISO conformance is made.
   names over 66 columns). `tests/sql.rs` pins them.
 - `tools/compare_pg.py` compares against the real PostgreSQL 18 parser on its regression
   suite (50,861 statements) and 40,000 mutations of it. There are no syntax disagreements.
+
+- `tools/compare_results.py` runs random queries on the engine and on a real PostgreSQL 16 and
+  compares every row. Over 36,000 queries, 5 differed, none in substance: `-0` against `0`, and
+  `2.50` against `2.500` where `DISTINCT` may keep either.
 
 ## Licence
 

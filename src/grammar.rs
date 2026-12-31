@@ -70,7 +70,7 @@ pub struct Grammar {
 }
 
 /// Alternatives that only a catalog could justify over the plain reading of the same text.
-const UNLIKELY: &[&str] = &["unsigned value specification", "SQL parameter reference", "SQL variable reference", "JSON simplified accessor", "row value expression",
+const UNLIKELY: &[&str] = &["unsigned value specification", "SQL parameter reference", "SQL variable reference", "static method invocation", "JSON simplified accessor", "row value expression",
     "domain name", "path-resolved user-defined type name",
     "derived column", /* `t.*` is a <qualified asterisk> */];
 

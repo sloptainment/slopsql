@@ -152,8 +152,8 @@ impl<'a> Lower<'a> {
     fn create_table(&self, n: u32) -> Res<Stmt> {
         let name = self.dotted(self.need(n, "table name")?)?;
         let if_not_exists = self.has(n, "EXISTS");
+        if let Some(q) = self.kid(n, "query expression") { return Ok(Stmt::CreateTableAs { name, cols: vec![], query: self.query(q)?, data: !self.has(n, "DATA") || !self.words(n).ends_with(&["NO".into(), "DATA".into()]), if_not_exists }) }
         if self.has(n, "WITH") { return unsupported("system versioning") }
-        if let Some(q) = self.kid(n, "query expression") { return Ok(Stmt::CreateTableAs { name, cols: vec![], query: self.query(q)?, data: true, if_not_exists }) }
         let src = self.kids(self.need(n, "table contents source")?)[0];
         match self.name(src) {
             "as subquery clause" => {
