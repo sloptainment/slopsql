@@ -4,6 +4,7 @@
 //! hand-transcribed grammar. By default PostgreSQL syntax is accepted as well, parsed with
 //! PostgreSQL's own grammar; `Dialect::Ansi` turns that off.
 pub mod earley;
+pub mod engine;
 pub mod grammar;
 pub mod host;
 pub mod lex;
@@ -164,8 +165,14 @@ pub fn mixed(sql: &str, p: usize) -> Result<Tree, Error> {
     r.map_err(|f| syntax_error(g, sql, &f, &ctx))
 }
 
+/// End of the pure-ANSI statement at `p`, if there is one.
+pub(crate) fn ansi_end(sql: &str, p: usize) -> Option<usize> {
+    let g = grammar::token();
+    earley::parse(g, g.ids["direct SQL statement"], sql, p, &Context::Direct.ctx(), Stop::First).ok().map(|t| t.end)
+}
+
 /// Offset just past the next `;` outside strings, quoted identifiers and comments.
-fn next_statement(s: &str, mut p: usize, ctx: &Ctx) -> usize {
+pub(crate) fn next_statement(s: &str, mut p: usize, ctx: &Ctx) -> usize {
     loop {
         p = lex::skip(s, p, ctx).0;
         let Some(c) = s[p..].chars().next() else { return p };

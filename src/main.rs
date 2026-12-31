@@ -1,10 +1,12 @@
-use slopsql::{check_script, grammar, host, lex::Host, line_col, parse_as, Context, Dialect, Error};
-use std::io::Read;
+use slopsql::{check_script, engine, grammar, lex, host, lex::Host, line_col, parse_as, Context, Dialect, Error};
+use std::io::{IsTerminal, Read, Write};
 
 const USAGE: &str = "\
 slopsql: SQL:2023 (ISO/IEC 9075:2023) parser and validator that also takes PostgreSQL syntax
 
   slopsql check [--strict] [--as CONTEXT] [FILE...]   validate (stdin if no FILE)
+  slopsql check --catalog [FILE...]   also check names and types against the script's own tables
+  slopsql run [FILE...]               execute on an empty in-memory database (prompt if no FILE)
   slopsql tree [--strict] [--full] [--as CONTEXT] [FILE]   print the syntax tree
 
 --strict  SQL:2023 only, no PostgreSQL syntax
@@ -16,27 +18,90 @@ Exit status: 0 valid, 1 invalid, 2 usage or I/O error.";
 fn die(m: &str) -> ! { eprintln!("{m}"); std::process::exit(2) }
 
 fn main() {
+    // deep expressions recurse; give them room
+    let t = std::thread::Builder::new().stack_size(1 << 30).spawn(run).unwrap();
+    std::process::exit(t.join().unwrap_or(2))
+}
+
+fn read(f: &str) -> String {
+    let mut b = vec![];
+    let r = if f == "-" { std::io::stdin().read_to_end(&mut b).map(|_| ()) } else { std::fs::read(f).map(|x| b = x) };
+    if let Err(e) = r { die(&format!("{f}: {e}")) }
+    let s = String::from_utf8(b).unwrap_or_else(|_| die(&format!("{f}: not UTF-8")));
+    s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s)
+}
+
+fn report(f: &str, sql: &str, e: &engine::Error) {
+    let (l, c) = line_col(sql, e.pos.unwrap_or(0));
+    eprintln!("{f}:{l}:{c}: ERROR {}: {}", e.code, e.message);
+}
+
+/// Runs every complete statement in `sql`; returns how many failed.
+fn execute(db: &mut engine::Engine, f: &str, sql: &str) -> usize {
+    let (mut p, mut bad) = (0, 0);
+    loop {
+        p = lex::skip(sql, p, &Default::default()).0;
+        if p >= sql.len() { return bad }
+        let (end, r) = db.step(sql, p);
+        match r {
+            Ok(engine::Outcome::Rows { cols, rows }) => print!("{}", engine::format_table(&cols, &rows)),
+            Ok(engine::Outcome::Done(t)) => println!("{t}"),
+            Err(e) => { bad += 1; report(f, sql, &e) }
+        }
+        p = end;
+    }
+}
+
+fn prompt() -> i32 {
+    let mut db = engine::Engine::new();
+    let (mut buf, mut line) = (String::new(), String::new());
+    let tty = std::io::stdin().is_terminal();
+    if tty { println!("slopsql: in-memory, nothing is saved. End statements with ; and quit with \\q") }
+    let mut bad = 0;
+    loop {
+        if tty { print!("{}", if buf.is_empty() { "slopsql> " } else { "      -> " }); let _ = std::io::stdout().flush(); }
+        line.clear();
+        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 { bad += execute(&mut db, "-", &buf); return (bad > 0) as i32 }
+        if buf.is_empty() && matches!(line.trim(), "\\q" | "quit" | "exit") { return 0 }
+        buf += &line;
+        if tty && line.trim_end().ends_with(';') { execute(&mut db, "-", &buf); buf.clear() }
+        if buf.trim().is_empty() { buf.clear() }
+    }
+}
+
+fn run() -> i32 {
     let mut a = std::env::args().skip(1);
     let cmd = a.next().unwrap_or_default();
-    if cmd != "check" && cmd != "tree" { die(USAGE) }
+    if cmd != "check" && cmd != "tree" && cmd != "run" { die(USAGE) }
+    let mut catalog = false;
     let (mut mode, mut full, mut files, mut dialect) = ("direct".to_string(), false, vec![], Dialect::Slop);
     while let Some(x) = a.next() {
         match x.as_str() {
             "--as" => mode = a.next().unwrap_or_else(|| die(USAGE)),
             "--strict" => dialect = Dialect::Ansi,
+            "--catalog" => catalog = true,
             "--full" => full = true,
             f if f.starts_with("--") => die(USAGE),
             f => files.push(f.to_string()),
         }
     }
+    if cmd == "run" {
+        if files.is_empty() { return prompt() }
+        let mut db = engine::Engine::new();
+        return (files.iter().map(|f| execute(&mut db, f, &read(f))).sum::<usize>() > 0) as i32;
+    }
     if files.is_empty() { files.push("-".into()) }
     let mut bad = false;
     for f in files {
-        let mut b = vec![];
-        let r = if f == "-" { std::io::stdin().read_to_end(&mut b).map(|_| ()) } else { std::fs::read(&f).map(|x| b = x) };
-        if let Err(e) = r { die(&format!("{f}: {e}")) }
-        let sql = String::from_utf8(b).unwrap_or_else(|_| die(&format!("{f}: not UTF-8")));
-        let sql = sql.strip_prefix('\u{feff}').unwrap_or(&sql);
+        let sql = read(&f);
+        let sql = sql.as_str();
+        if catalog {
+            let (n, skipped, errs) = engine::check(sql);
+            for e in &errs { report(&f, sql, e) }
+            bad |= !errs.is_empty();
+            println!("{f}: {n} valid, {} error{}, {skipped} not checked (unsupported)", errs.len(), if errs.len() == 1 { "" } else { "s" });
+            continue;
+        }
         let host = match mode.as_str() {
             "ada" => Some(Host::Ada), "c" => Some(Host::C), "cobol" => Some(Host::Cobol), "fortran" => Some(Host::Fortran),
             "mumps" => Some(Host::Mumps), "pascal" => Some(Host::Pascal), "pli" => Some(Host::Pli), "java" => Some(Host::Java), _ => None,
@@ -68,5 +133,5 @@ fn main() {
         bad |= !errs.is_empty();
         if cmd == "check" { println!("{f}: {n} valid, {} error{}", errs.len(), if errs.len() == 1 { "" } else { "s" }) }
     }
-    std::process::exit(bad as i32)
+    bad as i32
 }

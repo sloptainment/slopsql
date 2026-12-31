@@ -19,7 +19,7 @@ pub fn check(s: &str, t: &Tree) -> Vec<Error> {
 }
 
 /// Case-normal form: regular identifiers fold to upper case, delimited ones do not.
-fn normal(id: &str) -> Result<String, String> {
+pub(crate) fn normal(id: &str) -> Result<String, String> {
     if let Some(d) = id.strip_prefix('"') { return Ok(d[..d.len() - 1].replace("\"\"", "\"")) }
     if id.len() > 2 && id[1..].starts_with("&\"") {
         let e = 2 + 1 + id[3..].char_indices().scan(false, |esc, (i, c)| {
@@ -33,7 +33,7 @@ fn normal(id: &str) -> Result<String, String> {
     Ok(id.to_uppercase())
 }
 
-fn escape_char(tail: &str) -> Result<char, String> {
+pub(crate) fn escape_char(tail: &str) -> Result<char, String> {
     let Some(q) = tail.rfind('\'') else { return Ok('\\') };
     let body = &tail[tail.find('\'').unwrap() + 1..q];
     let mut it = body.chars();
@@ -43,7 +43,7 @@ fn escape_char(tail: &str) -> Result<char, String> {
     }
 }
 
-fn unicode(body: &str, esc: char) -> Result<String, String> {
+pub(crate) fn unicode(body: &str, esc: char) -> Result<String, String> {
     let c: Vec<char> = body.chars().collect();
     let (mut o, mut i) = (String::new(), 0);
     while i < c.len() {
@@ -59,7 +59,7 @@ fn unicode(body: &str, esc: char) -> Result<String, String> {
 }
 
 /// Joins `'a' <newline> 'b'`; maps decoded offsets back to source for error positions.
-fn string_value(src: &str) -> (String, Vec<usize>) {
+pub(crate) fn string_value(src: &str) -> (String, Vec<usize>) {
     let (mut o, mut map) = (String::new(), vec![]);
     let b = src.as_bytes();
     let mut i = src.find('\'').unwrap_or(src.len());
@@ -87,7 +87,7 @@ fn string_value(src: &str) -> (String, Vec<usize>) {
     (o, map)
 }
 
-fn int(s: &str) -> Option<u128> {
+pub(crate) fn int(s: &str) -> Option<u128> {
     let s = s.replace('_', "").to_uppercase();
     let (d, r) = match s.get(..2) { Some("0X") => (&s[2..], 16), Some("0O") => (&s[2..], 8), Some("0B") => (&s[2..], 2), _ => (&s[..], 10) };
     u128::from_str_radix(d, r).ok()

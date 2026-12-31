@@ -397,6 +397,8 @@ fn slop_word(s: &str, p: usize) -> Option<usize> {
     let e = it.find(|x| !part(x.1)).map_or(s.len(), |x| p + x.0);
     let w = s[p..e].to_uppercase();
     if crate::pg::is_reserved(&w) { return None }
+    // INTERVAL '1' MONTH: a field name after a string is never an alias
+    if matches!(w.as_str(), "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND") && s[..p].trim_end().ends_with('\'') { return None }
     let g = grammar::token();
     if g.reserved.contains(&w) {
         let rest = &s[skip(s, e, &Ctx::default()).0..];

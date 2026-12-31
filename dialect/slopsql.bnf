@@ -29,6 +29,8 @@
     <value expression> [ { <comma> <value expression> }... ]
 <ordinary grouping set> +=
     <value expression>
+<window partition column reference> +=
+    <value expression>
 <table primary> +=
     <derived table>
   | <lateral derived table>
@@ -63,6 +65,7 @@
     <term> '%' <factor>
 <factor> +=
     [ <sign> ] <power>
+  | <sign> <factor>
 <power> ::=
     <numeric primary> '^' <numeric primary>
   | <power> '^' <numeric primary>
@@ -84,6 +87,8 @@
 
 <comp op> +=
     '!='
+<in value list> +=
+    <value expression> [ { <comma> <value expression> }... ]
 <predicate> +=
     <ilike predicate>
   | <regular expression predicate>
