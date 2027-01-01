@@ -78,8 +78,8 @@ statement does not abort its transaction.
 ### Compared with SQLite
 
 Same SQL text, same data (10,000 customers, 200,000 orders), one thread, in memory unless noted,
-answers checked to be equal. Measured on a 2.8 GHz Xeon with SQLite 3.55.0. Statements are parsed
-every time on both sides.
+answers checked to be equal. Measured on a 2.8 GHz Xeon with SQLite 3.55.0. Both get
+plain SQL text every time; SQLite parses it, slopsql usually reuses an earlier parse (see below).
 
 | | slopsql | SQLite | ratio | fresh parse |
 |---|--:|--:|--:|--:|
