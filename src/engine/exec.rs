@@ -39,7 +39,7 @@ impl std::hash::Hasher for Fast {
 }
 
 struct Cached { rows: Vec<Row>, set: Option<HashSet<Key>>, nulls: bool }
-pub struct Ctx<'a> { pub db: &'a Db, ctes: RefCell<HashMap<usize, Rc<Vec<Row>>>>, cache: RefCell<HashMap<usize, Rc<Cached>>>, /** compiled LIKE patterns, by the address of their (kept) text */ likes: RefCell<HashMap<usize, (Rc<str>, Rc<func::Pattern>)>>,
+pub struct Ctx<'a> { pub db: &'a Db, ctes: RefCell<HashMap<usize, Rc<Vec<Row>>>>, cache: RefCell<HashMap<usize, Rc<Cached>>>, /** compiled LIKE patterns, by the address of their text, which is kept to be sure */ likes: RefCell<HashMap<usize, (String, Rc<func::Pattern>)>>,
     /// the join planner's samples: how selective some tests are, how many values a column has
     pub(super) guesses: RefCell<HashMap<(usize, usize), f64>>,
     pub now: i64 }
@@ -122,7 +122,7 @@ impl<'a> Ctx<'a> {
                 x => match self.eval(y, env)?.truth() { Some(true) => Bool(true), y => bool3(x.and(y)) },
             },
             BK::Not(x) => bool3(self.eval(x, env)?.truth().map(|b| !b)),
-            BK::Neg(x) => match self.eval(x, env)? { Null => Null, Int(i) => check_int(i.checked_neg(), b.ty)?, Num(d) => Num(Dec { m: -d.m, s: d.s }), Dbl(f) => Dbl(-f), Iv(i) => Iv(i.neg()), v => v },
+            BK::Neg(x) => match self.eval(x, env)? { Null => Null, Int(i) => check_int(i.checked_neg(), b.ty)?, Dbl(f) => Dbl(-f), Iv(i) => Value::iv(i.neg()), v => match v.as_num() { Some(d) => Value::num(Dec { m: -d.m, s: d.s }), None => v } },
             BK::Cmp(op, x, y) => {
                 // plain columns and constants need no copy
                 if let (Some(x), Some(y)) = (peek(x, env), peek(y, env)) { return Ok(if x.is_null() || y.is_null() { Null } else { Bool(holds(*op, x.cmp(y))) }) }
@@ -146,13 +146,13 @@ impl<'a> Ctx<'a> {
                 match e { Some(e) => self.eval(e, env)?, None => Null }
             }
             BK::Cast(x, how) => cast(self.eval(x, env)?, x.ty, b.ty, *how)?,
-            BK::Func("LIKE", a) if a.len() == 2 && matches!(a[1].k, BK::Const(Str(_))) => {
-                let BK::Const(Str(p)) = &a[1].k else { unreachable!() };
+            BK::Func("LIKE", a) if a.len() == 2 && matches!(&a[1].k, BK::Const(p) if p.as_str().is_some()) => {
+                let BK::Const(p) = &a[1].k else { unreachable!() };
                 let own;
-                let Str(x) = (match peek(&a[0], env) { Some(v) => v, None => { own = self.eval(&a[0], env)?; &own } }) else { return Ok(Null) };
-                let at = p.as_ptr() as usize;
-                let hit = self.likes.borrow().get(&at).filter(|l| Rc::ptr_eq(&l.0, p)).map(|l| l.1.clone());
-                let like = match hit { Some(l) => l, None => { let l = Rc::new(func::Pattern::new(p, None)?); self.likes.borrow_mut().insert(at, (p.clone(), l.clone())); l } };
+                let Some(x) = (match peek(&a[0], env) { Some(v) => v, None => { own = self.eval(&a[0], env)?; &own } }).as_str() else { return Ok(Null) };
+                let at = p as *const Value as usize;
+                let hit = self.likes.borrow().get(&at).filter(|l| l.0 == p.text()).map(|l| l.1.clone());
+                let like = match hit { Some(l) => l, None => { let l = Rc::new(func::Pattern::new(p.text(), None)?); self.likes.borrow_mut().insert(at, (p.text().into(), l.clone())); l } };
                 Bool(like.matches(x))
             }
             BK::Func(n, a) => { let v = a.iter().map(|x| self.eval(x, env)).collect::<Res<Vec<_>>>()?; func::call(n, &v, |i| a[i].ty, self.now)? }
@@ -700,7 +700,7 @@ impl<'a> Ctx<'a> {
         while if sign > 0 { x.cmp(&v[1]).is_le() } else { x.cmp(&v[1]).is_ge() } {
             out.push(Row::from([x.clone()]));
             if out.len() > MAX_ROWS { return err("54000", format!("GENERATE_SERIES passed {MAX_ROWS} rows")) }
-            x = match (&x, &one) { (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) { Some(i) => Value::Int(i), None => break }, (Value::Ts(t), Value::Iv(i)) => Value::Ts(add_interval(*t, *i)), (a, b) => Value::Num(a.dec().add(b.dec())?) };
+            x = match (&x, &one) { (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) { Some(i) => Value::Int(i), None => break }, (Value::Ts(t), Value::Iv(i)) => Value::Ts(add_interval(*t, **i)), (a, b) => Value::num(a.dec().add(b.dec())?) };
         }
         Ok(out)
     }
@@ -861,25 +861,25 @@ pub fn arith(op: Op, a: Value, b: Value, t: Type) -> Res<Value> {
     use Value::*;
     let over = |f: f64| if f.is_infinite() && a.f64().is_finite() && b.f64().is_finite() { err("22003", "value out of range: overflow") } else { Ok(Dbl(if t == Type::Real { f as f32 as f64 } else { f })) };
     Ok(match (op, &a, &b) {
-        (Op::Concat, ..) => { let (x, y) = (a.text(), b.text()); let mut s = String::with_capacity(x.len() + y.len()); s.push_str(x); s.push_str(y); Value::str(s) }
+        (Op::Concat, ..) => Value::concat(a.text(), b.text()),
         (Op::Pow, ..) => func::power(a.f64(), b.f64())?,
         (Op::Add, Date(d), Int(i)) | (Op::Sub, Date(d), Int(i)) => match i32::try_from(if op == Op::Add { *d as i64 + i } else { *d as i64 - i }) { Ok(d) => Date(d), Err(_) => return err("22008", "date out of range") },
         (Op::Sub, Date(x), Date(y)) => Int(*x as i64 - *y as i64),
-        (Op::Sub, Ts(x), Ts(y)) => { let d = x - y; Iv(Interval { months: 0, days: (d / DAY) as i32, us: d % DAY }) }
-        (Op::Add, Ts(x), Iv(i)) => Ts(add_interval(*x, *i)),
+        (Op::Sub, Ts(x), Ts(y)) => { let d = x - y; Value::iv(Interval { months: 0, days: (d / DAY) as i32, us: d % DAY }) }
+        (Op::Add, Ts(x), Iv(i)) => Ts(add_interval(*x, **i)),
         (Op::Sub, Ts(x), Iv(i)) => Ts(add_interval(*x, i.neg())),
         (Op::Add, Time(x), Iv(i)) => Time((x + i.us).rem_euclid(DAY)),
         (Op::Sub, Time(x), Iv(i)) => Time((x - i.us).rem_euclid(DAY)),
-        (Op::Sub, Time(x), Time(y)) => Iv(Interval { months: 0, days: 0, us: x - y }),
-        (Op::Add, Iv(x), Iv(y)) => Iv(x.add(*y)),
-        (Op::Sub, Iv(x), Iv(y)) => Iv(x.add(y.neg())),
-        (Op::Mul, Iv(x), _) => Iv(x.scale(b.f64())),
-        (Op::Div, Iv(x), _) => { if b.f64() == 0.0 { return div0() } Iv(x.scale(1.0 / b.f64())) }
+        (Op::Sub, Time(x), Time(y)) => Value::iv(Interval { months: 0, days: 0, us: x - y }),
+        (Op::Add, Iv(x), Iv(y)) => Value::iv(x.add(**y)),
+        (Op::Sub, Iv(x), Iv(y)) => Value::iv(x.add(y.neg())),
+        (Op::Mul, Iv(x), _) => Value::iv(x.scale(b.f64())),
+        (Op::Div, Iv(x), _) => { if b.f64() == 0.0 { return div0() } Value::iv(x.scale(1.0 / b.f64())) }
         (_, Int(x), Int(y)) if !matches!(t, Type::Numeric(_)) => Int(whole(op, *x, *y, t)?),
         (_, Dbl(x), Dbl(y)) => match op {
             Op::Add => over(x + y)?, Op::Sub => over(x - y)?, Op::Mul => over(x * y)?,
             _ => { if *y == 0.0 { return div0() } over(x / y)? }
         },
-        _ => { let (x, y) = (a.dec(), b.dec()); Num(match op { Op::Add => x.add(y)?, Op::Sub => x.sub(y)?, Op::Mul => x.mul(y)?, Op::Div => x.div(y)?, _ => x.rem(y)? }) }
+        _ => { let (x, y) = (a.dec(), b.dec()); Value::num(match op { Op::Add => x.add(y)?, Op::Sub => x.sub(y)?, Op::Mul => x.mul(y)?, Op::Div => x.div(y)?, _ => x.rem(y)? }) }
     })
 }

@@ -11,6 +11,8 @@ slopsql = { path = "../.." }
 rusqlite = { version = "0.44", features = ["bundled"] }
 
 [profile.release]
+lto = "fat"
+codegen-units = 1
 debug = 1
 
 [workspace]

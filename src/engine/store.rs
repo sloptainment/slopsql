@@ -79,9 +79,9 @@ impl Out {
                 Value::Null => self.0.push(0),
                 Value::Bool(b) => self.0.push(1 + *b as u8),
                 Value::Int(i) => { self.0.push(3); self.i(*i) }
-                Value::Num(d) => { self.0.push(4); self.n(d.s as u64); self.0.extend(d.m.to_le_bytes()) }
+                Value::Num(..) | Value::Big(_) => { let d = v.dec(); self.0.push(4); self.n(d.s as u64); self.0.extend(d.m.to_le_bytes()) }
                 Value::Dbl(f) => { self.0.push(5); self.0.extend(f.to_bits().to_le_bytes()) }
-                Value::Str(s) => { self.0.push(6); self.s(s) }
+                Value::Short(_) | Value::Long(_) => { self.0.push(6); self.s(v.text()) }
                 Value::Date(d) => { self.0.push(7); self.i(*d as i64) }
                 Value::Time(t) => { self.0.push(8); self.i(*t) }
                 Value::Ts(t) => { self.0.push(9); self.i(*t) }
@@ -150,13 +150,13 @@ impl In<'_> {
             0 => Value::Null,
             b @ 1..=2 => Value::Bool(b == 2),
             3 => Value::Int(s.i()?),
-            4 => { let scale = s.n()?.try_into().ok()?; Value::Num(Dec { s: scale, m: i128::from_le_bytes(s.take(16)?.try_into().ok()?) }) }
+            4 => { let scale = s.n()?.try_into().ok()?; Value::num(Dec { s: scale, m: i128::from_le_bytes(s.take(16)?.try_into().ok()?) }) }
             5 => Value::Dbl(f64::from_bits(u64::from_le_bytes(s.take(8)?.try_into().ok()?))),
-            6 => Value::Str(s.s()?.into()),
+            6 => Value::str(s.s()?),
             7 => Value::Date(s.i32()?),
             8 => Value::Time(s.i()?),
             9 => Value::Ts(s.i()?),
-            10 => Value::Iv(Interval { months: s.i32()?, days: s.i32()?, us: s.i()? }),
+            10 => Value::iv(Interval { months: s.i32()?, days: s.i32()?, us: s.i()? }),
             _ => return None,
         })).map(Into::into)
     }
@@ -243,7 +243,7 @@ impl Loader {
             let m = self.table(&t)?;
             if rows.rows().any(|r| r.len() != m.cols.len()) { return corrupt(format!("a row of {t} has the wrong width")) }
             m.rows = rows;
-            if let Err(e) = m.rebuild() { return corrupt(e.message) }
+            if let Err(e) = m.rebuild() { return corrupt(&e.message) }
         }
         Ok(self.schema.db.clone())
     }

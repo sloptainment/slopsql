@@ -3,15 +3,25 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::rc::Rc;
 
-/// An error with its SQLSTATE.
+/// An error with its SQLSTATE. Kept behind a pointer so that results stay small.
+#[derive(Clone, PartialEq)]
+pub struct Error(Box<Fault>);
 #[derive(Clone, Debug, PartialEq)]
-pub struct Error { pub code: &'static str, pub message: String, pub pos: Option<usize> }
+pub struct Fault { pub code: &'static str, pub message: String, pub pos: Option<usize> }
+impl std::ops::Deref for Error { type Target = Fault; fn deref(&self) -> &Fault { &self.0 } }
+impl fmt::Debug for Error { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { self.0.fmt(f) } }
+impl fmt::Display for Error { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{} ({})", self.message, self.code) } }
+impl std::error::Error for Error {}
 pub type Res<T> = Result<T, Error>;
 
-pub fn err<T>(code: &'static str, m: impl Into<String>) -> Res<T> { Err(Error { code, message: m.into(), pos: None }) }
+#[cold]
+pub fn err<T>(code: &'static str, m: impl Into<String>) -> Res<T> { Err(Error::new(code, m, None)) }
 pub fn unsupported<T>(what: impl fmt::Display) -> Res<T> { err("0A000", format!("{what} is not supported by the engine yet")) }
 impl Error {
-    pub fn at(mut self, p: usize) -> Self { self.pos = self.pos.or(Some(p)); self }
+    pub fn new(code: &'static str, m: impl Into<String>, pos: Option<usize>) -> Self { Error(Box::new(Fault { code, message: m.into(), pos })) }
+    /// The same place, told differently.
+    pub fn saying(mut self, m: String) -> Self { self.0.message = m; self }
+    pub fn at(mut self, p: usize) -> Self { self.0.pos = self.pos.or(Some(p)); self }
     pub fn is_unsupported(&self) -> bool { self.code == "0A000" }
 }
 
@@ -69,8 +79,6 @@ impl Type {
 
 /// Exact decimal: `m / 10^s`, up to 38 digits.
 #[derive(Clone, Copy, Debug)]
-// aligned to 8, not 16, which makes every `Value` a third smaller
-#[repr(Rust, packed(8))]
 pub struct Dec { pub m: i128, pub s: u32 }
 
 fn pow10(n: u32) -> Option<i128> { 10i128.checked_pow(n) }
@@ -191,18 +199,35 @@ impl Interval {
 
 #[derive(Clone, Debug)]
 pub enum Value {
-    Null, Bool(bool), Int(i64), Num(Dec), Dbl(f64), Str(Rc<str>),
+    Null, Bool(bool), Int(i64), Dbl(f64),
+    /// a decimal: digits and scale; `Big` if the digits need more than 64 bits. See `num`, `as_num`
+    Num(i64, u8), Big(Rc<Dec>),
+    /// text, inside the value if it is short. See `str`, `as_str`
+    Short(Short), Long(Rc<String>),
     /// days since 1970-01-01
     Date(i32),
     /// microseconds since midnight
     Time(i64),
     /// microseconds since 1970-01-01 00:00:00
     Ts(i64),
-    Iv(Interval),
+    Iv(Rc<Interval>),
 }
 use Value::*;
 
-const _: () = assert!(std::mem::size_of::<Value>() == 32);
+/// Up to 14 bytes of text.
+#[derive(Clone, Copy)]
+pub struct Short { len: u8, buf: [u8; 14] }
+impl Short {
+    fn bytes(&self) -> &[u8] { &self.buf[..self.len as usize] }
+    fn as_str(&self) -> &str {
+        // SAFETY: the fields are private and only `Value::str` and `Value::concat` fill them, from whole `str`s
+        unsafe { std::str::from_utf8_unchecked(self.bytes()) }
+    }
+}
+impl fmt::Debug for Short { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { self.as_str().fmt(f) } }
+
+// rows are arrays of these, and results return in registers
+const _: () = assert!(std::mem::size_of::<Value>() == 16 && std::mem::size_of::<Res<Value>>() == 16);
 
 pub const DAY: i64 = 86_400_000_000;
 
@@ -307,14 +332,34 @@ pub fn float_text(f: f64, single: bool) -> String {
 }
 
 impl Value {
-    pub fn str(s: impl AsRef<str>) -> Value { Str(s.as_ref().into()) }
+    pub fn str(s: impl AsRef<str>) -> Value {
+        let s = s.as_ref();
+        if s.len() > 14 { return Long(Rc::new(s.to_string())) }
+        let mut buf = [0; 14];
+        buf[..s.len()].copy_from_slice(s.as_bytes());
+        Short(self::Short { len: s.len() as u8, buf })
+    }
+    /// Two texts joined, without building the whole elsewhere first.
+    pub fn concat(a: &str, b: &str) -> Value {
+        let n = a.len() + b.len();
+        if n > 14 { let mut s = String::with_capacity(n); s.push_str(a); s.push_str(b); return Long(Rc::new(s)) }
+        let mut buf = [0; 14];
+        buf[..a.len()].copy_from_slice(a.as_bytes());
+        buf[a.len()..n].copy_from_slice(b.as_bytes());
+        Short(self::Short { len: n as u8, buf })
+    }
+    pub fn as_str(&self) -> Option<&str> { match self { Short(s) => Some(s.as_str()), Long(s) => Some(s), _ => None } }
+    fn bytes(&self) -> &[u8] { match self { Short(s) => s.bytes(), Long(s) => s.as_bytes(), _ => &[] } }
+    pub fn num(d: Dec) -> Value { match i64::try_from(d.m) { Ok(m) if d.s < 256 => Num(m, d.s as u8), _ => Big(Rc::new(d)) } }
+    pub fn as_num(&self) -> Option<Dec> { match self { Num(m, s) => Some(Dec { m: *m as i128, s: *s as u32 }), Big(d) => Some(**d), _ => None } }
+    pub fn iv(i: Interval) -> Value { Iv(Rc::new(i)) }
     pub fn is_null(&self) -> bool { matches!(self, Null) }
-    pub fn text(&self) -> &str { match self { Str(s) => s, _ => "" } }
+    pub fn text(&self) -> &str { self.as_str().unwrap_or("") }
     pub fn int(&self) -> i64 { match self { Int(i) => *i, _ => 0 } }
     /// Three-valued: `None` is unknown.
     pub fn truth(&self) -> Option<bool> { match self { Bool(b) => Some(*b), _ => None } }
-    pub fn f64(&self) -> f64 { match self { Int(i) => *i as f64, Num(d) => d.f64(), Dbl(f) => *f, _ => f64::NAN } }
-    pub fn dec(&self) -> Dec { match self { Int(i) => Dec::int(*i), Num(d) => *d, _ => Dec::int(0) } }
+    pub fn f64(&self) -> f64 { match self { Int(i) => *i as f64, Dbl(f) => *f, v => v.as_num().map_or(f64::NAN, Dec::f64) } }
+    pub fn dec(&self) -> Dec { match self { Int(i) => Dec::int(*i), v => v.as_num().unwrap_or(Dec::int(0)) } }
 
     /// Order between non-null values of the same type.
     pub fn cmp(&self, o: &Value) -> Ordering {
@@ -322,7 +367,8 @@ impl Value {
             (Bool(a), Bool(b)) => a.cmp(b),
             (Int(a), Int(b)) | (Time(a), Time(b)) | (Ts(a), Ts(b)) => a.cmp(b),
             (Date(a), Date(b)) => a.cmp(b),
-            (Str(a), Str(b)) => a.cmp(b),
+            (Short(_) | Long(_), Short(_) | Long(_)) => self.bytes().cmp(o.bytes()),
+            (Num(a, s), Num(b, t)) if s == t => a.cmp(b),
             (Iv(a), Iv(b)) => a.span().cmp(&b.span()),
             // NaN equals itself and sorts last
             (Dbl(a), Dbl(b)) => a.partial_cmp(b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())),
@@ -334,9 +380,9 @@ impl Value {
             Null => String::new(),
             Bool(b) => if *b { "t" } else { "f" }.into(),
             Int(i) => i.to_string(),
-            Num(d) => d.to_string(),
+            Num(..) | Big(_) => self.dec().to_string(),
             Dbl(f) => float_text(*f, t == Type::Real),
-            Str(s) => s.to_string(),
+            Short(_) | Long(_) => self.text().to_string(),
             Date(d) => date_text(*d as i64),
             Time(t) => time_text(*t),
             Ts(t) => format!("{} {}", date_text(t.div_euclid(DAY)), time_text(t.rem_euclid(DAY))),
@@ -372,9 +418,9 @@ impl std::hash::Hash for Key {
                 Null => h.write_u8(0),
                 Bool(b) => h.write_u8(1 + *b as u8),
                 Int(i) | Time(i) | Ts(i) => { h.write_i128(*i as i128); h.write_u32(0) }
-                Num(d) => { let d = d.normal(); h.write_i128(d.m); h.write_u32(d.s) }
+                Num(..) | Big(_) => { let d = v.dec().normal(); h.write_i128(d.m); h.write_u32(d.s) }
                 Dbl(f) => h.write_u64(if *f == 0.0 { 0 } else if f.is_nan() { 1 } else { f.to_bits() }),
-                Str(s) => h.write(s.as_bytes()),
+                Short(_) | Long(_) => h.write(v.bytes()),
                 Date(d) => h.write_i32(*d),
                 Iv(i) => h.write_i128(i.span()),
             }
@@ -411,7 +457,9 @@ pub fn cast(v: Value, from: Type, to: Type, how: Cast) -> Res<Value> {
     use Type as T;
     if v.is_null() || (from == to && !matches!(to, T::Unknown)) { return Ok(v) }
     if to.is_text() {
-        let mut s = match &v { Str(s) => s.to_string(), Bool(b) => b.to_string(), v => v.show(from) };
+        // text that only changes its limit, and already fits, stays as it is
+        if let (Some(s), T::Text | T::Varchar(_)) = (v.as_str(), to) { if !matches!(from, T::Char(_)) && if let T::Varchar(n) = to { s.len() <= n as usize } else { true } { return Ok(v) } }
+        let mut s = match &v { Short(_) | Long(_) => v.text().to_string(), Bool(b) => b.to_string(), v => v.show(from) };
         if matches!(from, T::Char(_)) { s.truncate(s.trim_end_matches(' ').len()) }
         if let T::Varchar(n) | T::Char(n) = to {
             let len = s.chars().count();
@@ -425,7 +473,8 @@ pub fn cast(v: Value, from: Type, to: Type, how: Cast) -> Res<Value> {
     }
     Ok(match (&v, to) {
         (_, T::Unknown) => v,
-        (Str(s), _) => {
+        (Short(_) | Long(_), _) => {
+            let s = v.text();
             let t = s.trim();
             match to {
                 T::Bool => match t.to_ascii_lowercase().as_str() {
@@ -434,37 +483,38 @@ pub fn cast(v: Value, from: Type, to: Type, how: Cast) -> Res<Value> {
                     _ => return bad(to, s),
                 },
                 T::SmallInt | T::Int | T::BigInt => match t.parse::<i64>() { Ok(i) => fit(i, to)?, Err(_) => return bad(to, s) },
-                T::Numeric(_) => match Dec::parse(t) { Some(d) => cast(Num(d), T::Numeric(None), to, how)?, None => return bad(to, s) },
+                T::Numeric(_) => match Dec::parse(t) { Some(d) => cast(Value::num(d), T::Numeric(None), to, how)?, None => return bad(to, s) },
                 T::Real | T::Double => match t.parse::<f64>() { Ok(f) => cast(Dbl(f), T::Double, to, how)?, Err(_) => return bad(to, s) },
                 T::Date => parse_ts(t).map_or_else(|| err("22007", format!("invalid DATE value: '{s}'")), |t| Ok(Date(t.div_euclid(DAY) as i32)))?,
                 T::Time => parse_time(t).map_or_else(|| err("22007", format!("invalid TIME value: '{s}'")), |t| Ok(Time(t)))?,
                 T::Timestamp => parse_ts(t).map_or_else(|| err("22007", format!("invalid TIMESTAMP value: '{s}'")), |t| Ok(Ts(t)))?,
-                T::Interval => parse_interval(t).map_or_else(|| err("22007", format!("invalid INTERVAL value: '{s}'")), |t| Ok(Iv(t)))?,
+                T::Interval => parse_interval(t).map_or_else(|| err("22007", format!("invalid INTERVAL value: '{s}'")), |t| Ok(Value::iv(t)))?,
                 _ => return bad(to, s),
             }
         }
         (Int(i), T::SmallInt | T::Int | T::BigInt) => fit(*i, to)?,
-        (Num(d), T::SmallInt | T::Int | T::BigInt) => check_int(i64::try_from(d.round(0)?.m).ok(), to)?,
+        (Num(..) | Big(_), T::SmallInt | T::Int | T::BigInt) => check_int(i64::try_from(v.dec().round(0)?.m).ok(), to)?,
         (Dbl(f), T::SmallInt | T::Int | T::BigInt) => {
             let r = f.round_ties_even();
             if !(-9.3e18..9.3e18).contains(&r) { return err("22003", format!("{to} out of range")) }
             fit(r as i64, to)?
         }
-        (Int(_) | Num(_), T::Numeric(None)) => Num(v.dec()),
-        (Int(_) | Num(_), T::Numeric(Some((p, s)))) => {
+        (Num(..) | Big(_), T::Numeric(None)) => v,
+        (Int(_), T::Numeric(None)) => Value::num(v.dec()),
+        (Int(_) | Num(..) | Big(_), T::Numeric(Some((p, s)))) => {
             let d = v.dec().round(s as i32)?;
             if d.m.unsigned_abs().to_string().len() as u32 > p && d.m != 0 { return err("22003", format!("numeric field overflow: {} does not fit {to}", v.show(from))) }
-            Num(d)
+            Value::num(d)
         }
-        (Dbl(f), T::Numeric(_)) => match Dec::from_f64(*f, if from == T::Real { 6 } else { 15 }) { Some(d) => cast(Num(d), T::Numeric(None), to, how)?, None => return too_big() },
-        (Int(_) | Num(_) | Dbl(_), T::Double) => Dbl(v.f64()),
-        (Int(_) | Num(_) | Dbl(_), T::Real) => Dbl(v.f64() as f32 as f64),
+        (Dbl(f), T::Numeric(_)) => match Dec::from_f64(*f, if from == T::Real { 6 } else { 15 }) { Some(d) => cast(Value::num(d), T::Numeric(None), to, how)?, None => return too_big() },
+        (Int(_) | Num(..) | Big(_) | Dbl(_), T::Double) => Dbl(v.f64()),
+        (Int(_) | Num(..) | Big(_) | Dbl(_), T::Real) => Dbl(v.f64() as f32 as f64),
         (Bool(b), T::Int) => Int(*b as i64),
         (Int(i), T::Bool) => Bool(*i != 0),
         (Date(d), T::Timestamp) => Ts(*d as i64 * DAY),
         (Ts(t), T::Date) => Date(t.div_euclid(DAY) as i32),
         (Ts(t), T::Time) => Time(t.rem_euclid(DAY)),
-        (Time(t), T::Interval) => Iv(Interval { months: 0, days: 0, us: *t }),
+        (Time(t), T::Interval) => Value::iv(Interval { months: 0, days: 0, us: *t }),
         (Iv(i), T::Time) => Time(i.us.rem_euclid(DAY)),
         _ => return err("42846", format!("cannot cast {from} to {to}")),
     })

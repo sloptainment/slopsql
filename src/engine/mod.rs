@@ -258,11 +258,11 @@ impl Engine {
                 let known = crate::pg::statement(sql, p).map(|t| t.end).ok().or_else(|| crate::ansi_end(sql, p));
                 return match known {
                     Some(end) => (end, unsupported::<Outcome>("this statement").map_err(|e| e.at(p))),
-                    None => (crate::next_statement(sql, e.pos.max(p), &Default::default()), Err(Error { code: "42601", message: e.message, pos: Some(e.pos) })),
+                    None => (crate::next_statement(sql, e.pos.max(p), &Default::default()), Err(Error::new("42601", e.message, Some(e.pos)))),
                 };
             }
         };
-        if let Some(e) = crate::rules::check(sql, &tree).into_iter().find(|e| !e.ansi_only) { return (tree.end, Err(Error { code: "42601", message: e.message, pos: Some(e.pos) })) }
+        if let Some(e) = crate::rules::check(sql, &tree).into_iter().find(|e| !e.ansi_only) { return (tree.end, Err(Error::new("42601", e.message, Some(e.pos)))) }
         if self.store.as_ref().is_some_and(|s| s.broken) { return (tree.end, err("58030", "an earlier change could not be saved; reopen the database")) }
         let r = lower::Lower { sql, t: &tree }.stmt().and_then(|s| self.logged(s, &sql[p..tree.end])).map_err(|e| e.at(p));
         (tree.end, r)
@@ -651,7 +651,7 @@ impl Engine {
                         guard(*i).map_err(|x| x.at(e.pos))?;
                         let c = &t.cols[*i];
                         let x = b.expr(e)?;
-                        let x = coerce(x, c.ty, Cast::Assignment).map_err(|x| Error { message: if x.code == "42804" { format!("column {}: {}", c.name, x.message) } else { x.message }, ..x }.at(e.pos))?;
+                        let x = coerce(x, c.ty, Cast::Assignment).map_err(|x| if x.code == "42804" { let m = format!("column {}: {}", c.name, x.message); x.saying(m) } else { x }.at(e.pos))?;
                         if self.check_only { Ok(Some(Value::Null)) } else { cx.eval(&x, &Env::root()).map(Some) }
                     }).collect::<Res<Vec<_>>>()?;
                     given.push(v);
@@ -801,7 +801,7 @@ impl Engine {
                 }
                 if col.generated.is_some() || col.identity == Some(true) { return err("428C9", format!("column {} is generated and can only be set to DEFAULT", col.name)).map_err(|e| e.at(a.pos)) }
                 let x = b.expr(&v)?;
-                out.push((*c, coerce(x, col.ty, Cast::Assignment).map_err(|x| Error { message: format!("column {}: {}", col.name, x.message), ..x }.at(v.pos))?));
+                out.push((*c, coerce(x, col.ty, Cast::Assignment).map_err(|x| { let m = format!("column {}: {}", col.name, x.message); x.saying(m).at(v.pos) })?));
             }
         }
         for (i, a) in out.iter().enumerate() { if out[..i].iter().any(|x| x.0 == a.0) { return err("42601", format!("column {} is set twice", t.cols[a.0].name)) } }

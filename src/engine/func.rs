@@ -208,12 +208,12 @@ pub fn call(name: &str, a: &[Value], ts: impl Fn(usize) -> Type, now: i64) -> Re
             let low = |i: usize| if name == "ILIKE" { s(i).to_lowercase().into() } else { std::borrow::Cow::Borrowed(s(i)) };
             Bool(Pattern::new(&low(1), esc)?.matches(&low(0)))
         }
-        "ABS" => match &a[0] { Int(i) => check_int(i.checked_abs(), ts(0))?, Num(d) => Num(Dec { m: d.m.abs(), s: d.s }), v => Dbl(v.f64().abs()) },
-        "SIGN" => match &a[0] { Num(d) => Num(Dec::int(d.m.signum() as i64)), v => Dbl(if v.f64() == 0.0 { 0.0 } else { v.f64().signum() }) },
-        "CEIL" => match &a[0] { Num(d) => Num(d.ceil()), v => Dbl(v.f64().ceil()) },
-        "FLOOR" => match &a[0] { Num(d) => Num(d.floor()), v => Dbl(v.f64().floor()) },
-        "ROUND" => match &a[0] { Num(d) => Num(d.round(if a.len() > 1 { a[1].int() as i32 } else { 0 })?), v => Dbl(v.f64().round_ties_even()) },
-        "TRUNC" => match &a[0] { Num(d) => Num(d.trunc(if a.len() > 1 { a[1].int() as i32 } else { 0 })?), v => Dbl(v.f64().trunc()) },
+        "ABS" => match &a[0] { Int(i) => check_int(i.checked_abs(), ts(0))?, v => match v.as_num() { Some(d) => Value::num(Dec { m: d.m.abs(), s: d.s }), None => Dbl(v.f64().abs()) } },
+        "SIGN" => { let v = &a[0]; match v.as_num() { Some(d) => Value::num(Dec::int(d.m.signum() as i64)), None => Dbl(if v.f64() == 0.0 { 0.0 } else { v.f64().signum() }) } }
+        "CEIL" => { let v = &a[0]; match v.as_num() { Some(d) => Value::num(d.ceil()), None => Dbl(v.f64().ceil()) } }
+        "FLOOR" => { let v = &a[0]; match v.as_num() { Some(d) => Value::num(d.floor()), None => Dbl(v.f64().floor()) } }
+        "ROUND" => { let v = &a[0]; match v.as_num() { Some(d) => Value::num(d.round(if a.len() > 1 { a[1].int() as i32 } else { 0 })?), None => Dbl(v.f64().round_ties_even()) } }
+        "TRUNC" => { let v = &a[0]; match v.as_num() { Some(d) => Value::num(d.trunc(if a.len() > 1 { a[1].int() as i32 } else { 0 })?), None => Dbl(v.f64().trunc()) } }
         "SQRT" => if f(0) < 0.0 { return err("2201F", "cannot take square root of a negative number") } else { Dbl(f(0).sqrt()) },
         "EXP" => float(f(0).exp())?,
         "LN" | "LOG10" => if f(0) <= 0.0 { return err("2201E", "cannot take logarithm of zero or a negative number") } else { Dbl(if name == "LN" { f(0).ln() } else { f(0).log10() }) },
@@ -260,23 +260,23 @@ fn extract(field: &str, v: &Value, t: Type) -> Res<Value> {
         Value::Date(d) => (Some(*d as i64), None, None),
         Value::Ts(t) => (Some(t.div_euclid(DAY)), Some(t.rem_euclid(DAY)), None),
         Value::Time(t) => (None, Some(*t), None),
-        Value::Iv(i) => (None, Some(i.us), Some(*i)),
+        Value::Iv(i) => (None, Some(i.us), Some(**i)),
         _ => return err("42883", format!("cannot extract from {t}")),
     };
     let sec = |us: i64| Dec { m: (us % 60_000_000) as i128, s: 6 };
-    let n = |i: i64| Ok(Value::Num(Dec::int(i)));
+    let n = |i: i64| Ok(Value::num(Dec::int(i)));
     if let Some(i) = iv {
         return match field {
             "YEAR" => n(i.months as i64 / 12), "MONTH" => n(i.months as i64 % 12), "DAY" => n(i.days as i64),
-            "HOUR" => n(i.us / 3_600_000_000), "MINUTE" => n(i.us / 60_000_000 % 60), "SECOND" => Ok(Value::Num(sec(i.us))),
+            "HOUR" => n(i.us / 3_600_000_000), "MINUTE" => n(i.us / 60_000_000 % 60), "SECOND" => Ok(Value::num(sec(i.us))),
             _ => err("22023", format!("cannot extract {field} from INTERVAL")),
         };
     }
     match (field, date, us) {
         ("HOUR", _, Some(u)) => n(u / 3_600_000_000),
         ("MINUTE", _, Some(u)) => n(u / 60_000_000 % 60),
-        ("SECOND", _, Some(u)) => Ok(Value::Num(sec(u))),
-        ("EPOCH", d, u) => Ok(Value::Num(if u.is_some() { Dec { m: d.unwrap_or(0) as i128 * DAY as i128 + u.unwrap() as i128, s: 6 } } else { Dec::int(d.unwrap_or(0) * 86400) })),
+        ("SECOND", _, Some(u)) => Ok(Value::num(sec(u))),
+        ("EPOCH", d, u) => Ok(Value::num(if u.is_some() { Dec { m: d.unwrap_or(0) as i128 * DAY as i128 + u.unwrap() as i128, s: 6 } } else { Dec::int(d.unwrap_or(0) * 86400) })),
         (_, Some(d), _) => {
             let (y, m, dd) = civil(d);
             let dow = (d + 4).rem_euclid(7);
@@ -326,12 +326,12 @@ impl Acc {
         let x = &a[0];
         match self.name {
             "SUM" | "AVG" => self.v = match (&self.v, x) {
-                (Null, Int(_)) if self.ty != Type::BigInt => Num(x.dec()),
+                (Null, Int(_)) if self.ty != Type::BigInt => Value::num(x.dec()),
                 (Null, x) => x.clone(),
                 (Int(a), Int(b)) => check_int(a.checked_add(*b), Type::BigInt)?,
                 (Dbl(a), Dbl(b)) => Dbl(a + b),
-                (Iv(a), Iv(b)) => Iv(a.add(*b)),
-                (a, b) => Num(a.dec().add(b.dec())?),
+                (Iv(a), Iv(b)) => Value::iv(a.add(**b)),
+                (a, b) => Value::num(a.dec().add(b.dec())?),
             },
             "MIN" => if self.v.is_null() || x.cmp(&self.v).is_lt() { self.v = x.clone() },
             "MAX" => if self.v.is_null() || x.cmp(&self.v).is_gt() { self.v = x.clone() },
@@ -361,7 +361,7 @@ impl Acc {
         let some = |ok: bool, f: f64| if ok { Dbl(f) } else { Null };
         Ok(match self.name {
             "COUNT" | "REGR_COUNT" => Int(self.n),
-            "AVG" => match &self.v { Null => Null, Dbl(f) => Dbl(f / n), Iv(i) => Iv(i.scale(1.0 / n)), v => Num(v.dec().div(Dec::int(self.n))?) },
+            "AVG" => match &self.v { Null => Null, Dbl(f) => Dbl(f / n), Iv(i) => Value::iv(i.scale(1.0 / n)), v => Value::num(v.dec().div(Dec::int(self.n))?) },
             "STRING_AGG" => self.text.as_ref().map_or(Null, Value::str),
             "VAR_POP" => some(self.n > 0, m[2] / n),
             "STDDEV_POP" => some(self.n > 0, (m[2] / n).sqrt()),

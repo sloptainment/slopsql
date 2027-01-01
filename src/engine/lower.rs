@@ -544,7 +544,7 @@ impl<'a> Lower<'a> {
                     _ => {
                         let Some(d) = Dec::parse(t) else { return err("22003", "numeric literal has more than 38 digits").map_err(|e| e.at(self.pos(n))) };
                         // ANSI: an exponent makes a literal approximate
-                        if t.contains(['e', 'E']) { Lit(Value::Dbl(d.f64()), Type::Double) } else { Lit(Value::Num(d), Type::Numeric(None)) }
+                        if t.contains(['e', 'E']) { Lit(Value::Dbl(d.f64()), Type::Double) } else { Lit(Value::num(d), Type::Numeric(None)) }
                     }
                 }
             }
@@ -569,7 +569,7 @@ impl<'a> Lower<'a> {
                 let v = match self.kid(n, "interval qualifier") { Some(q) => interval_text(&v, &self.up(q)), None => v };
                 let Some(mut i) = parse_interval(&v) else { return err("22007", format!("invalid INTERVAL value: {}", self.text(s))).map_err(|e| e.at(self.pos(s))) };
                 if self.kid(n, "sign").is_some_and(|s| self.text(s) == "-") { i = i.neg() }
-                Lit(Value::Iv(i), Type::Interval)
+                Lit(Value::iv(i), Type::Interval)
             }
             "null specification" | "default specification" | "current date value function" => return self.leaf(n),
             "current timestamp value function" | "current local timestamp value function" | "current time value function" | "current local time value function" if k.len() == 1 => return self.leaf(n),

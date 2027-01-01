@@ -795,7 +795,7 @@ impl<'a> Binder<'a> {
                 let whens = conds.into_iter().map(|c| (c, it.next().unwrap())).collect();
                 Ok(B { ty, k: BK::Case(whens, it.next().map(bx)) })
             }
-            K::Cast(a, t) => { let a = self.expr(a)?; let from = a.ty; coerce(a, *t, Cast::Explicit).map_err(|x| if x.code == "42804" { Error { code: "42846", message: format!("cannot cast {from} to {t}"), pos: None } } else { x }) }
+            K::Cast(a, t) => { let a = self.expr(a)?; let from = a.ty; coerce(a, *t, Cast::Explicit).map_err(|x| if x.code == "42804" { Error::new("42846", format!("cannot cast {from} to {t}"), None) } else { x }) }
             K::Call(n, args) => self.call(n, args),
             K::Agg(a) => self.agg(a),
             K::Grouping(v) => {
@@ -897,7 +897,7 @@ impl<'a> Binder<'a> {
         let Some((name, params, ty)) = func::resolve(n, &types) else { return err("42883", format!("function {n}({}) does not exist", list())) };
         // anything can be concatenated
         let how = if name.starts_with("CONCAT") { Cast::Assignment } else { Cast::Implicit };
-        let a = a.into_iter().zip(params).map(|(x, p)| coerce(x, p, how).map_err(|e| if e.code == "42804" { Error { code: "42883", message: format!("function {n}({}) does not exist", list()), pos: None } } else { e })).collect::<Res<_>>()?;
+        let a = a.into_iter().zip(params).map(|(x, p)| coerce(x, p, how).map_err(|e| if e.code == "42804" { Error::new("42883", format!("function {n}({}) does not exist", list()), None) } else { e })).collect::<Res<_>>()?;
         Ok(B { ty, k: BK::Func(name, a) })
     }
     fn sort_keys(&mut self, o: &[Order]) -> Res<Vec<SortKey>> {
@@ -1078,7 +1078,7 @@ pub fn recast(p: Plan, types: &[Type]) -> Res<Plan> { recast_how(p, types, Cast:
 pub fn recast_how(p: Plan, types: &[Type], how: Cast) -> Res<Plan> {
     if p.cols.iter().zip(types).all(|(c, t)| c.1 == *t) { return Ok(p) }
     let cols: Vec<(String, Type)> = p.cols.iter().zip(types).map(|(c, t)| (c.0.clone(), *t)).collect();
-    let proj = p.cols.iter().zip(types).enumerate().map(|(i, (c, t))| coerce(B { ty: c.1, k: BK::Ref(0, Src::Row, i) }, *t, how).map_err(|e| Error { message: format!("column {}: {}", c.0, e.message), ..e })).collect::<Res<_>>()?;
+    let proj = p.cols.iter().zip(types).enumerate().map(|(i, (c, t))| coerce(B { ty: c.1, k: BK::Ref(0, Src::Row, i) }, *t, how).map_err(|e| { let m = format!("column {}: {}", c.0, e.message); e.saying(m) })).collect::<Res<_>>()?;
     let body = Node::Select(Box::new(SelectPlan { from: FromPlan::Query(Box::new(p)), filter: None, group: None, having: None, wins: vec![], proj, distinct: false }));
     Ok(Plan { cols, ctes: vec![], body, sort: vec![], distinct_on: vec![], limit: None, offset: None, ties: false })
 }
