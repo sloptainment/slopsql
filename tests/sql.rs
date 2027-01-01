@@ -92,6 +92,10 @@ fn syntax_rules() {
     rule("CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER PRIMARY KEY);", "one PRIMARY KEY");
     rule("CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES u (b, c));", "references 2");
     rule("CREATE TABLE t (a DECIMAL(5, 6));", "scale");
+    let edge = |k: &str| format!("CREATE PROPERTY GRAPH g VERTEX TABLES (v) EDGE TABLES (e KEY (id) SOURCE KEY (a, b) REFERENCES v (x, y) DESTINATION KEY (c, d) REFERENCES v {k});");
+    good(&edge("(x, y)"));
+    good(&edge(""));
+    rule(&edge("(x)"), "edge key has 2 columns");
     rule("CREATE TABLE t (a CHAR(0));", "greater than 0");
     rule("INSERT INTO t (a, b) VALUES (1);", "names 2 columns");
     rule("INSERT INTO t (a, a) VALUES (1, 2);", "duplicate");

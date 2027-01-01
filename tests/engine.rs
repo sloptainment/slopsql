@@ -44,6 +44,10 @@ fn values() {
     is(e, "SELECT SUBSTRING('hello' FROM 2 FOR 3), OVERLAY('hello' PLACING 'XX' FROM 2), TRIM(LEADING 'h' FROM 'hello'), 'a' LIKE '_';", "ell hXXlo ello t");
     is(e, "SELECT CAST('x' AS CHAR(3)) = 'x', CAST('abcdef' AS VARCHAR(3));", "t abc");
     is(e, "SELECT GREATEST(1, NULL, 3);", "-"); // SQL:2023; PostgreSQL ignores the NULL
+    // error codes as corrected by ISO/IEC 9075-2:2023/Cor 1:2026
+    for q in ["SELECT LOG(1, 8);", "SELECT LOG(2, 0);", "SELECT LOG(-2, 4);"] { fails(e, q, "2201Z") }
+    for q in ["SELECT ASIN(2);", "SELECT ACOS(-1.5);"] { fails(e, q, "2202M") }
+    is(e, "SELECT LOG(2, 8), LOG(1, NULL);", "3 -");
     for (q, c) in [("SELECT 1/0;", "22012"), ("SELECT 2147483647 + 1;", "22003"), ("SELECT CAST('12x' AS INTEGER);", "22P02"), ("SELECT DATE 'soon';", "22007")] { fails(e, q, c) }
 }
 

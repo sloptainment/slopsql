@@ -235,6 +235,13 @@ impl<'a> V<'a> {
                 let c = self.find(n, &["column name"], &[]);
                 self.distinct(c, "column");
             }
+            // SQL/PGQ, as corrected in 2026: an edge key matches its vertex key column for column
+            "source vertex table" | "destination vertex table" => {
+                let count = |v: &Self, names: &[&str]| v.find(n, names, &[]).first().map(|l| v.find(*l, &["column name"], &[]).len());
+                let a = count(self, &["source vertex table key clause", "destination vertex table key clause"]);
+                let b = count(self, &["referenced source column list", "referenced destination column list"]);
+                if let (Some(a), Some(b)) = (a, b) { if a != b { self.err(n, format!("edge key has {a} columns but the vertex key it references has {b}")) } }
+            }
             "referential constraint definition" => {
                 let a = self.kid(n, "referencing column list").map(|l| self.find(l, &["column name"], &[]).len());
                 let b = self.find(n, &["referenced column list"], &[]).first().map(|l| self.find(*l, &["column name"], &[]).len());

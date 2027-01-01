@@ -187,10 +187,10 @@ pub fn call(name: &str, a: &[Value], ts: impl Fn(usize) -> Type, now: i64) -> Re
         "SQRT" => if f(0) < 0.0 { return err("2201F", "cannot take square root of a negative number") } else { Dbl(f(0).sqrt()) },
         "EXP" => float(f(0).exp())?,
         "LN" | "LOG10" => if f(0) <= 0.0 { return err("2201E", "cannot take logarithm of zero or a negative number") } else { Dbl(if name == "LN" { f(0).ln() } else { f(0).log10() }) },
-        "LOG" => if f(0) <= 0.0 || f(1) <= 0.0 { return err("2201E", "cannot take logarithm of zero or a negative number") } else { Dbl(f(1).ln() / f(0).ln()) },
+        "LOG" => if f(1) <= 0.0 { return err("2201Z", "cannot take logarithm of zero or a negative number") } else if f(0) <= 0.0 || f(0) == 1.0 { return err("2201Z", "logarithm base must be positive and not 1") } else { Dbl(f(1).ln() / f(0).ln()) },
         "POWER" => power(f(0), f(1))?,
         "SIN" => Dbl(f(0).sin()), "COS" => Dbl(f(0).cos()), "TAN" => Dbl(f(0).tan()), "ATAN" => Dbl(f(0).atan()), "ATAN2" => Dbl(f(0).atan2(f(1))),
-        "ASIN" | "ACOS" => if f(0).abs() > 1.0 { return err("22003", "input is out of range") } else { Dbl(if name == "ASIN" { f(0).asin() } else { f(0).acos() }) },
+        "ASIN" | "ACOS" => if f(0).abs() > 1.0 { return err("2202M", format!("{name} needs a value from -1 to 1")) } else { Dbl(if name == "ASIN" { f(0).asin() } else { f(0).acos() }) },
         "PI" => Dbl(std::f64::consts::PI),
         "WIDTH_BUCKET" => {
             let (x, lo, hi, n) = (f(0), f(1), f(2), a[3].int());

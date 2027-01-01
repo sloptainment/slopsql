@@ -86,8 +86,13 @@ is covered:
 - **Syntax Rules: partial.** Those that need no catalog and are public knowledge: duplicate
   names, column counts, one primary key, aggregates in `WHERE`, literal ranges, JSON paths,
   datetime templates, PSM labels and so on.
-- **Not covered:** conformance flagging by feature,
-  and the 2026 corrigenda (ISO has not updated the grammar files for them).
+- **2026 corrections: parts 2, 14 and 16 applied.** None of them changes the grammar. What did
+  change here: error codes for `LOG`, `ASIN` and `ACOS`, logarithm base 1 as an error, and edge
+  keys having to match vertex keys in length. One is deliberately not followed: part 2 now prints
+  a correlation formula that squares and then takes the root, which would make every negative
+  correlation positive. `CORR` keeps its sign, as in other databases.
+- **Not covered:** conformance flagging by feature, and the 2026 corrections to parts 3, 9, 10, 13
+  and 15.
 
 It has not been certified by anyone, and no claim of ISO conformance is made.
 
