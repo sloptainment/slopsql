@@ -65,6 +65,8 @@ fn run() {
     once("join through an index", "SELECT c.name, o.id, o.cents FROM customers c JOIN orders o ON o.customer = c.id WHERE c.id BETWEEN 500 AND 520", 5);
     once("correlated EXISTS", "SELECT COUNT(*) FROM customers c WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer = c.id AND o.cents > 99000)", 3);
     once("top 10 without an index", "SELECT id, cents FROM orders ORDER BY cents DESC, id LIMIT 10", 5);
+    once("top 10 from an index", "SELECT id, day, cents FROM orders ORDER BY day DESC, cents DESC LIMIT 10", 5);
+    once("highest value from an index", "SELECT MAX(day) FROM orders", 5);
     once("window function", "SELECT MAX(r) FROM (SELECT RANK() OVER (PARTITION BY customer ORDER BY cents DESC, id) AS r FROM orders) AS t", 3);
     once("sort everything", "SELECT MAX(x) FROM (SELECT note || id AS x FROM orders ORDER BY note, id LIMIT 1000000) AS t", 3);
 

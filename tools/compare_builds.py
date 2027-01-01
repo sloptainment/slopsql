@@ -23,7 +23,23 @@ def simple():
             lambda: '%s.a = %s' % (a, R.choice(['1.0', '2.5', 'CAST(3 AS BIGINT)', '(SELECT MAX(b) FROM t2)'])), lambda: '%s.a %s (SELECT MIN(z.b) FROM t3 z WHERE z.a = %s.a)' % (a, R.choice(['=', '<']), a),
             lambda: 'EXISTS (SELECT 1 FROM t3 z WHERE z.b = %s.a AND z.c > %s)' % (a, lit('num'))])()
     return 'SELECT %s FROM %s WHERE %s' % (', '.join('%s.%s' % (a, c) for a in al for c in 'abcd'), s, ' AND '.join(cond() for _ in range(R.choice([1, 2, 3])))), False
-qs = [simple() if i % 2 else query(R.choice([1, 2])) for i in range(N)]
+def whole():
+    """Whole-table work: LIMIT, MIN and MAX, grouping, LIKE."""
+    t = R.choice(['t1', 't2', 't3'])
+    pat = "'%s'" % ''.join(R.choice(['%', '%', '_', 'a', 'b', 'l', 'o', 'z', ' ', 'abc', 'ell']) for _ in range(R.randrange(5)))
+    w = R.choice(['', '', ' WHERE d LIKE %s' % pat, ' WHERE UPPER(d) NOT LIKE %s' % pat, ' WHERE a > %s' % lit('int'), ' WHERE c < %s AND f' % lit('num'), ' WHERE a = 99'])
+    def order():
+        k = R.sample(list(COLS), R.choice([1, 1, 2, 3])); d = R.choice(['', ' DESC'])
+        # every column, so that the order is total up to identical rows
+        return ', '.join([x + (d if R.random() < .8 else R.choice(['', ' DESC', ' NULLS FIRST', ' DESC NULLS LAST'])) for x in k] + [x for x in COLS if x not in k])
+    return R.choice([
+        lambda: ('SELECT a, b, c, d, e, f, g FROM %s%s ORDER BY %s%s' % (t, w, order(), R.choice([' LIMIT 1', ' LIMIT 5', ' LIMIT 40', ' LIMIT 0', ' LIMIT 3 OFFSET 2', ' OFFSET 3', ' LIMIT 1000'])), True),
+        lambda: ('SELECT %s FROM %s%s ORDER BY 1%s LIMIT %d' % ((lambda c: (c, t, w, R.choice(['', ' DESC']), R.choice([1, 2, 7])))(R.choice(list(COLS) + ['a + b', 'ABS(a)', "d || 'x'"]))), True),
+        lambda: ('SELECT %s FROM %s%s' % (', '.join(R.choice(['MIN(%s)', 'MAX(%s)']) % R.choice('abcdeg') for _ in range(R.choice([1, 2, 3]))) + R.choice(['', ', COUNT(*)']), t, w), False),
+        lambda: ('SELECT %s, COUNT(*), SUM(c), MIN(d), COUNT(DISTINCT b), AVG(a) FILTER (WHERE b > 1) FROM %s%s GROUP BY %s' % ((lambda k: (k, t, w, k))(', '.join(R.sample('abdef', R.choice([1, 2]))))), False),
+        lambda: ('SELECT COUNT(*) FROM %s WHERE d LIKE %s OR d ILIKE %s' % (t, pat, pat), False),
+        lambda: ('SELECT (SELECT MAX(b) FROM %s z WHERE z.a = x.a), (SELECT d FROM t2 z WHERE z.b >= x.b ORDER BY b, d LIMIT 1) FROM %s x' % (t, t), False)])()
+qs = [[query, simple, whole][i % 3](*[[R.choice([1, 2])], [], []][i % 3]) for i in range(N)]
 def run(p, setup):
     r = subprocess.run([p], input='\0'.join(setup + [q for q, _ in qs]).encode(), capture_output=True)
     if r.returncode: print(p, r.stderr.decode()[-2000:])

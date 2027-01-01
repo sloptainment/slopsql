@@ -80,27 +80,57 @@ pub fn resolve(name: &str, a: &[Type]) -> Option<(&'static str, Vec<Type>, Type)
 fn chars(s: &str) -> Vec<char> { s.chars().collect() }
 fn from(c: &[char]) -> Value { Value::str(c.iter().collect::<String>()) }
 
-/// `%` and `_`, with an optional escape character.
-pub fn like(s: &[char], p: &[char], esc: Option<char>) -> Res<bool> {
-    // tokens: None = any run, Some(None) = any one, Some(Some(c)) = c
-    let mut t: Vec<Option<Option<char>>> = vec![];
-    let mut i = 0;
-    while i < p.len() {
-        t.push(match p[i] {
-            c if Some(c) == esc => { i += 1; match p.get(i) { Some(&c) if c == '%' || c == '_' || Some(c) == esc => Some(Some(c)), _ => return err("22025", "invalid escape sequence in LIKE pattern") } }
-            '%' => None, '_' => Some(None), c => Some(Some(c)),
-        });
-        i += 1;
+/// `str::find` for short texts, where setting up its searcher costs more than the search.
+fn find(s: &str, t: &str) -> Option<usize> {
+    if s.len() > 200 { return s.find(t) }
+    let (s, t) = (s.as_bytes(), t.as_bytes());
+    let Some(first) = t.first() else { return Some(0) };
+    (0..(s.len() + 1).saturating_sub(t.len())).find(|i| s[*i] == *first && s[*i..*i + t.len()] == *t)
+}
+
+/// A LIKE pattern, cut at its `%`s. `_` is `None`; a piece without one is also kept as text.
+pub struct Pattern(Vec<(Vec<Option<char>>, Option<String>)>);
+impl Pattern {
+    pub fn new(p: &str, esc: Option<char>) -> Res<Pattern> {
+        let mut pieces = vec![vec![]];
+        let mut it = p.chars();
+        while let Some(c) = it.next() {
+            let t = match c {
+                c if Some(c) == esc => match it.next() { Some(c) if c == '%' || c == '_' || Some(c) == esc => Some(c), _ => return err("22025", "invalid escape sequence in LIKE pattern") },
+                '%' => { pieces.push(vec![]); continue }
+                '_' => None,
+                c => Some(c),
+            };
+            pieces.last_mut().unwrap().push(t);
+        }
+        Ok(Pattern(pieces.into_iter().map(|p| { let text = p.iter().copied().collect(); (p, text) }).collect()))
     }
-    let (mut i, mut j, mut star) = (0, 0, None);
-    while i < s.len() {
-        match t.get(j) {
-            Some(Some(c)) if c.map_or(true, |c| c == s[i]) => { i += 1; j += 1 }
-            Some(None) => { star = Some((j, i)); j += 1 }
-            _ => match star { Some((sj, si)) => { star = Some((sj, si + 1)); i = si + 1; j = sj + 1 } None => return Ok(false) },
+    /// Where piece `i` ends if it matches at the start of `s`.
+    fn here(&self, i: usize, s: &str) -> Option<usize> {
+        let (p, text) = &self.0[i];
+        if let Some(t) = text { return s.starts_with(&t[..]).then_some(t.len()) }
+        let mut it = s.chars();
+        for c in p { let d = it.next()?; if c.is_some_and(|c| c != d) { return None } }
+        Some(s.len() - it.as_str().len())
+    }
+    pub fn matches(&self, s: &str) -> bool {
+        let last = self.0.len() - 1;
+        let Some(mut at) = self.here(0, s) else { return false };
+        if last == 0 { return at == s.len() }
+        // the earliest place for each middle piece leaves the most room for the rest
+        for i in 1..last {
+            let rest = &s[at..];
+            at += match &self.0[i].1 {
+                Some(t) => match find(rest, t) { Some(j) => j + t.len(), None => return false },
+                None => match rest.char_indices().find_map(|(j, _)| Some(j + self.here(i, &rest[j..])?)) { Some(j) => j, None => return false },
+            };
+        }
+        let rest = &s[at..];
+        match &self.0[last] {
+            (_, Some(t)) => rest.ends_with(&t[..]),
+            (p, None) => rest.char_indices().rev().nth(p.len() - 1).is_some_and(|(j, _)| self.here(last, &rest[j..]).is_some()),
         }
     }
-    Ok(t[j..].iter().all(Option::is_none))
 }
 
 fn float(f: f64) -> Res<Value> { if f.is_infinite() { err("22003", "value out of range: overflow") } else { Ok(Value::Dbl(f)) } }
@@ -175,8 +205,8 @@ pub fn call(name: &str, a: &[Value], ts: impl Fn(usize) -> Type, now: i64) -> Re
         "STARTS_WITH" => Bool(s(0).starts_with(s(1))),
         "LIKE" | "ILIKE" => {
             let esc = if a.len() > 2 { let e = chars(s(2)); if e.len() > 1 { return err("22019", "invalid escape character") } e.first().copied() } else { None };
-            let fold = |s: &str| if name == "ILIKE" { chars(&s.to_lowercase()) } else { chars(s) };
-            Bool(like(&fold(s(0)), &fold(s(1)), esc)?)
+            let low = |i: usize| if name == "ILIKE" { s(i).to_lowercase().into() } else { std::borrow::Cow::Borrowed(s(i)) };
+            Bool(Pattern::new(&low(1), esc)?.matches(&low(0)))
         }
         "ABS" => match &a[0] { Int(i) => check_int(i.checked_abs(), ts(0))?, Num(d) => Num(Dec { m: d.m.abs(), s: d.s }), v => Dbl(v.f64().abs()) },
         "SIGN" => match &a[0] { Num(d) => Num(Dec::int(d.m.signum() as i64)), v => Dbl(if v.f64() == 0.0 { 0.0 } else { v.f64().signum() }) },

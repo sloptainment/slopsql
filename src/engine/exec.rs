@@ -39,7 +39,7 @@ impl std::hash::Hasher for Fast {
 }
 
 struct Cached { rows: Vec<Row>, set: Option<HashSet<Key>>, nulls: bool }
-pub struct Ctx<'a> { pub db: &'a Db, ctes: RefCell<HashMap<usize, Rc<Vec<Row>>>>, cache: RefCell<HashMap<usize, Rc<Cached>>>, pub now: i64 }
+pub struct Ctx<'a> { pub db: &'a Db, ctes: RefCell<HashMap<usize, Rc<Vec<Row>>>>, cache: RefCell<HashMap<usize, Rc<Cached>>>, /** compiled LIKE patterns, by the address of their (kept) text */ likes: RefCell<HashMap<usize, (Rc<str>, Rc<func::Pattern>)>>, pub now: i64 }
 
 const MAX_ROWS: usize = 50_000_000;
 
@@ -61,7 +61,11 @@ pub fn sort_cmp(a: &[Value], b: &[Value], how: &[(bool, bool)]) -> Ordering {
 }
 
 fn peek<'x>(b: &'x B, env: &Env<'x>) -> Option<&'x Value> {
-    match &b.k { BK::Const(v) => Some(v), BK::Ref(0, Src::Row, i) => Some(&env.row[*i]), _ => None }
+    match &b.k { BK::Const(v) => Some(v), BK::Ref(0, Src::Row, i) => Some(&env.row[*i]),
+        // these casts leave the value as it is
+        BK::Cast(x, _) if matches!((x.ty, b.ty), (Type::Varchar(_), Type::Text) | (Type::SmallInt, Type::Int | Type::BigInt) | (Type::Int, Type::BigInt)) => peek(x, env),
+        _ => None,
+    }
 }
 
 /// The column behind an expression whose value orders exactly like the column's.
@@ -93,7 +97,7 @@ impl Path<'_> { fn count(&self) -> usize { self.spans.iter().map(|s| s.1 - s.0).
 struct Probe<'t, 'p> { table: &'t Table, index: &'t Index, keys: Vec<usize>, ids: bool, tests: &'p [B] }
 
 impl<'a> Ctx<'a> {
-    pub fn new(db: &'a Db, now: i64) -> Self { Ctx { db, ctes: Default::default(), cache: Default::default(), now } }
+    pub fn new(db: &'a Db, now: i64) -> Self { Ctx { db, ctes: Default::default(), cache: Default::default(), likes: Default::default(), now } }
 
     // ---- expressions ----
 
@@ -138,6 +142,15 @@ impl<'a> Ctx<'a> {
                 match e { Some(e) => self.eval(e, env)?, None => Null }
             }
             BK::Cast(x, how) => cast(self.eval(x, env)?, x.ty, b.ty, *how)?,
+            BK::Func("LIKE", a) if a.len() == 2 && matches!(a[1].k, BK::Const(Str(_))) => {
+                let BK::Const(Str(p)) = &a[1].k else { unreachable!() };
+                let own;
+                let Str(x) = (match peek(&a[0], env) { Some(v) => v, None => { own = self.eval(&a[0], env)?; &own } }) else { return Ok(Null) };
+                let at = p.as_ptr() as usize;
+                let hit = self.likes.borrow().get(&at).filter(|l| Rc::ptr_eq(&l.0, p)).map(|l| l.1.clone());
+                let like = match hit { Some(l) => l, None => { let l = Rc::new(func::Pattern::new(p, None)?); self.likes.borrow_mut().insert(at, (p.clone(), l.clone())); l } };
+                Bool(like.matches(x))
+            }
             BK::Func(n, a) => { let v = a.iter().map(|x| self.eval(x, env)).collect::<Res<Vec<_>>>()?; func::call(n, &v, |i| a[i].ty, self.now)? }
             BK::Extreme(max, a) => {
                 // SQL:2023: any NULL argument makes the result NULL
@@ -205,6 +218,7 @@ impl<'a> Ctx<'a> {
 
     pub fn run(&self, p: &Plan, env: &Env) -> Res<Vec<Row>> {
         self.ctes(&p.ctes, env)?;
+        if let Some(rows) = self.first(p, env)? { return Ok(rows) }
         let mut rows = match &p.body {
             Node::Values(v) => v.iter().map(|r| r.iter().map(|b| self.eval(b, env)).collect::<Res<Row>>()).collect::<Res<_>>()?,
             Node::Nested(q) => self.run(q, env)?,
@@ -214,25 +228,8 @@ impl<'a> Ctx<'a> {
         };
         let how: Vec<(bool, bool)> = p.sort.iter().map(|k| (k.1, k.2)).collect();
         let mut keys: Vec<Vec<Value>> = vec![];
-        let count = |b: &Option<B>, what: &str| -> Res<Option<usize>> {
-            Ok(match b.as_ref().map(|b| self.eval(b, env)).transpose()? { None | Some(Value::Null) => None, Some(v) if v.int() < 0 => return err("2201W", format!("{what} must not be negative")), Some(v) => Some(v.int() as usize) })
-        };
         if !p.sort.is_empty() {
             let mut v = rows.into_iter().map(|r| { let e = Env::of(&r, Some(env)); Ok((p.sort.iter().map(|k| self.eval(&k.0, &e)).collect::<Res<Vec<_>>>()?, r)) }).collect::<Res<Vec<_>>>()?;
-            if !p.ties && p.distinct_on.is_empty() {
-                if let (Ok(Some(n)), Ok(skip)) = (count(&p.limit, "LIMIT"), count(&p.offset, "OFFSET")) {
-                    let n = n.saturating_add(skip.unwrap_or(0));
-                    if n < v.len() / 4 {
-                        // move the rows that will be returned to the front; equal ones keep their order
-                        let mut w: Vec<_> = v.into_iter().enumerate().collect();
-                        let cmp = |a: &(usize, (Vec<Value>, Row)), b: &(usize, (Vec<Value>, Row))| sort_cmp(&a.1.0, &b.1.0, &how).then(a.0.cmp(&b.0));
-                        if n > 0 { w.select_nth_unstable_by(n - 1, cmp); }
-                        w.truncate(n);
-                        w.sort_by(cmp);
-                        v = w.into_iter().map(|x| x.1).collect();
-                    }
-                }
-            }
             v.sort_by(|a, b| sort_cmp(&a.0, &b.0, &how));
             (keys, rows) = v.into_iter().unzip();
         }
@@ -245,8 +242,8 @@ impl<'a> Ctx<'a> {
             let mut it = keep.iter();
             keys.retain(|_| *it.next().unwrap());
         }
-        let skip = count(&p.offset, "OFFSET")?.unwrap_or(0).min(rows.len());
-        let mut end = count(&p.limit, "LIMIT")?.map_or(rows.len(), |n| n.saturating_add(skip).min(rows.len()));
+        let skip = self.count(&p.offset, "OFFSET", env)?.unwrap_or(0).min(rows.len());
+        let mut end = self.count(&p.limit, "LIMIT", env)?.map_or(rows.len(), |n| n.saturating_add(skip).min(rows.len()));
         if p.ties && end > skip { while end < rows.len() && sort_cmp(&keys[end], &keys[end - 1], &how).is_eq() { end += 1 } }
         rows.truncate(end);
         rows.drain(..skip.min(rows.len()));
@@ -255,21 +252,161 @@ impl<'a> Ctx<'a> {
         Ok(rows)
     }
 
-    fn select(&self, s: &SelectPlan, env: &Env) -> Res<Vec<Row>> {
-        // COUNT(*) of a whole table is already known
-        if let (FromPlan::Scan { table, tests, .. }, None, Some(g), None, true) = (&s.from, &s.filter, &s.group, &s.having, s.wins.is_empty()) {
-            if tests.is_empty() && g.keys.is_empty() && g.sets.len() == 1 && g.aggs.iter().all(|p| p.name == "COUNT" && p.args.is_empty() && p.filter.is_none()) {
-                let agg = vec![Value::Int(self.db.tables[table].rows.len() as i64); g.aggs.len()];
-                let e = Env { up: Some(env), row: &[], agg: &agg, win: &[] };
-                return Ok(vec![s.proj.iter().map(|b| self.eval(b, &e)).collect::<Res<_>>()?])
+    fn count(&self, b: &Option<B>, what: &str, env: &Env) -> Res<Option<usize>> {
+        Ok(match b.as_ref().map(|b| self.eval(b, env)).transpose()? { None | Some(Value::Null) => None, Some(v) if v.int() < 0 => return err("2201W", format!("{what} must not be negative")), Some(v) => Some(v.int() as usize) })
+    }
+    /// ORDER BY with LIMIT over a plain SELECT: keeps only the rows that can still be returned.
+    /// `None` if the query is not of that kind.
+    fn first(&self, p: &Plan, env: &Env) -> Res<Option<Vec<Row>>> {
+        let Node::Select(s) = &p.body else { return Ok(None) };
+        if p.sort.is_empty() || p.limit.is_none() || p.ties || !p.distinct_on.is_empty() || s.group.is_some() || s.having.is_some() || s.distinct || !s.wins.is_empty() { return Ok(None) }
+        let Some(by) = p.sort.iter().map(|k| match k.0.k { BK::Ref(0, Src::Row, i) => Some((i, &s.proj[i])), _ => None }).collect::<Option<Vec<_>>>() else { return Ok(None) };
+        // an output that could fail must be computed for every row, as without a limit
+        let plain = |b: &B| match &b.k { BK::Const(_) | BK::Ref(..) => true, BK::Cast(x, _) => column(x).is_some() && column(b).is_some(), _ => false };
+        if !s.proj.iter().enumerate().all(|(i, b)| plain(b) || by.iter().any(|k| k.0 == i)) { return Ok(None) }
+        let (Ok(Some(n)), Ok(skip)) = (self.count(&p.limit, "LIMIT", env), self.count(&p.offset, "OFFSET", env)) else { return Ok(None) };
+        let n = n.saturating_add(skip.unwrap_or(0));
+        if n == 0 { return Ok(None) }
+        let by: Vec<&B> = by.into_iter().map(|k| k.1).collect();
+        let rows = match self.in_order(s, p, &by, n, env)? {
+            Some(r) => r,
+            None => {
+                let how: Vec<(bool, bool)> = p.sort.iter().map(|k| (k.1, k.2)).collect();
+                // the best rows so far, with their arrival order; cut back to `n` whenever it doubles
+                let mut top: Vec<(Vec<Value>, usize, Row)> = vec![];
+                let cmp = |a: &(Vec<Value>, usize, Row), b: &(Vec<Value>, usize, Row)| sort_cmp(&a.0, &b.0, &how).then(a.1.cmp(&b.1));
+                let mut worst: Option<Vec<Value>> = None;
+                let mut seq = 0;
+                self.each(&s.from, s.filter.as_ref(), env, &mut |r| {
+                    seq += 1;
+                    let e = Env::of(r, Some(env));
+                    if let Some(w) = &worst {
+                        for ((b, w), h) in by.iter().zip(w).zip(&how) {
+                            let own;
+                            let v = match peek(b, &e) { Some(v) => v, None => { own = self.eval(b, &e)?; &own } };
+                            match sort_cmp(std::slice::from_ref(v), std::slice::from_ref(w), &[*h]) { Ordering::Less => break, Ordering::Greater => return self.rest(&by, &e), _ => {} }
+                        }
+                    }
+                    top.push((by.iter().map(|b| self.eval(b, &e)).collect::<Res<_>>()?, seq, r.clone()));
+                    if top.len() >= n.saturating_mul(2).max(64) {
+                        top.select_nth_unstable_by(n - 1, cmp);
+                        top.truncate(n);
+                        worst = Some(top[n - 1].0.clone());
+                    }
+                    Ok(())
+                })?;
+                top.sort_unstable_by(cmp);
+                top.truncate(n);
+                top.into_iter().map(|t| t.2).collect()
             }
+        };
+        let w = p.cols.len();
+        rows.iter().skip(skip.unwrap_or(0)).map(|r| { let e = Env::of(r, Some(env)); s.proj[..w].iter().map(|b| self.eval(b, &e)).collect() }).collect::<Res<_>>().map(Some)
+    }
+    /// Computes sort keys only for the errors they may raise.
+    fn rest(&self, by: &[&B], e: &Env) -> Res<()> { for b in by { if peek(b, e).is_none() { self.eval(b, e)?; } } Ok(()) }
+    /// The first `n` rows from an index that already has the order, if that looks quick.
+    fn in_order(&self, s: &SelectPlan, p: &Plan, by: &[&B], n: usize, env: &Env) -> Res<Option<Vec<Row>>> {
+        let (FromPlan::Scan { table, ids: false, tests }, None) = (&s.from, &s.filter) else { return Ok(None) };
+        let t: &Table = &self.db.tables[table];
+        let desc = p.sort[0].1;
+        // an index has NULLs last, so read backwards it has them first
+        let cols: Vec<usize> = by.iter().zip(&p.sort).map_while(|(b, k)| column(b).filter(|c| k.1 == desc && (k.2 == desc || t.cols[*c].not_null))).collect();
+        let Some(ix) = t.uniques.iter().chain(&t.indexes).find(|ix| {
+            (cols.len() == by.len() && ix.cols.starts_with(&cols))
+                // after a whole unique key there are no ties left to order
+                || (!ix.cols.is_empty() && cols.starts_with(&ix.cols) && t.uniques.iter().any(|u| std::ptr::eq(u, *ix)) && ix.cols.iter().all(|c| t.cols[*c].not_null))
+        }) else { return Ok(None) };
+        if self.path(t, tests, env).is_some() { return Ok(None) }
+        let len = ix.tree.len();
+        let most = if tests.is_empty() { len } else { len / 4 };
+        let (mut out, mut done) = (vec![], 0);
+        while out.len() < n && done < len {
+            if done >= most { return Ok(None) }
+            let k = (n - out.len()).clamp(16, 1024).min(len - done);
+            let part = if desc { ix.tree.range(len - done - k, len - done) } else { ix.tree.range(done, done + k) };
+            let mut part: Vec<&Row> = part.map(|x| &x.0).collect();
+            if desc { part.reverse() }
+            for r in part { if out.len() < n && self.passes(tests, r, env)? { out.push(r.clone()) } }
+            done += k;
         }
-        let mut rows = self.from(&s.from, env)?;
-        if let Some(f) = &s.filter { rows = self.keep(rows, f, env)? }
-        let mut aggs: Vec<Row> = vec![];
-        if let Some(g) = &s.group {
-            (rows, aggs) = self.group(g, rows, env)?;
+        Ok(Some(out))
+    }
+    fn passes(&self, tests: &[B], r: &Row, env: &Env) -> Res<bool> { let e = Env::of(r, Some(env)); for b in tests { if !test(self.eval(b, &e)?) { return Ok(false) } } Ok(true) }
+    /// Hands over the rows of a FROM and WHERE one at a time, without copying them when they come from a table.
+    fn each(&self, f: &FromPlan, filter: Option<&B>, env: &Env, g: &mut dyn FnMut(&Row) -> Res<()>) -> Res<()> {
+        let mut g = |r: &Row| if filter.map_or(Ok(true), |f| self.eval(f, &Env::of(r, Some(env))).map(test))? { g(r) } else { Ok(()) };
+        match f {
+            FromPlan::Scan { table, ids: false, tests } => self.scan_each(&self.db.tables[table], tests, env, |x| g(&x.0)),
+            f => self.from(f, env)?.iter().try_for_each(g),
         }
+    }
+    /// MIN and MAX of indexed columns and COUNT(*), over a whole table.
+    fn from_index(&self, s: &SelectPlan, g: &GroupPlan, env: &Env) -> Res<Option<Vec<Value>>> {
+        let (FromPlan::Scan { table, tests, .. }, None, true) = (&s.from, &s.filter, g.keys.is_empty() && g.sets.len() == 1) else { return Ok(None) };
+        if !tests.is_empty() { return Ok(None) }
+        let t: &Table = &self.db.tables[table];
+        let mut out = vec![];
+        for p in &g.aggs {
+            if p.filter.is_some() { return Ok(None) }
+            out.push(match (p.name, &p.args[..]) {
+                ("COUNT", []) => Value::Int(t.rows.len() as i64),
+                ("MIN" | "MAX", [x]) => {
+                    let Some((ix, c)) = column(x).and_then(|c| Some((t.uniques.iter().chain(&t.indexes).find(|i| i.cols.first() == Some(&c))?, c))) else { return Ok(None) };
+                    let n = ix.tree.rank(|e| !e.0[c].is_null());
+                    let Some(e) = (if n == 0 { None } else { ix.tree.range(if p.name == "MIN" { 0 } else { n - 1 }, n).next() }) else { out.push(Value::Null); continue };
+                    // of equal values (1.0 and 1.00) take the same one a scan would
+                    let (a, b) = ix.span(&[e.0[c].clone()], &None, &None);
+                    let e = ix.tree.range(a, b).min_by_key(|x| x.1).unwrap();
+                    self.eval(x, &Env::of(&e.0, Some(env)))?
+                }
+                _ => return Ok(None),
+            });
+        }
+        Ok(Some(out))
+    }
+    /// Grouping by one set of keys, without keeping the rows.
+    fn stream(&self, s: &SelectPlan, g: &GroupPlan, env: &Env) -> Res<(Vec<Row>, Vec<Row>)> {
+        if let Some(a) = self.from_index(s, g, env)? { return Ok((vec![Rc::from([])], vec![a.into()])) }
+        let mut index: HashMap<Key, usize> = HashMap::default();
+        let (mut keys, mut accs): (Vec<Row>, Vec<Acc>) = (vec![], vec![]);
+        let fresh = |accs: &mut Vec<Acc>| accs.extend(g.aggs.iter().map(|p| Acc::new(p.name, p.distinct, p.ty)));
+        // no keys: one group, even over no rows
+        if g.keys.is_empty() { keys.push(Rc::from([])); fresh(&mut accs) }
+        let mut k = Key(vec![]);
+        self.each(&s.from, s.filter.as_ref(), env, &mut |r| {
+            let e = Env::of(r, Some(env));
+            let mut n = 0;
+            if !g.keys.is_empty() {
+                k.0.clear();
+                for b in &g.keys { k.0.push(self.eval(b, &e)?) }
+                n = match index.get(&k) { Some(n) => *n, None => { let n = keys.len(); keys.push(k.0[..].into()); index.insert(Key(k.0.clone()), n); fresh(&mut accs); n } };
+            }
+            for (p, acc) in g.aggs.iter().zip(&mut accs[n * g.aggs.len()..]) {
+                if p.name == "GROUPING" { continue }
+                if let Some(f) = &p.filter { if !test(self.eval(f, &e)?) { continue } }
+                match &p.args[..] {
+                    [] => acc.add(&[])?,
+                    [x] => match peek(x, &e) { Some(v) => acc.add(std::slice::from_ref(v))?, None => acc.add(&[self.eval(x, &e)?])? },
+                    a => acc.add(&a.iter().map(|x| self.eval(x, &e)).collect::<Res<Vec<_>>>()?)?,
+                }
+            }
+            Ok(())
+        })?;
+        let n = g.aggs.len();
+        let out = (0..keys.len()).map(|i| g.aggs.iter().zip(&accs[i * n..]).map(|(p, a)| if p.name == "GROUPING" { Ok(Value::Int(0)) } else { a.finish() }).collect()).collect::<Res<_>>()?;
+        Ok((keys, out))
+    }
+
+    fn select(&self, s: &SelectPlan, env: &Env) -> Res<Vec<Row>> {
+        let (rows, aggs) = match &s.group {
+            Some(g) if g.sets.len() == 1 && (0..g.keys.len()).all(|k| g.sets[0].contains(&k)) && g.aggs.iter().all(|p| p.order.is_empty()) => self.stream(s, g, env)?,
+            g => {
+                let mut rows = self.from(&s.from, env)?;
+                if let Some(f) = &s.filter { rows = self.keep(rows, f, env)? }
+                match g { Some(g) => self.group(g, rows, env)?, None => (rows, vec![]) }
+            }
+        };
         let none: Row = Rc::from([]);
         let agg = |i: usize| -> Row { aggs.get(i).cloned().unwrap_or_else(|| none.clone()) };
         let mut base: Vec<(Row, Row)> = rows.into_iter().enumerate().map(|(i, r)| (r, agg(i))).collect();
@@ -297,14 +434,6 @@ impl<'a> Ctx<'a> {
 
     fn group(&self, g: &GroupPlan, rows: Vec<Row>, env: &Env) -> Res<(Vec<Row>, Vec<Row>)> {
         let (mut keys, mut out) = (vec![], vec![]);
-        if g.keys.is_empty() && g.sets.len() == 1 && g.sets[0].is_empty() {
-            let a = g.aggs.iter().map(|p| {
-                if p.name == "GROUPING" { return Ok(Value::Int(0)) }
-                if p.name == "COUNT" && p.args.is_empty() && p.filter.is_none() { return Ok(Value::Int(rows.len() as i64)) }
-                self.aggregate(p, rows.iter().map(|r| Env::of(r, Some(env))))
-            }).collect::<Res<Vec<_>>>()?;
-            return Ok((vec![Rc::from([])], vec![Row::from(a)]))
-        }
         let vals = rows.iter().map(|r| { let e = Env::of(r, Some(env)); g.keys.iter().map(|k| self.eval(k, &e)).collect::<Res<Vec<_>>>() }).collect::<Res<Vec<_>>>()?;
         for set in &g.sets {
             let mut index: HashMap<Key, usize> = HashMap::default();
@@ -401,18 +530,16 @@ impl<'a> Ctx<'a> {
         }
         best.filter(|p| t.rows.len() < 64 || p.count() * 4 < t.rows.len())
     }
+    fn scan_each(&self, t: &Table, tests: &[B], env: &Env, mut f: impl FnMut(&(Row, u64)) -> Res<()>) -> Res<()> {
+        let mut g = |x: &(Row, u64)| if self.passes(tests, &x.0, env)? { f(x) } else { Ok(()) };
+        match self.path(t, tests, env) {
+            Some(p) => p.spans.iter().try_for_each(|(a, b)| p.index.tree.range(*a, *b).try_for_each(&mut g)),
+            None => t.rows.iter().try_for_each(g),
+        }
+    }
     fn scan(&self, t: &Table, ids: bool, tests: &[B], env: &Env) -> Res<Vec<Row>> {
         let mut out = vec![];
-        let mut add = |(r, id): &(Row, u64)| -> Res<()> {
-            let e = Env::of(r, Some(env));
-            for b in tests { if !test(self.eval(b, &e)?) { return Ok(()) } }
-            out.push(if ids { with_id(r, *id) } else { r.clone() });
-            Ok(())
-        };
-        match self.path(t, tests, env) {
-            Some(p) => for (a, b) in &p.spans { p.index.tree.range(*a, *b).try_for_each(&mut add)? },
-            None => t.rows.iter().try_for_each(add)?,
-        }
+        self.scan_each(t, tests, env, |(r, id)| { out.push(if ids { with_id(r, *id) } else { r.clone() }); Ok(()) })?;
         Ok(out)
     }
     /// Roughly how many rows a source has.

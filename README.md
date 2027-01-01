@@ -47,8 +47,9 @@ Works in memory, with no network server or concurrency.
 
 **Indexes:** primary keys, `UNIQUE` and `CREATE INDEX` are used for `=`, `IN`, `<`, `>`, `BETWEEN`,
 joins, correlated subqueries, foreign keys, `UPDATE` and `DELETE`, when they look cheaper than
-reading the table. They are not used for `ORDER BY`, `MIN`/`MAX`, `LIKE`, `OR` or `CHAR(n)`
-columns, and joins run in the order written. An index on an expression is accepted but does
+reading the table. They also serve `ORDER BY` with a `LIMIT` on one table, and `MIN` and `MAX` of a
+whole table. They are not used for `LIKE`, `OR` or `CHAR(n)` columns, and joins run in the order
+written. An index on an expression is accepted but does
 nothing.
 
 **Saving:** with `--db FILE` the database lives in one file, and each commit is flushed to disk
@@ -83,28 +84,30 @@ plain SQL text every time; SQLite parses it, slopsql usually reuses an earlier p
 
 | | slopsql | SQLite | ratio | fresh parse |
 |---|--:|--:|--:|--:|
-| insert 10000 rows, one statement | 22.97 ms | 4.16 ms | 5.5x slower | 1.17 ms |
-| insert 200000 rows, one statement | 838.56 ms | 153.32 ms | 5.5x slower | 1.98 ms |
-| create an index | 60.53 ms | 55.77 ms | 1.1x slower | 191.7 us |
-| create a second index | 69.24 ms | 64.48 ms | 1.1x slower | 292.3 us |
-| count rows | 6.2 us | 12.0 us | 1.9x faster | 161.5 us |
-| filter without an index, then sum | 10.25 ms | 6.84 ms | 1.5x slower | 691.5 us |
-| text search (LIKE) | 72.89 ms | 12.28 ms | 5.9x slower | 376.0 us |
-| range on an index (1%) | 292.8 us | 111.8 us | 2.6x slower | 696.6 us |
-| group by | 135.85 ms | 20.10 ms | 6.8x slower | 743.7 us |
-| join everything, then group | 172.26 ms | 95.30 ms | 1.8x slower | 1.24 ms |
-| join through an index | 289.7 us | 309.8 us | 1.1x faster | 1.14 ms |
-| correlated EXISTS | 41.20 ms | 82.72 ms | 2.0x faster | 1.01 ms |
-| top 10 without an index | 120.02 ms | 12.59 ms | 9.5x slower | 685.6 us |
-| window function | 173.00 ms | 242.58 ms | 1.4x faster | 1.06 ms |
-| sort everything | 487.47 ms | 358.95 ms | 1.4x slower | 943.8 us |
-| select by primary key, each | 11.6 us | 4.1 us | 2.9x slower | 184.2 us |
-| select by index, each | 22.1 us | 14.4 us | 1.5x slower | 374.3 us |
-| insert, each | 29.4 us | 5.2 us | 5.7x slower | 402.3 us |
-| update by key, each | 32.6 us | 4.8 us | 6.8x slower | 332.8 us |
-| delete by key, each | 21.6 us | 4.0 us | 5.4x slower | 180.2 us |
-| insert and commit to disk, each (SQLite WAL) | 122.9 us | 160.6 us | 1.3x faster |  |
-| insert and commit to disk, each (SQLite DELETE) | 122.9 us | 591.0 us | 4.8x faster |  |
+| insert 10000 rows, one statement | 22.57 ms | 4.15 ms | 5.4x slower | 1.17 ms |
+| insert 200000 rows, one statement | 836.59 ms | 151.29 ms | 5.5x slower | 1.86 ms |
+| create an index | 56.19 ms | 54.89 ms | 1.0x slower | 206.4 us |
+| create a second index | 68.46 ms | 63.60 ms | 1.1x slower | 299.6 us |
+| count rows | 6.4 us | 11.6 us | 1.8x faster | 160.8 us |
+| filter without an index, then sum | 9.06 ms | 6.88 ms | 1.3x slower | 702.6 us |
+| text search (LIKE) | 29.44 ms | 12.32 ms | 2.4x slower | 356.5 us |
+| range on an index (1%) | 138.2 us | 112.6 us | 1.2x slower | 693.4 us |
+| group by | 30.77 ms | 20.27 ms | 1.5x slower | 789.8 us |
+| join everything, then group | 116.98 ms | 95.04 ms | 1.2x slower | 1.18 ms |
+| join through an index | 283.2 us | 332.4 us | 1.2x faster | 1.12 ms |
+| correlated EXISTS | 42.02 ms | 82.52 ms | 2.0x faster | 1000.0 us |
+| top 10 without an index | 10.40 ms | 12.66 ms | 1.2x faster | 642.9 us |
+| top 10 from an index | 14.4 us | 6.4 us | 2.3x slower | 621.2 us |
+| highest value from an index | 7.7 us | 2.8 us | 2.8x slower | 254.4 us |
+| window function | 156.03 ms | 240.75 ms | 1.5x faster | 1.13 ms |
+| sort everything | 455.32 ms | 361.27 ms | 1.3x slower | 950.7 us |
+| select by primary key, each | 12.3 us | 4.0 us | 3.0x slower | 190.5 us |
+| select by index, each | 22.1 us | 14.4 us | 1.5x slower | 377.2 us |
+| insert, each | 29.6 us | 5.1 us | 5.8x slower | 410.3 us |
+| update by key, each | 33.9 us | 5.1 us | 6.7x slower | 333.9 us |
+| delete by key, each | 21.8 us | 4.0 us | 5.5x slower | 183.0 us |
+| insert and commit to disk, each (SQLite WAL) | 130.5 us | 149.6 us | 1.1x faster |  |
+| insert and commit to disk, each (SQLite DELETE) | 130.5 us | 501.8 us | 3.8x faster |  |
 
 "Fresh parse" is what a statement costs extra the first time. The parser interprets ISO's grammar
 directly, which takes 0.2 to 1 ms, so parses are reused: statements that differ only in numbers,

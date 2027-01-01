@@ -161,3 +161,41 @@ fn long_numerics() {
     is(e, "SELECT COUNT(*) FROM t WHERE n > 0.25;", "4");
     is(e, "SELECT COUNT(*) FROM t WHERE n = 12345678901234567890123456789012345677;", "1");
 }
+
+#[test]
+fn like_patterns() {
+    let e = &mut db("CREATE TABLE s (v VARCHAR(20)); CREATE TABLE p (q VARCHAR(20));");
+    // every string up to 5 letters over {a, b} against every pattern up to 4 over {a, b, %, _}
+    let all = |set: &[char], n: usize| { let mut out = vec![String::new()]; let mut last = out.clone(); for _ in 0..n { last = last.iter().flat_map(|s| set.iter().map(move |c| format!("{s}{c}"))).collect(); out.extend(last.clone()) } out };
+    fn naive(s: &[char], p: &[char]) -> bool { match p.first() { None => s.is_empty(), Some('%') => (0..=s.len()).any(|i| naive(&s[i..], &p[1..])), Some(c) => s.first().is_some_and(|d| *c == '_' || c == d) && naive(&s[1..], &p[1..]) } }
+    let strings = all(&['a', '\u{e9}'], 5);
+    e.execute(&format!("INSERT INTO s VALUES {};", strings.iter().map(|s| format!("('{s}')")).collect::<Vec<_>>().join(", "))).unwrap();
+    for p in all(&['a', '\u{e9}', '%', '_'], 4) {
+        let c: Vec<char> = p.chars().collect();
+        let n = strings.iter().filter(|s| naive(&s.chars().collect::<Vec<_>>(), &c)).count();
+        is(e, &format!("SELECT COUNT(*) FROM s WHERE v LIKE '{p}';"), &n.to_string());
+    }
+    is(e, "SELECT 'a%b' LIKE 'a!%_' ESCAPE '!', 'axb' LIKE 'a!%_' ESCAPE '!', 'AbC' ILIKE 'aB_', NULL LIKE 'a', 'a' LIKE NULL;", "t f t - -");
+    fails(e, "SELECT 'a' LIKE 'a!b' ESCAPE '!';", "22025");
+}
+
+#[test]
+fn ordered_reads() {
+    let e = &mut db("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, n NUMERIC);
+        INSERT INTO t SELECT i, CASE WHEN i % 10 > 0 THEN i % 7 END, i FROM GENERATE_SERIES(1, 500) AS g (i);
+        CREATE INDEX k ON t (k, id); CREATE INDEX n ON t (n); CREATE TABLE e (a INTEGER PRIMARY KEY);");
+    is(e, "SELECT id FROM t ORDER BY id DESC, k LIMIT 3;", "500|499|498");
+    is(e, "SELECT id, k FROM t ORDER BY k, id LIMIT 2;", "7 0|14 0");
+    is(e, "SELECT id, k FROM t ORDER BY k DESC, id DESC LIMIT 2;", "500 -|490 -");
+    is(e, "SELECT id, k FROM t ORDER BY k DESC NULLS LAST, id LIMIT 2;", "6 6|13 6");
+    is(e, "SELECT id FROM t WHERE n > 100 ORDER BY id OFFSET 2 FETCH NEXT 2 ROWS ONLY;", "103|104");
+    is(e, "SELECT id FROM t WHERE k = 3 AND id > 400 ORDER BY id LIMIT 2;", "402|409");
+    is(e, "SELECT id FROM t WHERE k + 1 = 99 ORDER BY id LIMIT 2;", "");
+    is(e, "SELECT k FROM t ORDER BY k FETCH FIRST 1 ROW WITH TIES;", &["0"; 64].join("|"));
+    is(e, "SELECT MIN(k), MAX(k), MIN(id), MAX(id), COUNT(*) FROM t;", "0 6 1 500 500");
+    is(e, "SELECT MIN(a), MAX(a), COUNT(*) FROM e;", "- - 0");
+    is(e, "SELECT a FROM e ORDER BY a LIMIT 1;", "");
+    fails(e, "SELECT id, 1 / (id - 400) FROM t ORDER BY id LIMIT 1;", "22012");
+    e.execute("UPDATE t SET k = NULL;").unwrap();
+    is(e, "SELECT MIN(k), MAX(k) FROM t;", "- -");
+}
