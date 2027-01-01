@@ -3,7 +3,7 @@
 //!
 //! Syntax only. Checks that PostgreSQL makes in gram.y's C actions ("not yet implemented",
 //! "multiple ORDER BY clauses", ...) are not reproduced.
-use crate::earley::{Kind, Node, Tree};
+use crate::earley::{Kind, Raw, Tree};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -266,7 +266,7 @@ fn show(t: u16) -> String {
 /// Parses one statement starting at `from`, up to and including its `;` (or end of input).
 pub fn statement(s: &str, from: usize) -> Result<Tree, Fail> {
     let mut stack = vec![0u16];
-    let mut nodes: Vec<Node> = vec![];
+    let mut nodes: Vec<Raw> = vec![];
     let mut vals: Vec<u32> = vec![];
     let mut p = from;
     loop {
@@ -291,7 +291,7 @@ pub fn statement(s: &str, from: usize) -> Result<Tree, Fail> {
             if a & 1 == 1 {
                 stack.push(a >> 1);
                 vals.push(nodes.len() as u32);
-                nodes.push(Node { kind: Kind::Token, start: t.start, end: t.end, kids: vec![] });
+                nodes.push(Raw { kind: Kind::Token, start: t.start, end: t.end, kids: vec![] });
                 break;
             }
             if a >> 1 == 0 {
@@ -306,7 +306,7 @@ pub fn statement(s: &str, from: usize) -> Result<Tree, Fail> {
             if let Some(bad) = action_check(s, &nodes, l, &kids) { return Err(bad) }
             let (a, b) = match (kids.first(), kids.last()) { (Some(a), Some(b)) => (nodes[*a as usize].start, nodes[*b as usize].end), _ => (t.start, t.start) };
             vals.push(nodes.len() as u32);
-            nodes.push(Node { kind: Kind::Pg(l), start: a, end: b, kids });
+            nodes.push(Raw { kind: Kind::Pg(l), start: a, end: b, kids });
             stack.push(goto(*stack.last().unwrap(), l));
         }
         p = t.end;
@@ -315,7 +315,7 @@ pub fn statement(s: &str, from: usize) -> Result<Tree, Fail> {
 
 /// The syntax errors that gram.y raises from C code: check_func_name, check_qualified_name
 /// and check_indirection.
-fn action_check(s: &str, nodes: &[Node], lhs: u16, kids: &[u32]) -> Option<Fail> {
+fn action_check(s: &str, nodes: &[Raw], lhs: u16, kids: &[u32]) -> Option<Fail> {
     let [a, b] = kids else { return None };
     let (a, b) = (&nodes[*a as usize], &nodes[*b as usize]);
     match name(lhs) {
@@ -337,15 +337,15 @@ fn action_check(s: &str, nodes: &[Node], lhs: u16, kids: &[u32]) -> Option<Fail>
 }
 
 /// Puts the root first, as `Tree` promises, dropping unreferenced nodes.
-fn renumber(nodes: Vec<Node>, root: u32, end: usize) -> Tree {
-    let mut out: Vec<Node> = vec![];
+fn renumber(nodes: Vec<Raw>, root: u32, end: usize) -> Tree {
+    let mut out: Vec<Raw> = vec![];
     let mut work = vec![(root, None::<u32>)];
     while let Some((n, parent)) = work.pop() {
         let id = out.len() as u32;
         let src = &nodes[n as usize];
-        out.push(Node { kids: vec![], ..src.clone() });
+        out.push(Raw { kids: vec![], ..src.clone() });
         if let Some(p) = parent { out[p as usize].kids.push(id) }
         work.extend(src.kids.iter().rev().map(|k| (*k, Some(id))));
     }
-    Tree { nodes: out, end }
+    Tree::new(out, end)
 }

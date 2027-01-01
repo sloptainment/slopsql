@@ -81,34 +81,37 @@ Same SQL text, same data (10,000 customers, 200,000 orders), one thread, in memo
 answers checked to be equal. Measured on a 2.8 GHz Xeon with SQLite 3.55.0. Statements are parsed
 every time on both sides.
 
-| | slopsql | SQLite | ratio | slopsql, parsing only |
+| | slopsql | SQLite | ratio | fresh parse |
 |---|--:|--:|--:|--:|
-| insert 10000 rows, one statement | 23.68 ms | 4.15 ms | 5.7x slower | 2.13 ms |
-| insert 200000 rows, one statement | 823.51 ms | 151.29 ms | 5.4x slower | 3.50 ms |
-| create an index | 63.75 ms | 55.34 ms | 1.2x slower | 368.2 us |
-| create a second index | 71.70 ms | 63.83 ms | 1.1x slower | 565.2 us |
-| count rows | 268.3 us | 11.6 us | 23.2x slower | 251.9 us |
-| filter without an index, then sum | 11.64 ms | 6.95 ms | 1.7x slower | 1.06 ms |
-| text search (LIKE) | 75.12 ms | 12.34 ms | 6.1x slower | 613.3 us |
-| range on an index (1%) | 1.69 ms | 111.1 us | 15.2x slower | 1.16 ms |
-| group by | 142.59 ms | 20.66 ms | 6.9x slower | 1.45 ms |
-| join everything, then group | 175.12 ms | 95.33 ms | 1.8x slower | 2.06 ms |
-| join through an index | 2.61 ms | 335.0 us | 7.8x slower | 2.10 ms |
-| correlated EXISTS | 45.62 ms | 83.39 ms | 1.8x faster | 1.68 ms |
-| top 10 without an index | 124.93 ms | 12.54 ms | 10.0x slower | 1.10 ms |
-| window function | 177.17 ms | 238.04 ms | 1.3x faster | 1.80 ms |
-| sort everything | 499.98 ms | 356.33 ms | 1.4x slower | 1.63 ms |
-| select by primary key, each | 390.8 us | 4.0 us | 96.8x slower | 346.6 us |
-| select by index, each | 754.8 us | 15.0 us | 50.4x slower | 708.5 us |
-| insert, each | 869.5 us | 5.2 us | 168.3x slower | 777.5 us |
-| update by key, each | 693.4 us | 5.1 us | 136.7x slower | 647.8 us |
-| delete by key, each | 402.9 us | 4.1 us | 97.4x slower | 344.5 us |
-| insert and commit to disk, each (SQLite WAL) | 600.9 us | 128.9 us | 4.7x slower |  |
-| insert and commit to disk, each (SQLite DELETE) | 600.9 us | 491.5 us | 1.2x slower |  |
+| insert 10000 rows, one statement | 22.97 ms | 4.16 ms | 5.5x slower | 1.17 ms |
+| insert 200000 rows, one statement | 838.56 ms | 153.32 ms | 5.5x slower | 1.98 ms |
+| create an index | 60.53 ms | 55.77 ms | 1.1x slower | 191.7 us |
+| create a second index | 69.24 ms | 64.48 ms | 1.1x slower | 292.3 us |
+| count rows | 6.2 us | 12.0 us | 1.9x faster | 161.5 us |
+| filter without an index, then sum | 10.25 ms | 6.84 ms | 1.5x slower | 691.5 us |
+| text search (LIKE) | 72.89 ms | 12.28 ms | 5.9x slower | 376.0 us |
+| range on an index (1%) | 292.8 us | 111.8 us | 2.6x slower | 696.6 us |
+| group by | 135.85 ms | 20.10 ms | 6.8x slower | 743.7 us |
+| join everything, then group | 172.26 ms | 95.30 ms | 1.8x slower | 1.24 ms |
+| join through an index | 289.7 us | 309.8 us | 1.1x faster | 1.14 ms |
+| correlated EXISTS | 41.20 ms | 82.72 ms | 2.0x faster | 1.01 ms |
+| top 10 without an index | 120.02 ms | 12.59 ms | 9.5x slower | 685.6 us |
+| window function | 173.00 ms | 242.58 ms | 1.4x faster | 1.06 ms |
+| sort everything | 487.47 ms | 358.95 ms | 1.4x slower | 943.8 us |
+| select by primary key, each | 11.6 us | 4.1 us | 2.9x slower | 184.2 us |
+| select by index, each | 22.1 us | 14.4 us | 1.5x slower | 374.3 us |
+| insert, each | 29.4 us | 5.2 us | 5.7x slower | 402.3 us |
+| update by key, each | 32.6 us | 4.8 us | 6.8x slower | 332.8 us |
+| delete by key, each | 21.6 us | 4.0 us | 5.4x slower | 180.2 us |
+| insert and commit to disk, each (SQLite WAL) | 122.9 us | 160.6 us | 1.3x faster |  |
+| insert and commit to disk, each (SQLite DELETE) | 122.9 us | 591.0 us | 4.8x faster |  |
 
-Small statements are slow because of parsing: the parser interprets ISO's grammar directly, which
-takes around 0.3 to 0.8 ms per statement and is about 90% of the time in the "each" rows. Disk
-timings vary a lot between runs; in others, slopsql was 4x faster than SQLite's `DELETE` mode.
+"Fresh parse" is what a statement costs extra the first time. The parser interprets ISO's grammar
+directly, which takes 0.2 to 1 ms, so parses are reused: statements that differ only in numbers,
+strings and spacing share one (`src/cache.rs`). The slopsql column shows that case; text that is
+different every time pays the full price. Dates and times cost about 30 us more, because what they
+say is checked by the grammar. Statements with comments, `$` or prefixed strings are not cached.
+Disk timings vary a lot between runs.
 
 To repeat it: `cd tools/bench && cargo run --release`. `tools/compare_builds.py` checks that
 queries give the same rows with and without indexes.

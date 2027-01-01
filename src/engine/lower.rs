@@ -10,7 +10,7 @@ type Names = &'static [&'static str];
 const QUERY: Names = &["query expression", "subquery"];
 
 impl<'a> Lower<'a> {
-    fn kids(&self, n: u32) -> &'a [u32] { &self.t.nodes[n as usize].kids }
+    fn kids(&self, n: u32) -> &'a [u32] { self.t.kids(n) }
     fn name(&self, n: u32) -> &'static str { self.t.name(n) }
     fn text(&self, n: u32) -> &'a str { self.t.text(n, self.sql) }
     fn pos(&self, n: u32) -> usize { self.t.nodes[n as usize].start }

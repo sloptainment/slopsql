@@ -37,7 +37,7 @@ fn run() {
     let mut e = Engine::new();
     slop(&mut e, "VALUES (1)"); // the grammar is loaded on first use
     println!("SQLite {}; {customers} customers, {orders} orders\n", rusqlite::version());
-    println!("| | slopsql | SQLite | ratio | slopsql, parsing only |\n|---|--:|--:|--:|--:|");
+    println!("| | slopsql | SQLite | ratio | fresh parse |\n|---|--:|--:|--:|--:|");
     let line = |name: &str, a: f64, b: f64, parse: Option<f64>| println!("| {name} | {} | {} | {} | {} |", show(a), show(b), if a >= b { format!("{:.1}x slower", a / b) } else { format!("{:.1}x faster", b / a) }, parse.map_or(String::new(), show));
 
     let num = |n: i64| format!("WITH RECURSIVE g (n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM g WHERE n < {n})");
@@ -50,7 +50,7 @@ fn run() {
         let (mut x2, mut y2) = (x.clone(), y.clone());
         x2.sort(); y2.sort();
         assert!(x2 == y2, "{name}: different answers\n{:?}\n{:?}", &x[..x.len().min(5)], &y[..y.len().min(5)]);
-        line(name, a, b, Some(time(3, || slopsql::mixed(sql, 0).is_ok()).0));
+        line(name, a, b, Some(time(3, || slopsql::mixed_fresh(sql, 0).is_ok()).0));
     };
     once(&format!("insert {customers} rows, one statement"), &format!("INSERT INTO customers {} SELECT n, 'customer ' || n, (n * 7919) % 50 FROM g", num(customers)), 1);
     once(&format!("insert {orders} rows, one statement"), &format!("INSERT INTO orders {} SELECT n, (n % 100003 * 7919) % {customers} + 1, (n % 100003 * 31) % 3650, (n % 10007 * 104729) % 100000, 'note ' || (n % 1000) FROM g", num(orders)), 1);
@@ -78,7 +78,7 @@ fn run() {
         let (mut x, mut y) = (x, y);
         x.sort(); y.sort();
         assert!(x == y, "{name}: different answers");
-        let p = time(1, || sql.iter().filter(|s| slopsql::mixed(s, 0).is_ok()).count()).0;
+        let p = time(1, || sql.iter().filter(|s| slopsql::mixed_fresh(s, 0).is_ok()).count()).0;
         line(name, a / n as f64, b / n as f64, Some(p / n as f64));
     };
     many("select by primary key, each", 5000, &|i| format!("SELECT * FROM orders WHERE id = {}", i * 37 % orders + 1), false);

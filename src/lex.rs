@@ -184,7 +184,7 @@ pub fn word_end(s: &str, p: usize) -> Option<usize> {
 }
 
 /// `quote ... quote`, doubled quotes escape.
-fn quoted(s: &str, p: usize, q: u8) -> Option<usize> {
+pub fn quoted(s: &str, p: usize, q: u8) -> Option<usize> {
     let b = s.as_bytes();
     if b.get(p) != Some(&q) { return None }
     let mut i = p + 1;
@@ -407,7 +407,7 @@ fn slop_word(s: &str, p: usize) -> Option<usize> {
     Some(e)
 }
 
-fn scan(c: &Class, s: &str, p: usize, ctx: &Ctx) -> Option<usize> {
+pub fn scan(c: &Class, s: &str, p: usize, ctx: &Ctx) -> Option<usize> {
     use Class::*;
     let b = s.as_bytes()[p];
     let path = matches!(c, JsonLiteral | JsonString | JsonNumber | JsonVariable | JsonKey);

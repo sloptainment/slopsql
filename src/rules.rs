@@ -8,7 +8,7 @@ struct V<'a> { s: &'a str, t: &'a Tree, up: Vec<u32>, e: Vec<Error> }
 
 pub fn check(s: &str, t: &Tree) -> Vec<Error> {
     let mut up = vec![0; t.nodes.len()];
-    for (i, n) in t.nodes.iter().enumerate() { for k in &n.kids { up[*k as usize] = i as u32 } }
+    for i in 0..t.nodes.len() { for k in t.kids(i as u32) { up[*k as usize] = i as u32 } }
     let mut v = V { s, t, up, e: vec![] };
     for n in 0..t.nodes.len() as u32 {
         if matches!(t.nodes[n as usize].kind, Kind::Nt(_)) { v.node(n) }
@@ -104,7 +104,7 @@ impl<'a> V<'a> {
     fn ansi(&mut self, n: u32, m: impl Into<String>) {
         self.e.push(Error { pos: self.t.nodes[n as usize].start, message: m.into(), rule: true, ansi_only: true });
     }
-    fn kids(&self, n: u32) -> &'a [u32] { &self.t.nodes[n as usize].kids }
+    fn kids(&self, n: u32) -> &'a [u32] { self.t.kids(n) }
     fn text(&self, n: u32) -> &'a str { self.t.text(n, self.s) }
     fn kid(&self, n: u32, name: &str) -> Option<u32> { self.kids(n).iter().copied().find(|k| self.t.is(*k, name)) }
     fn has_word(&self, n: u32, w: &str) -> bool {

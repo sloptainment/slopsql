@@ -1,9 +1,11 @@
 //! Earley recognizer with on-demand scanning, first-set pruning and back pointers.
 //! Accepts exactly the language of the grammar: any CFG, no precedence hacks.
+use crate::cache::{self, Lit};
 use crate::grammar::{Bits, Grammar, Sym};
 use crate::lex::{self, Host};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
 
 #[derive(Clone, Default)]
 pub struct Ctx {
@@ -42,6 +44,9 @@ struct State {
     done: Map<(Sym, u64), Vec<u32>>,
     /// symbols after the dot that could not start here, for error messages
     wanted: Vec<Sym>,
+    /// terminals to look out for, and those that some item, pruned or not, could start with
+    watch: Option<&'static [u32]>,
+    watched: Vec<u32>,
 }
 
 pub struct Fail { pub pos: usize, pub expected: Vec<Sym> }
@@ -58,11 +63,35 @@ pub enum Kind {
     Token,
 }
 
-#[derive(Clone, Debug)]
-pub struct Node { pub kind: Kind, pub start: usize, pub end: usize, pub kids: Vec<u32> }
+#[derive(Clone, Copy, Debug)]
+pub struct Node { pub kind: Kind, pub start: usize, pub end: usize, /** a range of `Tree::links` */ kids: (u32, u32) }
+
+impl Node { pub fn moved(&self, start: usize, end: usize) -> Node { Node { start, end, ..*self } } }
 
 /// Concrete syntax tree in an arena; node 0 is the root.
-pub struct Tree { pub nodes: Vec<Node>, pub end: usize }
+pub struct Tree { pub nodes: Vec<Node>, pub links: Rc<[u32]>, pub end: usize }
+
+/// A node while its tree is being built.
+#[derive(Clone, Debug)]
+pub struct Raw { pub kind: Kind, pub start: usize, pub end: usize, pub kids: Vec<u32> }
+
+impl Tree {
+    pub fn new(raw: Vec<Raw>, end: usize) -> Tree {
+        let mut links: Vec<u32> = Vec::with_capacity(raw.len());
+        let nodes = raw.iter().map(|n| { let a = links.len() as u32; links.extend(&n.kids); Node { kind: n.kind, start: n.start, end: n.end, kids: (a, links.len() as u32) } }).collect();
+        Tree { nodes, links: links.into(), end }
+    }
+    pub fn kids(&self, n: u32) -> &[u32] { let (a, b) = self.nodes[n as usize].kids; &self.links[a as usize..b as usize] }
+}
+
+/// Finds out which literals could have changed the parse by what they say. See `cache`.
+pub struct Probe {
+    pub lits: Vec<Lit>,
+    /// for each literal, the content-dependent terminals that were wanted there
+    pub used: Vec<Vec<u32>>,
+    /// some reading went into the middle of a literal
+    pub split: bool,
+}
 
 struct Chart { g: &'static Grammar, sets: BTreeMap<usize, State> }
 
@@ -70,17 +99,20 @@ pub fn recognize_chars(g: &'static Grammar, start: Sym, s: &str) -> bool {
     parse(g, start, s, 0, &Ctx { chars: true, ..Ctx::default() }, Stop::Full).is_ok()
 }
 
-pub fn parse(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop) -> Result<Tree, Fail> {
+pub fn parse(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop) -> Result<Tree, Fail> { parse_probed(g, start, s, from, ctx, stop, None) }
+
+pub fn parse_probed(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop, mut probe: Option<&mut Probe>) -> Result<Tree, Fail> {
     // The fast pass accepts a subset, so its success is final. `Longest` needs every reading.
     if stop != Stop::Longest && !ctx.chars && !ctx.json {
-        let r = run(g, start, s, from, ctx, stop, true);
+        let r = run(g, start, s, from, ctx, stop, true, probe.as_deref_mut());
         // the dialect grammar leaves those readings to ANSI statements
         if r.is_ok() || ctx.slop { return r }
     }
-    run(g, start, s, from, ctx, stop, false)
+    run(g, start, s, from, ctx, stop, false, probe)
 }
 
-fn run(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop, fast: bool) -> Result<Tree, Fail> {
+#[allow(clippy::too_many_arguments)]
+fn run(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: Stop, fast: bool, mut probe: Option<&mut Probe>) -> Result<Tree, Fail> {
     let nt0 = g.nt0();
     let mut c = Chart { g, sets: BTreeMap::new() };
     c.sets.insert(from, State::default());
@@ -94,6 +126,11 @@ fn run(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: S
         let (can, toks) = lex::matches(g, s, p, ctx);
         if p >= segment.0 { segment = lex::bracket_ahead(s, p, ctx) }
         let bracket = p < segment.1;
+        let lit = probe.as_ref().and_then(|b| {
+            let i = b.lits.partition_point(|l| l.end <= p);
+            b.lits.get(i).filter(|l| l.start <= p).map(|l| (i, *l))
+        });
+        if let Some((_, l)) = lit { if l.start == p { st.watch = Some(&cache::content(g)[l.string as usize][..]) } else { probe.as_mut().unwrap().split = true } }
         let mut predicted: Set<Sym> = Set::default();
         let mut todo: Vec<Sym> = vec![];
         if cur == from { todo.push(start) }
@@ -137,6 +174,13 @@ fn run(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: S
             }
             i += 1;
         }
+        if let (Some((i, _)), Some(w)) = (lit, st.watch) {
+            for k in 0..st.items.len() { if let Some(&n) = g.rules[st.items[k].rule as usize].rhs.get(st.items[k].dot as usize) { note(g, n, w, &mut st.watched) } }
+            let u = &mut probe.as_mut().unwrap().used[i];
+            u.append(&mut st.watched);
+            u.sort_unstable();
+            u.dedup();
+        }
         // scan
         for (j, it) in st.items.iter().enumerate() {
             let Some(&t) = g.rules[it.rule as usize].rhs.get(it.dot as usize) else { continue };
@@ -177,13 +221,20 @@ fn run(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: S
     }
 }
 
+/// Adds the watched terminals that `n` can start with.
+fn note(g: &Grammar, n: Sym, watch: &[u32], out: &mut Vec<u32>) { for &t in watch { if (if n < g.nt0() { n == t } else { g.first[(n - g.nt0()) as usize].get(t as usize) }) && !out.contains(&t) { out.push(t) } } }
+
 fn push(g: &Grammar, st: &mut State, can: &Bits, it: Item) {
     let r = &g.rules[it.rule as usize];
     // drop items whose next symbol cannot start with what is actually here
     if let Some(&n) = r.rhs.get(it.dot as usize) {
         let nt0 = g.nt0();
         let live = if n < nt0 { can.get(n as usize) } else { g.nullable[(n - nt0) as usize] || g.first[(n - nt0) as usize].hits(can) };
-        if !live { if it.dot > 0 { st.wanted.push(n) } return }
+        if !live {
+            if it.dot > 0 { st.wanted.push(n) }
+            if let Some(w) = st.watch { note(g, n, w, &mut st.watched) }
+            return;
+        }
     }
     if st.seen.insert((it.rule, it.dot as u32, it.origin as u64)) { st.items.push(it) }
 }
@@ -202,7 +253,7 @@ impl Chart {
         let root = best(end, root);
         let mut nodes = vec![];
         let first = &self.sets[&end].items[root as usize];
-        nodes.push(Node { kind: Kind::Nt(g.name(lhs(first))), start: first.origin, end, kids: vec![] });
+        nodes.push(Raw { kind: Kind::Nt(g.name(lhs(first))), start: first.origin, end, kids: vec![] });
         let mut work = vec![(end, root, 0u32)];
         while let Some((mut e, mut i, node)) = work.pop() {
             let mut kids = vec![];
@@ -212,11 +263,11 @@ impl Chart {
                 match it.via {
                     Via::Start => break,
                     Via::Null => {}
-                    Via::Term(a, b) => { nodes.push(Node { kind: Kind::Token, start: a, end: b, kids: vec![] }); kids.push(id) }
+                    Via::Term(a, b) => { nodes.push(Raw { kind: Kind::Token, start: a, end: b, kids: vec![] }); kids.push(id) }
                     Via::Done(k) => {
                         let k = best(e, k);
                         let ch = &self.sets[&e].items[k as usize];
-                        nodes.push(Node { kind: Kind::Nt(g.name(lhs(ch))), start: ch.origin, end: e, kids: vec![] });
+                        nodes.push(Raw { kind: Kind::Nt(g.name(lhs(ch))), start: ch.origin, end: e, kids: vec![] });
                         kids.push(id);
                         work.push((e, k, id));
                     }
@@ -227,13 +278,13 @@ impl Chart {
             nodes[node as usize].kids = kids;
         }
         // splice out auxiliary nodes created by [ ], { } and ...
-        let aux = |n: &Node| n.kind == Kind::Nt("");
-        let mut out: Vec<Node> = vec![];
+        let aux = |n: &Raw| n.kind == Kind::Nt("");
+        let mut out: Vec<Raw> = vec![];
         let mut work = vec![(0u32, None::<u32>)];
         while let Some((n, parent)) = work.pop() {
             let id = out.len() as u32;
             let src = &nodes[n as usize];
-            out.push(Node { kids: vec![], ..src.clone() });
+            out.push(Raw { kids: vec![], ..src.clone() });
             if let Some(p) = parent { out[p as usize].kids.push(id) }
             let mut stack: Vec<u32> = src.kids.iter().rev().copied().collect();
             let mut flat = vec![];
@@ -250,6 +301,6 @@ impl Chart {
                 out[i].end = out[b as usize].end;
             }
         }
-        Tree { nodes: out, end }
+        Tree::new(out, end)
     }
 }

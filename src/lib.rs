@@ -3,6 +3,7 @@
 //! The parser runs ISO's own published BNF for all parts of the standard; there is no
 //! hand-transcribed grammar. By default PostgreSQL syntax is accepted as well, parsed with
 //! PostgreSQL's own grammar; `Dialect::Ansi` turns that off.
+mod cache;
 pub mod earley;
 pub mod engine;
 pub mod grammar;
@@ -157,12 +158,20 @@ fn slop_ctx() -> Ctx {
 
 /// Parses one statement with ISO's grammar plus dialect/slopsql.bnf. The final `;` is optional.
 pub fn mixed(sql: &str, p: usize) -> Result<Tree, Error> {
+    cache::parse(grammar::slop(), sql, p, |probe| parse_mixed(sql, p, probe)).map_err(|f| syntax_error(grammar::slop(), sql, &f, &slop_ctx()))
+}
+/// The same without the cache.
+pub fn mixed_fresh(sql: &str, p: usize) -> Result<Tree, Error> { parse_mixed(sql, p, None).map_err(|f| syntax_error(grammar::slop(), sql, &f, &slop_ctx())) }
+fn parse_mixed(sql: &str, p: usize, mut probe: Option<&mut earley::Probe>) -> Result<Tree, earley::Fail> {
     let (g, ctx) = (grammar::slop(), slop_ctx());
-    let r = earley::parse(g, g.ids["direct SQL statement"], sql, p, &ctx, Stop::First).or_else(|f| {
-        if f.pos < sql.len() { return Err(f) }
-        earley::parse(g, g.ids["directly executable statement"], sql, p, &ctx, Stop::Full).map_err(|_| f)
-    });
-    r.map_err(|f| syntax_error(g, sql, &f, &ctx))
+    let full = |probe: Option<&mut earley::Probe>| earley::parse_probed(g, g.ids["directly executable statement"], sql, p, &ctx, Stop::Full, probe);
+    // without a `;` only this can work; on failure the other attempt gives the better message
+    let open = lex::bracket_ahead(sql, p, &ctx).0 > sql.len();
+    if open { if let Ok(t) = full(probe.as_deref_mut()) { return Ok(t) } }
+    earley::parse_probed(g, g.ids["direct SQL statement"], sql, p, &ctx, Stop::First, probe.as_deref_mut()).or_else(|f| {
+        if open || f.pos < sql.len() { return Err(f) }
+        full(probe).map_err(|_| f)
+    })
 }
 
 /// End of the pure-ANSI statement at `p`, if there is one.
@@ -252,10 +261,10 @@ impl Tree {
         let mut work = vec![(0u32, 0usize)];
         while let Some((mut n, d)) = work.pop() {
             while !full {
-                let k = &self.nodes[n as usize].kids;
+                let k = self.kids(n);
                 if k.len() == 1 && self.nodes[k[0] as usize].kind != Kind::Token { n = k[0] } else { break }
             }
-            let k = &self.nodes[n as usize].kids;
+            let k = self.kids(n);
             let leaf = k.iter().all(|c| self.nodes[*c as usize].kind == Kind::Token) && k.len() <= 1;
             out += &"  ".repeat(d);
             match (self.nodes[n as usize].kind, leaf) {
