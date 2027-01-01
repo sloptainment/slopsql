@@ -366,7 +366,7 @@ impl<'a> Ctx<'a> {
     fn each(&self, f: &FromPlan, filter: Option<&B>, env: &Env, g: &mut dyn FnMut(&Row) -> Res<()>) -> Res<()> {
         let mut g = |r: &Row| if filter.map_or(Ok(true), |f| self.eval(f, &Env::of(r, Some(env))).map(test))? { g(r) } else { Ok(()) };
         match f {
-            FromPlan::Scan { table, ids: false, tests } => self.scan_each(&self.db.tables[table], tests, env, |x| g(&x.0)),
+            FromPlan::Scan { table, ids: false, tests } => self.scan_each(&self.db.tables[table], tests, env, |r, _| g(r)),
             f => self.from(f, env)?.iter().try_for_each(g),
         }
     }
@@ -569,16 +569,16 @@ impl<'a> Ctx<'a> {
         }
         best.filter(|p| t.rows.len() < 64 || p.count() * 4 < t.rows.len())
     }
-    fn scan_each(&self, t: &Table, tests: &[B], env: &Env, mut f: impl FnMut(&(Row, u64)) -> Res<()>) -> Res<()> {
-        let mut g = |x: &(Row, u64)| if self.passes(tests, &x.0, env)? { f(x) } else { Ok(()) };
+    pub(super) fn scan_each(&self, t: &Table, tests: &[B], env: &Env, mut f: impl FnMut(&Row, u64) -> Res<()>) -> Res<()> {
+        let mut g = |r: &Row, id: u64| if self.passes(tests, r, env)? { f(r, id) } else { Ok(()) };
         match self.path(t, tests, env) {
-            Some(p) => p.spans.iter().try_for_each(|(a, b)| p.index.tree.range(*a, *b).try_for_each(&mut g)),
-            None => t.rows.iter().try_for_each(g),
+            Some(p) => p.spans.iter().try_for_each(|(a, b)| p.index.tree.range(*a, *b).try_for_each(|x| g(&x.0, x.1))),
+            None => t.rows.iter().try_for_each(|x| g(&x.0, x.1)),
         }
     }
     fn scan(&self, t: &Table, ids: bool, tests: &[B], env: &Env) -> Res<Vec<Row>> {
         let mut out = vec![];
-        self.scan_each(t, tests, env, |(r, id)| { out.push(if ids { with_id(r, *id) } else { r.clone() }); Ok(()) })?;
+        self.scan_each(t, tests, env, |r, id| { out.push(if ids { with_id(r, id) } else { r.clone() }); Ok(()) })?;
         Ok(out)
     }
     /// Roughly how many rows a source has.
@@ -604,7 +604,7 @@ impl<'a> Ctx<'a> {
         let k: Vec<Value> = p.keys.iter().map(|i| keys[*i].clone()).collect();
         if k.iter().any(Value::is_null) { return Ok(()) }
         let (a, b) = p.index.span(&k, &None, &None);
-        'rows: for (r, id) in p.index.tree.range(a, b) {
+        'rows: for (r, id, _) in p.index.tree.range(a, b) {
             let e = Env::of(r, Some(env));
             for b in p.tests { if !test(self.eval(b, &e)?) { continue 'rows } }
             f(if p.ids { with_id(r, *id) } else { r.clone() })?;

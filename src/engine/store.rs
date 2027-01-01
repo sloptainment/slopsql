@@ -13,7 +13,8 @@
 use super::exec::Row;
 use super::tree::Tree;
 use super::value::*;
-use super::{by_id, Db, Engine, Table};
+use super::table::{by_id, Table};
+use super::{Db, Engine};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -393,6 +394,5 @@ fn same(a: &Db, b: &Db) -> bool {
 }
 
 impl Table {
-    pub(super) fn nexts(&self) -> Vec<i64> { self.cols.iter().map(|c| c.next).collect() }
     pub(super) fn snapshot(&self, name: &str) -> Op { Op::Rows(name.into(), self.nexts(), self.rows.clone()) }
 }

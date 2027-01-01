@@ -5,22 +5,23 @@ use rusqlite::{types::ValueRef, Connection};
 use slopsql::engine::{Engine, Outcome};
 use std::time::Instant;
 
-fn lite(c: &Connection, sql: &str) -> Vec<String> {
-    let mut s = c.prepare(sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
+fn fetch(s: &mut rusqlite::Statement, p: impl rusqlite::Params) -> Vec<String> {
     let n = s.column_count();
-    let mut rows = s.query([]).unwrap();
+    let mut rows = s.query(p).unwrap();
     let mut out = vec![];
     while let Some(r) = rows.next().unwrap() {
         out.push((0..n).map(|i| match r.get_ref(i).unwrap() { ValueRef::Null => "-".into(), ValueRef::Integer(i) => i.to_string(), ValueRef::Text(t) => String::from_utf8_lossy(t).into_owned(), v => format!("{v:?}") }).collect::<Vec<String>>().join("|"));
     }
     out
 }
-fn slop(e: &mut Engine, sql: &str) -> Vec<String> {
-    match e.step(sql, 0).1.unwrap_or_else(|e| panic!("{e:?}: {sql}")) {
+fn lite(c: &Connection, sql: &str) -> Vec<String> { fetch(&mut c.prepare(sql).unwrap_or_else(|e| panic!("{e}: {sql}")), []) }
+fn text(o: Outcome) -> Vec<String> {
+    match o {
         Outcome::Rows { cols, rows } => rows.iter().map(|r| r.iter().zip(cols.iter()).map(|(v, c)| if v.is_null() { "-".into() } else { v.show(c.1) }).collect::<Vec<_>>().join("|")).collect(),
         Outcome::Done(_) => vec![],
     }
 }
+fn slop(e: &mut Engine, sql: &str) -> Vec<String> { text(e.step(sql, 0).1.unwrap_or_else(|e| panic!("{e:?}: {sql}"))) }
 /// Best of `n` runs, in seconds.
 fn time<T>(n: usize, mut f: impl FnMut() -> T) -> (f64, T) {
     let mut best = f64::MAX;
@@ -92,6 +93,25 @@ fn run() {
     many("insert, each", 5000, &|i| format!("INSERT INTO orders VALUES ({}, {}, {}, {i}, 'new')", orders + 1 + i, i % customers + 1, i % 3650), true);
     many("update by key, each", 5000, &|i| format!("UPDATE orders SET cents = cents + 1 WHERE id = {}", i * 37 % orders + 1), true);
     many("delete by key, each", 5000, &|i| format!("DELETE FROM orders WHERE id = {}", orders + 1 + i), true);
+
+    // the same with statements both sides prepare once
+    let mut ready = |name: &str, n: i64, sql: &str, f: &dyn Fn(i64) -> Vec<i64>| {
+        let args: Vec<Vec<i64>> = (0..n).map(|i| f(i * 7919 % n)).collect();
+        slop(&mut e, "BEGIN"); lite(&c, "BEGIN");
+        let p = e.prepare(sql).unwrap();
+        let (a, mut x) = time(1, || { let mut out = vec![]; for v in &args { let v: Vec<slopsql::engine::Value> = v.iter().map(|i| (*i).into()).collect(); out.extend(text(e.run_prepared(&p, &v).unwrap())) } out });
+        let mut q = c.prepare(sql).unwrap();
+        let (b, mut y) = time(1, || { let mut out = vec![]; for v in &args { out.extend(fetch(&mut q, rusqlite::params_from_iter(v))) } out });
+        slop(&mut e, "COMMIT"); lite(&c, "COMMIT");
+        x.sort(); y.sort();
+        assert!(x == y, "{name}: different answers");
+        line(name, a / n as f64, b / n as f64, None);
+    };
+    ready("prepared: select by primary key, each", 20000, "SELECT * FROM orders WHERE id = ?", &|i| vec![i * 37 % orders + 1]);
+    ready("prepared: select by index, each", 5000, "SELECT id, cents FROM orders WHERE customer = ?", &|i| vec![i % customers + 1]);
+    ready("prepared: insert, each", 20000, "INSERT INTO orders VALUES (?, ?, ?, ?, 'new')", &|i| vec![orders + 1 + i, i % customers + 1, i % 3650, i]);
+    ready("prepared: update by key, each", 20000, "UPDATE orders SET cents = cents + ? WHERE id = ?", &|i| vec![1, i * 37 % orders + 1]);
+    ready("prepared: delete by key, each", 20000, "DELETE FROM orders WHERE id = ?", &|i| vec![orders + 1 + i]);
     drop((c, e));
 
     // durable commits

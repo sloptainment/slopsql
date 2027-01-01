@@ -82,8 +82,8 @@ pub fn given(n: usize, v: &Value, steps: &[Step]) -> Res<Value> {
 pub enum Work { Query(Plan, Heads), Insert(InsertPlan), Change(ChangePlan) }
 pub enum Supply { Defaults, Rows(Vec<Vec<Option<B>>>), /** and whether its rows are already rows of the table */ Query(Plan, bool) }
 pub type Heads = Rc<[(String, Type)]>;
-pub struct InsertPlan { pub table: String, pub ix: Vec<usize>, pub supply: Supply, pub target: Option<Vec<usize>>, pub update: Option<(Vec<(usize, B)>, Option<B>)>, pub ret: Option<(Heads, Plan)> }
-pub struct ChangePlan { pub table: String, pub ctes: Vec<CtePlan>, pub from: FromPlan, pub filter: Option<B>, pub set: Option<Vec<(usize, B)>>, pub ret: Option<(Heads, Plan)> }
+pub struct InsertPlan { pub table: Rc<str>, /** every column gets a value, in order */ pub full: bool, pub ix: Vec<usize>, pub supply: Supply, pub target: Option<Vec<usize>>, pub update: Option<(Vec<(usize, B)>, Option<B>)>, pub ret: Option<(Heads, Plan)> }
+pub struct ChangePlan { pub table: Rc<str>, pub ctes: Vec<CtePlan>, pub from: FromPlan, pub filter: Option<B>, /** by column */ pub set: Option<Vec<(usize, B)>>, /** the columns written, generated ones included */ pub cols: Rc<[usize]>, /** there are CHECKs or generated columns */ pub checks: bool, pub ret: Option<(Heads, Plan)> }
 
 pub struct Program { pub work: Work, pub slots: Vec<Slot> }
 
