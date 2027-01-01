@@ -251,6 +251,7 @@ impl<'a> Ctx<'a> {
         for c in v {
             let mut rows = self.run(&c.plan, env)?;
             if let Some((step, all)) = &c.step {
+                if let Some(s) = self.plain_step(step, c.id) { self.ctes.borrow_mut().insert(c.id, Rc::new(self.grow(s, *all, rows, env)?)); continue }
                 let mut seen: HashSet<Key> = HashSet::default();
                 if !all { rows.retain(|r| seen.insert(Key(r.to_vec()))) }
                 let mut work = rows.clone();
@@ -265,6 +266,28 @@ impl<'a> Ctx<'a> {
             self.ctes.borrow_mut().insert(c.id, Rc::new(rows));
         }
         Ok(())
+    }
+
+    /// A recursive step that makes at most one new row from each row, looking at nothing else?
+    fn plain_step<'p>(&self, p: &'p Plan, id: usize) -> Option<&'p SelectPlan> {
+        let Node::Select(s) = &p.body else { return None };
+        let lone = matches!(s.from, FromPlan::Cte(i) if i == id) && p.ctes.is_empty() && p.sort.is_empty() && p.distinct_on.is_empty() && p.limit.is_none() && p.offset.is_none() && s.group.is_none() && s.having.is_none() && s.wins.is_empty() && !s.distinct && s.proj.len() == p.cols.len();
+        (lone && s.proj.iter().chain(&s.filter).all(|b| walk(b, &mut |_| {}))).then_some(s)
+    }
+    /// Runs such a step until nothing new comes: each row in turn adds its successor at the end.
+    fn grow(&self, s: &SelectPlan, all: bool, mut rows: Vec<Row>, env: &Env) -> Res<Vec<Row>> {
+        let mut seen: HashSet<Key> = HashSet::default();
+        if !all { rows.retain(|r| seen.insert(Key(r.to_vec()))) }
+        let mut i = 0;
+        while i < rows.len() {
+            let e = Env::of(&rows[i], Some(env));
+            i += 1;
+            if let Some(f) = &s.filter { if !self.holds(f, &e)? { continue } }
+            let r = make_row(s.proj.len(), |k| self.eval(&s.proj[k], &e))?;
+            if all || seen.insert(Key(r.to_vec())) { rows.push(r) }
+            if rows.len() > MAX_ROWS { return err("54000", format!("recursive query passed {MAX_ROWS} rows")) }
+        }
+        Ok(rows)
     }
 
     pub fn run(&self, p: &Plan, env: &Env) -> Res<Vec<Row>> {
@@ -391,6 +414,7 @@ impl<'a> Ctx<'a> {
         let mut g = |r: &Row| if filter.map_or(Ok(true), |f| self.holds(f, &Env::of(r, Some(env))))? { g(r) } else { Ok(()) };
         match f {
             FromPlan::Scan { table, ids: false, tests } => return self.scan_each(&self.db.tables[table], tests, env, |r, _| g(r)),
+            FromPlan::Cte(id) => { let rows = self.ctes.borrow()[id].clone(); return rows.iter().try_for_each(g) }
             FromPlan::Join { kind: JoinKind::Inner, lateral: false, lw, rw, .. } => {
                 let (mut need, mut known) = (vec![false; lw + rw], true);
                 for b in used.iter().copied().chain(filter) { known &= walk(b, &mut |x| if let BK::Ref(0, Src::Row, i) = x.k { need[i] = true }) }
@@ -928,7 +952,9 @@ fn set_op(op: SetOp, all: bool, l: Vec<Row>, r: Vec<Row>) -> Vec<Row> {
 
 fn whole(op: Op, x: i64, y: i64, t: Type) -> Res<i64> {
     if y == 0 && matches!(op, Op::Div | Op::Mod) { return div0() }
-    check_int(match op { Op::Add => x.checked_add(y), Op::Sub => x.checked_sub(y), Op::Mul => x.checked_mul(y), Op::Div => x.checked_div(y), _ => Some(x.wrapping_rem(y)) }, t).map(|v| v.int())
+    let r = match op { Op::Add => x.checked_add(y), Op::Sub => x.checked_sub(y), Op::Mul => x.checked_mul(y), Op::Div => x.checked_div(y), _ => Some(x.wrapping_rem(y)) };
+    let top = match t { Type::SmallInt => i16::MAX as i64, Type::Int => i32::MAX as i64, _ => i64::MAX };
+    match r { Some(i) if (-top - 1..=top).contains(&i) => Ok(i), _ => check_int(None, t).map(|v| v.int()) }
 }
 pub fn arith(op: Op, a: Value, b: Value, t: Type) -> Res<Value> {
     use Value::*;

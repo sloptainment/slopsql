@@ -1093,7 +1093,17 @@ pub fn recast(p: Plan, types: &[Type]) -> Res<Plan> { recast_how(p, types, Cast:
 pub fn recast_how(p: Plan, types: &[Type], how: Cast) -> Res<Plan> {
     if p.cols.iter().zip(types).all(|(c, t)| c.1 == *t) { return Ok(p) }
     let cols: Vec<(String, Type)> = p.cols.iter().zip(types).map(|(c, t)| (c.0.clone(), *t)).collect();
-    let proj = p.cols.iter().zip(types).enumerate().map(|(i, (c, t))| coerce(B { ty: c.1, k: BK::Ref(0, Src::Row, i) }, *t, how).map_err(|e| { let m = format!("column {}: {}", c.0, e.message); e.saying(m) })).collect::<Res<_>>()?;
+    let proj: Vec<B> = p.cols.iter().zip(types).enumerate().map(|(i, (c, t))| coerce(B { ty: c.1, k: BK::Ref(0, Src::Row, i) }, *t, how).map_err(|e| { let m = format!("column {}: {}", c.0, e.message); e.saying(m) })).collect::<Res<_>>()?;
+    // a plain SELECT can make the right type in the first place
+    if let Node::Select(s) = &p.body {
+        let plain = p.sort.is_empty() && p.distinct_on.is_empty() && p.limit.is_none() && p.offset.is_none() && !s.distinct && s.proj.len() == types.len();
+        // a constant would be converted now, and fail even if there are no rows
+        if plain && !s.proj.iter().zip(types).any(|(b, t)| b.ty != *t && (b.ty == Type::Unknown || matches!(b.k, BK::Const(_) | BK::Param(..)))) {
+            let Plan { ctes, body: Node::Select(mut s), .. } = p else { unreachable!() };
+            s.proj = s.proj.into_iter().zip(types).map(|(b, t)| coerce(b, *t, how)).collect::<Res<_>>()?;
+            return Ok(Plan { cols, ctes, body: Node::Select(s), sort: vec![], distinct_on: vec![], limit: None, offset: None, ties: false });
+        }
+    }
     let body = Node::Select(Box::new(SelectPlan { from: FromPlan::Query(Box::new(p)), filter: None, group: None, having: None, wins: vec![], proj, distinct: false }));
     Ok(Plan { cols, ctes: vec![], body, sort: vec![], distinct_on: vec![], limit: None, offset: None, ties: false })
 }

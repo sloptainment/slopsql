@@ -18,6 +18,19 @@ pub struct Ctx {
     pub banned: HashSet<Sym>,
 }
 
+const END: u32 = u32::MAX;
+impl State {
+    fn list(&self, first: u32) -> impl Iterator<Item = u32> + '_ { std::iter::successors(Some(first), |i| Some(self.link[*i as usize]).filter(|i| *i != END)) }
+}
+/// Puts item `i` at the end of a list, and tells whether it is the first.
+fn chain<K: std::hash::Hash + Eq>(m: &mut Map<K, (u32, u32)>, link: &mut Vec<u32>, k: K, i: u32) -> bool {
+    link.resize(i as usize + 1, END);
+    match m.entry(k) {
+        std::collections::hash_map::Entry::Vacant(v) => { v.insert((i, i)); true }
+        std::collections::hash_map::Entry::Occupied(mut o) => { link[std::mem::replace(&mut o.get_mut().1, i) as usize] = i; false }
+    }
+}
+
 #[derive(Default)]
 pub struct Fx(u64);
 impl Hasher for Fx {
@@ -39,9 +52,12 @@ struct Item { rule: u32, dot: u16, origin: usize, prev: (usize, u32), via: Via }
 struct State {
     items: Vec<Item>,
     seen: Set<(u32, u32, u64)>,
-    waiting: Map<Sym, Vec<u32>>,
-    /// completed items by (nonterminal, origin): every alternative reading
-    done: Map<(Sym, u64), Vec<u32>>,
+    /// items whose next symbol is this nonterminal: the first and the last
+    waiting: Map<Sym, (u32, u32)>,
+    /// completed items by (nonterminal, origin), every alternative reading: the first and the last
+    done: Map<(Sym, u64), (u32, u32)>,
+    /// for each item, the next one in its list; an item is in at most one
+    link: Vec<u32>,
     /// symbols after the dot that could not start here, for error messages
     wanted: Vec<Sym>,
     /// terminals to look out for, and those that some item, pruned or not, could start with
@@ -119,6 +135,10 @@ fn run(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: S
     let mut best: Option<(usize, u32)> = None;
     let mut cur = from;
     let mut last = (from, vec![start]);
+    // the step in which each nonterminal was last predicted; the banned ones always were
+    let (mut predicted, mut step) = (vec![0u32; g.by_lhs.len()], 0);
+    for n in &ctx.banned { predicted[(n - nt0) as usize] = u32::MAX }
+    let mut todo: Vec<Sym> = vec![];
     let mut segment = (0, 0); // (next `;`, last `[` before it)
     loop {
         let mut st = c.sets.remove(&cur).unwrap();
@@ -131,14 +151,18 @@ fn run(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: S
             b.lits.get(i).filter(|l| l.start <= p).map(|l| (i, *l))
         });
         if let Some((_, l)) = lit { if l.start == p { st.watch = Some(&cache::content(g)[l.string as usize][..]) } else { probe.as_mut().unwrap().split = true } }
-        let mut predicted: Set<Sym> = Set::default();
-        let mut todo: Vec<Sym> = vec![];
+        step += 1;
+        st.items.reserve(100);
+        st.link.reserve(100);
+        st.waiting.reserve(50);
         if cur == from { todo.push(start) }
         let mut i = 0;
         let mut finished: Option<u32> = None;
         loop {
             while let Some(n) = todo.pop() {
-                if !predicted.insert(n) || ctx.banned.contains(&n) { continue }
+                let known = &mut predicted[(n - nt0) as usize];
+                if *known >= step { continue }
+                *known = step;
                 for &r in &g.by_lhs[(n - nt0) as usize] {
                     if g.rule_first[r as usize].hits(&can) && (bracket || !g.needs_bracket[r as usize]) && !(fast && g.slow[r as usize]) {
                         push(g, &mut st, &can, Item { rule: r, dot: 0, origin: cur, prev: (0, 0), via: Via::Start });
@@ -150,7 +174,7 @@ fn run(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: S
             let rule = &g.rules[it.rule as usize];
             match rule.rhs.get(it.dot as usize) {
                 Some(&n) if n >= nt0 => {
-                    st.waiting.entry(n).or_default().push(i as u32);
+                    chain(&mut st.waiting, &mut st.link, n, i as u32);
                     todo.push(n);
                     if g.nullable[(n - nt0) as usize] {
                         push(g, &mut st, &can, Item { dot: it.dot + 1, prev: (cur, i as u32), via: Via::Null, ..it });
@@ -159,12 +183,11 @@ fn run(g: &'static Grammar, start: Sym, s: &str, from: usize, ctx: &Ctx, stop: S
                 Some(_) => {}
                 None => {
                     if it.origin == from && rule.lhs == start && finished.is_none() { finished = Some(i as u32) }
-                    let same = st.done.entry((rule.lhs, it.origin as u64)).or_default();
-                    same.push(i as u32);
-                    if it.origin != cur && same.len() == 1 {
+                    let first = chain(&mut st.done, &mut st.link, (rule.lhs, it.origin as u64), i as u32);
+                    if it.origin != cur && first {
                         let o = &c.sets[&it.origin];
                         if let Some(w) = o.waiting.get(&rule.lhs) {
-                            for &j in w {
+                            for j in o.list(w.0) {
                                 let k = o.items[j as usize];
                                 push(g, &mut st, &can, Item { dot: k.dot + 1, prev: (it.origin, j), via: Via::Done(i as u32), ..k });
                             }
@@ -236,7 +259,8 @@ fn push(g: &Grammar, st: &mut State, can: &Bits, it: Item) {
             return;
         }
     }
-    if st.seen.insert((it.rule, it.dot as u32, it.origin as u64)) { st.items.push(it) }
+    // a rule is predicted once, as its nonterminal is
+    if it.dot == 0 || st.seen.insert((it.rule, it.dot as u32, it.origin as u64)) { st.items.push(it) }
 }
 
 impl Chart {
@@ -248,7 +272,7 @@ impl Chart {
             let n = lhs(it);
             if g.cyclic[(n - g.nt0()) as usize] { return k }
             let st = &self.sets[&e];
-            st.done.get(&(n, it.origin as u64)).and_then(|v| v.iter().copied().min_by_key(|i| g.rank[st.items[*i as usize].rule as usize])).unwrap_or(k)
+            st.done.get(&(n, it.origin as u64)).and_then(|v| st.list(v.0).min_by_key(|i| g.rank[st.items[*i as usize].rule as usize])).unwrap_or(k)
         };
         let root = best(end, root);
         let mut nodes = vec![];
