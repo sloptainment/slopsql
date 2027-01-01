@@ -44,6 +44,7 @@ impl fmt::Display for Type {
 }
 
 impl Type {
+    pub fn is_whole(self) -> bool { matches!(self, Type::SmallInt | Type::Int | Type::BigInt) }
     pub fn is_text(self) -> bool { matches!(self, Type::Text | Type::Varchar(_) | Type::Char(_)) }
     pub fn is_num(self) -> bool { self.rank() > 0 }
     pub fn is_int(self) -> bool { matches!(self, Type::SmallInt | Type::Int | Type::BigInt) }
@@ -68,6 +69,8 @@ impl Type {
 
 /// Exact decimal: `m / 10^s`, up to 38 digits.
 #[derive(Clone, Copy, Debug)]
+// aligned to 8, not 16, which makes every `Value` a third smaller
+#[repr(Rust, packed(8))]
 pub struct Dec { pub m: i128, pub s: u32 }
 
 fn pow10(n: u32) -> Option<i128> { 10i128.checked_pow(n) }
@@ -198,6 +201,8 @@ pub enum Value {
     Iv(Interval),
 }
 use Value::*;
+
+const _: () = assert!(std::mem::size_of::<Value>() == 32);
 
 pub const DAY: i64 = 86_400_000_000;
 

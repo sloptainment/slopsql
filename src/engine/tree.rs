@@ -118,6 +118,19 @@ impl Tree {
             }
         }
     }
+    /// The first item for which `f` is false; as for `rank`, it must be true up to some point.
+    pub fn after(&self, f: impl Fn(&Entry) -> bool) -> Option<&Entry> {
+        // if the leaf has none, it is the first of the next subtree
+        let (mut next, mut node) = (None, self.root.as_deref()?);
+        loop {
+            match node {
+                Leaf(v) => if let Some(x) = v.get(v.partition_point(&f)) { return Some(x) } else { break },
+                Inner { seps, kids, .. } => { let i = seps[1..].partition_point(&f); next = kids.get(i + 1).or(next); node = &kids[i] }
+            }
+        }
+        node = next?;
+        loop { match node { Leaf(v) => return v.first(), Inner { kids, .. } => node = &kids[0] } }
+    }
     /// The items at positions `a..b`.
     pub fn range(&self, a: usize, b: usize) -> Iter<'_> {
         let b = b.min(self.len);
@@ -215,6 +228,7 @@ mod tests {
             assert_eq!(t.len(), m.len());
             if i % 97 == 0 {
                 assert_eq!(t.rank(|y| y.1 < k), m.range(..k).count());
+                assert_eq!(t.after(|y| y.1 < k).map(|y| y.1), m.range(k..).next().map(|y| *y.0));
                 let (a, b) = (r(m.len() as u64 + 1) as usize, r(m.len() as u64 + 9) as usize);
                 assert!(t.range(a, b).map(|y| y.1).eq(m.keys().copied().skip(a).take(b.saturating_sub(a))));
                 assert_eq!(t.last().map(|y| y.1), m.keys().last().copied());

@@ -51,10 +51,22 @@ pub struct Engine {
     store: Option<Store>,
     /// what the open transaction has changed, kept only when there is a file to save it to
     log: Vec<Op>,
+    /// how to take back what the current statement has done to rows
+    undo: Vec<Undo>,
     /// bytes of an unfinished commit that `open` found and dropped
     pub dropped: u64,
     /// bind and type-check only; DDL still updates the catalog
     pub check_only: bool,
+}
+
+/// A change to take back. Reversing changes costs as much as making them did, where a snapshot
+/// would make every statement copy the nodes it touches.
+enum Undo {
+    /// rows added, from this id on
+    Push(String, u64),
+    /// id, old row, new row
+    Edit(String, Rc<Vec<(u64, Row, Option<Row>)>>),
+    Next(String, Vec<i64>),
 }
 
 impl Table {
@@ -75,6 +87,81 @@ impl Table {
     fn get(&self, id: u64) -> Option<&Row> { self.rows.range(self.rows.rank(|x| x.1 < id), usize::MAX).next().filter(|x| x.1 == id).map(|x| &x.0) }
     /// The next row's id depends only on the rows, so replaying a log gives the same ids.
     fn next_id(&self) -> u64 { self.rows.last().map_or(0, |x| x.1 + 1) }
+    /// Adds many rows at once, or none if any key would clash.
+    fn push_all(&mut self, rows: &[Row]) -> bool {
+        let new: Vec<Entry> = rows.iter().cloned().zip(self.next_id()..).collect();
+        let n = self.uniques.len();
+        let mut trees = vec![];
+        for (i, ix) in self.uniques.iter().chain(&self.indexes).enumerate() {
+            if ix.cols.is_empty() { trees.push(Tree::default()); continue }
+            let cmp = by_cols(&ix.cols);
+            let twins = |a: &Entry, b: &Entry| ix.cols.iter().all(|c| !a.0[*c].is_null() && !b.0[*c].is_null() && a.0[*c].cmp(&b.0[*c]).is_eq());
+            let mut v = new.clone();
+            v.sort_by(&cmp);
+            // adding a few to many goes one by one, in order; otherwise merge the two and build afresh
+            if v.len() < self.rows.len() / 8 {
+                if i < n && (v.windows(2).any(|w| twins(&w[0], &w[1])) || v.iter().any(|x| ix.clash(&x.0).is_some())) { return false }
+                let mut t = ix.tree.clone();
+                for x in v { t.insert(x, &cmp) }
+                trees.push(t);
+                continue;
+            }
+            if !ix.tree.is_empty() {
+                let (mut a, mut b) = (ix.tree.iter().peekable(), std::mem::take(&mut v).into_iter().peekable());
+                v.reserve(ix.tree.len() + new.len());
+                loop {
+                    match (a.peek(), b.peek()) {
+                        (Some(x), Some(y)) => if cmp(x, y).is_lt() { v.push(a.next().unwrap().clone()) } else { v.extend(b.next()) },
+                        (Some(_), None) => v.extend(a.by_ref().cloned()),
+                        (None, Some(_)) => v.extend(b.by_ref()),
+                        (None, None) => break,
+                    }
+                }
+            }
+            if i < n && v.windows(2).any(|w| twins(&w[0], &w[1])) { return false }
+            trees.push(Tree::from_sorted(v));
+        }
+        for (ix, t) in self.uniques.iter_mut().chain(&mut self.indexes).zip(trees) { ix.tree = t }
+        if self.rows.is_empty() { self.rows = Tree::from_sorted(new) } else { for x in new { self.rows.insert(x, by_id) } }
+        true
+    }
+    /// Replaces or removes many rows at once, or none if any key would clash. Returns the old rows.
+    fn edit_all(&mut self, edits: &[(u64, Option<Row>)]) -> Option<Vec<Row>> {
+        let at: HashMap<u64, usize, std::hash::BuildHasherDefault<exec::Fast>> = edits.iter().enumerate().map(|(i, e)| (e.0, i)).collect();
+        let mut old: Vec<Option<Row>> = vec![None; edits.len()];
+        let rows = self.rows.iter().filter_map(|x| match at.get(&x.1) { None => Some(x.clone()), Some(i) => { old[*i] = Some(x.0.clone()); edits[*i].1.clone().map(|r| (r, x.1)) } }).collect();
+        let n = self.uniques.len();
+        let mut trees = vec![];
+        for (i, ix) in self.uniques.iter().chain(&self.indexes).enumerate() {
+            let mut moved: Vec<Entry> = vec![];
+            let mut v: Vec<Entry> = Vec::with_capacity(ix.tree.len());
+            for x in ix.tree.iter() {
+                match at.get(&x.1).map(|i| &edits[*i].1) {
+                    None => v.push(x.clone()),
+                    Some(None) => {}
+                    Some(Some(r)) => if ix.cols.iter().all(|c| in_index(&r[*c], &x.0[*c]).is_eq()) { v.push((r.clone(), x.1)) } else { moved.push((r.clone(), x.1)) },
+                }
+            }
+            if !moved.is_empty() {
+                // two sorted runs, which this sort finds and merges
+                moved.sort_by(by_cols(&ix.cols));
+                v.extend(moved);
+                v.sort_by(by_cols(&ix.cols));
+                if i < n && v.windows(2).any(|w| ix.cols.iter().all(|c| !w[0].0[*c].is_null() && !w[1].0[*c].is_null() && w[0].0[*c].cmp(&w[1].0[*c]).is_eq())) { return None }
+            }
+            trees.push(Tree::from_sorted(v));
+        }
+        for (ix, t) in self.uniques.iter_mut().chain(&mut self.indexes).zip(trees) { ix.tree = t }
+        self.rows = Tree::from_sorted(rows);
+        Some(old.into_iter().map(|r| r.expect("row exists")).collect())
+    }
+    /// Takes back the addition of rows from `first` on.
+    fn pop(&mut self, first: u64) {
+        while let Some(x) = self.rows.last().filter(|x| x.1 >= first).cloned() {
+            for u in self.uniques.iter_mut().chain(&mut self.indexes) { u.remove(&x) }
+            self.rows.remove(&x, by_id);
+        }
+    }
     /// Adds a row; its keys must be known to be free.
     fn push(&mut self, r: Row) {
         let x = (r, self.next_id());
@@ -109,9 +196,13 @@ impl Index {
     fn remove(&mut self, x: &Entry) { if !self.cols.is_empty() { self.tree.remove(x, by_cols(&self.cols)); } }
     /// Another row with this row's key, unless the key has a NULL.
     fn clash(&self, r: &[Value]) -> Option<&Entry> {
-        let k = key_of(r, &self.cols)?;
-        let (a, b) = self.span(&k.0, &None, &None);
-        self.tree.range(a, b).next()
+        if self.cols.iter().any(|c| r[*c].is_null()) { return None }
+        self.first(|i| &r[self.cols[i]])
+    }
+    /// The first entry whose columns are `key(0)`, `key(1)` and so on, none of them null.
+    fn first<'v>(&self, key: impl Fn(usize) -> &'v Value) -> Option<&Entry> {
+        let at = |x: &Entry| self.cols.iter().enumerate().map(|(i, c)| in_index(&x.0[*c], key(i))).find(|o| o.is_ne()).unwrap_or(Ordering::Equal);
+        self.tree.after(|x| at(x).is_lt()).filter(|x| at(x).is_eq())
     }
     /// If the index has exactly these columns in some order: where each of its columns is among them.
     fn order(&self, cols: &[usize]) -> Option<Vec<usize>> {
@@ -146,6 +237,15 @@ impl Engine {
     pub fn open(path: impl AsRef<std::path::Path>) -> Res<Self> {
         let (store, db, dropped) = Store::open(path.as_ref())?;
         Ok(Engine { db, store: Some(store), dropped, ..Self::default() })
+    }
+    /// Does every index hold exactly the rows of its table, in order? For tests.
+    #[doc(hidden)]
+    pub fn consistent(&self) -> bool {
+        self.undo.is_empty() && self.db.tables.values().all(|t| {
+            let mut u = (**t).clone();
+            u.rebuild().is_ok() && t.uniques.iter().chain(&t.indexes).zip(u.uniques.iter().chain(&u.indexes)).all(|(a, b)| a.tree.len() == b.tree.len() && a.tree.iter().zip(b.tree.iter()).all(|(x, y)| x.1 == y.1 && Rc::ptr_eq(&x.0, &y.0)))
+                && t.rows.iter().zip(t.rows.iter().skip(1)).all(|(x, y)| x.1 < y.1)
+        })
     }
     pub fn in_transaction(&self) -> bool { self.tx.is_some() }
 
@@ -204,12 +304,29 @@ impl Engine {
         if self.tx.is_none() && !self.log.is_empty() { let log = std::mem::take(&mut self.log); self.store.as_mut().unwrap().commit(&log)? }
         r
     }
+    fn take_back(&mut self) {
+        for u in std::mem::take(&mut self.undo).into_iter().rev() {
+            let (Undo::Push(t, _) | Undo::Edit(t, _) | Undo::Next(t, _)) = &u;
+            let m = Rc::make_mut(self.db.tables.get_mut(t).unwrap());
+            match &u {
+                Undo::Push(_, first) => m.pop(*first),
+                Undo::Next(_, next) => for (c, n) in m.cols.iter_mut().zip(next) { c.next = *n },
+                Undo::Edit(_, v) => for (id, old, new) in v.iter().rev() {
+                    let old = (old.clone(), *id);
+                    // the failure may have come before some index got the new entry; the old one is gone from all
+                    for u in m.uniques.iter_mut().chain(&mut m.indexes) { if let Some(n) = new { u.remove(&(n.clone(), *id)) } u.add(old.clone()) }
+                    if new.is_some() { m.rows.set(old, by_id); } else { m.rows.insert(old, by_id) }
+                },
+            }
+        }
+    }
     fn note(&mut self, op: impl FnOnce() -> Op) { if self.store.is_some() { self.log.push(op()) } }
 
     fn run(&mut self, s: Stmt) -> Res<Outcome> {
         let done = |t: &str| Ok(Outcome::Done(t.into()));
-        // a failed statement goes back to this; it only copies pointers
-        let before = (!self.check_only && !matches!(s, Stmt::Query(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback(_) | Stmt::Savepoint(_) | Stmt::Release(_))).then(|| self.db.clone());
+        // a failed statement takes back its changes to rows; changes to tables go back to a snapshot
+        let rows_only = matches!(s, Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. } | Stmt::Merge { .. });
+        let before = (!self.check_only && !rows_only && !matches!(s, Stmt::Query(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback(_) | Stmt::Savepoint(_) | Stmt::Release(_))).then(|| self.db.clone());
         let r = match s {
             Stmt::Begin => { if self.tx.is_some() { return err("25001", "a transaction is already in progress") } self.tx = Some(self.db.clone()); return done("BEGIN") }
             Stmt::Commit => { self.tx = None; self.saves.clear(); return done("COMMIT") }
@@ -235,6 +352,8 @@ impl Engine {
             Stmt::Merge { table, alias, using, on, whens } => self.merge(&table, alias, &using, &on, &whens),
         };
         if let (Err(_), Some(d)) = (&r, before) { self.db = d }
+        if r.is_err() && rows_only { self.take_back() }
+        self.undo.clear();
         r
     }
     fn save(&self, n: &str) -> Res<usize> { self.saves.iter().rposition(|s| s.0 == n).map_or_else(|| err("3B001", format!("savepoint {n} does not exist")), Ok) }
@@ -482,12 +601,17 @@ impl Engine {
         for f in &t.foreign {
             let p = &self.db.tables[&f.table];
             let types: Vec<(Type, Type)> = f.cols.iter().zip(&f.refs).map(|(a, b)| (t.cols[*a].ty, p.cols[*b].ty)).collect();
+            let missing = || err("23503", format!("foreign key {} violated: no matching row in {}", f.name, f.table));
             let all: Vec<Row>;
             let rows = match rows { Some(r) => r, None => { all = t.rows.rows().cloned().collect(); &all } };
+            if let (true, Some((ix, order))) = (types.iter().all(|(a, b)| a == b), p.uniques.iter().find_map(|u| Some((u, u.order(&f.refs)?)))) {
+                for r in rows { if !f.cols.iter().any(|c| r[*c].is_null()) && ix.first(|i| &r[f.cols[order[i]]]).is_none() { return missing() } }
+                continue;
+            }
             for r in rows {
                 let Some(k) = key_of(r, &f.cols) else { continue };
                 let k = Key(k.0.into_iter().zip(&types).map(|(v, (a, b))| if a == b { Ok(v) } else { cast(v, *a, *b, Cast::Explicit) }).collect::<Res<_>>()?);
-                if p.matching(&f.refs, &k).is_empty() { return err("23503", format!("foreign key {} violated: no matching row in {}", f.name, f.table)) }
+                if p.matching(&f.refs, &k).is_empty() { return missing() }
             }
         }
         Ok(())
@@ -508,6 +632,7 @@ impl Engine {
         let ix: Vec<usize> = if cols.is_empty() { (0..t.cols.len()).collect() } else { t.cols(cols)? };
         // what each row supplies: None means the column's default
         let mut given: Vec<Vec<Option<Value>>> = vec![];
+        let mut whole: Option<Vec<Row>> = None;
         let mut width = ix.len();
         let cx = Ctx::new(&self.db, now());
         let count = |n: usize| -> Res<()> { if n > ix.len() || (n < ix.len() && !cols.is_empty()) { return err("42601", format!("INSERT has {} target columns but {n} values", ix.len())) } Ok(()) };
@@ -533,13 +658,19 @@ impl Engine {
                 }
             }
             Source::Query(q) => {
-                let p = Binder::new(&self.db).query(q)?;
+                let mut b = Binder::new(&self.db);
+                b.want = Some(ix.iter().map(|i| t.cols[*i].ty).collect());
+                let p = b.query(q)?;
                 count(p.cols.len())?;
                 width = p.cols.len();
                 for i in &ix[..width] { guard(*i)? }
                 let types: Vec<Type> = ix[..width].iter().map(|i| t.cols[*i].ty).collect();
                 let p = recast_how(p, &types, Cast::Assignment)?;
-                if !self.check_only { given = cx.run(&p, &Env::root())?.into_iter().map(|r| r.iter().cloned().map(Some).collect()).collect() }
+                if !self.check_only {
+                    let rows = cx.run(&p, &Env::root())?;
+                    // already rows of this table?
+                    if width == t.cols.len() && ix.iter().copied().eq(0..width) { whole = Some(rows) } else { given = rows.into_iter().map(|r| r.iter().cloned().map(Some).collect()).collect() }
+                }
             }
         }
         // ON CONFLICT
@@ -568,7 +699,8 @@ impl Engine {
         let ret = self.returning(returning, scope)?;
         if self.check_only { return Ok(ret.map_or(Outcome::Done("INSERT 0 0".into()), |r| Outcome::Rows { cols: r.0, rows: vec![] })) }
         let mut next: Vec<i64> = t.cols.iter().map(|c| c.next).collect();
-        let mut fresh: Vec<Row> = vec![];
+        let mut fresh: Vec<Row> = whole.unwrap_or_default();
+        for r in &fresh { Self::check_row(&cx, &t, r)? }
         for g in given {
             let mut r: Vec<Value> = vec![Value::Null; t.cols.len()];
             let mut set = vec![false; t.cols.len()];
@@ -586,6 +718,12 @@ impl Engine {
         drop(t);
         let mut changed: Vec<Row> = vec![];
         let mut touched: HashSet<u64> = HashSet::new();
+        // in bulk if nothing clashes; otherwise one by one, to report the first clash or resolve it
+        if target.is_none() && fresh.len() >= 16 && Rc::make_mut(self.db.tables.get_mut(name).unwrap()).push_all(&fresh) {
+            self.undo.push(Undo::Push(name.into(), start));
+            if self.store.is_some() { self.log.push(Op::Push(name.into(), fresh.clone())) }
+            changed = std::mem::take(&mut fresh);
+        }
         for r in fresh {
             let m = Rc::make_mut(self.db.tables.get_mut(name).unwrap());
             if let Some(at) = target.as_ref().and_then(|t| t.iter().find_map(|i| m.uniques[*i].clash(&r))).map(|x| x.1) {
@@ -608,13 +746,18 @@ impl Engine {
                 continue;
             }
             if let Some(u) = m.uniques.iter().find(|u| u.clash(&r).is_some()) { return duplicate(&u.name) }
+            if !matches!(self.undo.last(), Some(Undo::Push(t, _)) if t == name) { self.undo.push(Undo::Push(name.into(), m.next_id())) }
             m.push(r.clone());
-            self.note(|| Op::Push(name.into(), r.clone()));
+            self.note(|| Op::Push(name.into(), vec![r.clone()]));
             changed.push(r);
         }
         self.check_parents(name, Some(&changed))?;
-        if self.db.tables[name].nexts() != next { self.note(|| Op::Next(name.into(), next.clone())) }
-        for (c, n) in Rc::make_mut(self.db.tables.get_mut(name).unwrap()).cols.iter_mut().zip(next) { c.next = n }
+        let was = self.db.tables[name].nexts();
+        if was != next {
+            self.note(|| Op::Next(name.into(), next.clone()));
+            self.undo.push(Undo::Next(name.into(), was));
+            for (c, n) in Rc::make_mut(self.db.tables.get_mut(name).unwrap()).cols.iter_mut().zip(next) { c.next = n }
+        }
         let n = changed.len();
         self.finish(ret, changed, format!("INSERT 0 {n}"))
     }
@@ -702,6 +845,7 @@ impl Engine {
             edits.push((at, new));
         }
         drop(cx);
+        drop(t);
         let k = edits.len();
         self.replace(name, edits)?;
         self.finish(ret, shown, format!("{} {k}", if set.is_some() { "UPDATE" } else { "DELETE" }))
@@ -712,10 +856,12 @@ impl Engine {
         if edits.is_empty() { return Ok(()) }
         self.note(|| Op::Edit(name.into(), edits.clone()));
         let m = Rc::make_mut(self.db.tables.get_mut(name).unwrap());
-        let mut old: Vec<(Row, Option<Row>)> = vec![];
+        let mut old: Vec<(u64, Row, Option<Row>)> = vec![];
         // all old keys go before any new one comes, so rows can swap keys
         let mut add: Vec<(usize, Entry)> = vec![];
         let n = m.uniques.len();
+        let many = edits.len() >= 32 && edits.len() > m.rows.len() / 8;
+        let edits = match if many { m.edit_all(&edits) } else { None } { Some(was) => { old = edits.into_iter().zip(was).map(|((id, new), was)| (id, was, new)).collect(); vec![] } None => edits };
         for (id, new) in edits {
             let was = match &new { Some(r) => m.rows.set((r.clone(), id), by_id), None => m.rows.remove(&(Rc::from([]), id), by_id) }.expect("row exists");
             for (i, u) in m.uniques.iter_mut().chain(&mut m.indexes).enumerate() {
@@ -724,18 +870,20 @@ impl Engine {
                     _ => { u.remove(&was); if let Some(r) = &new { add.push((i, (r.clone(), id))) } }
                 }
             }
-            old.push((was.0, new));
+            old.push((id, was.0, new));
         }
+        let old = Rc::new(old);
+        self.undo.push(Undo::Edit(name.into(), old.clone()));
         for (i, x) in add {
             if i < n { if m.uniques[i].clash(&x.0).is_some() { return duplicate(&m.uniques[i].name) } m.uniques[i].add(x) } else { m.indexes[i - n].add(x) }
         }
-        let news: Vec<Row> = old.iter().filter_map(|o| o.1.clone()).collect();
+        let news: Vec<Row> = old.iter().filter_map(|o| o.2.clone()).collect();
         // children first: a cascade may be what makes the new state valid
         let kids: Vec<(String, Foreign)> = self.db.tables.iter().flat_map(|(k, t)| t.foreign.iter().filter(|f| f.table == name).map(|f| (k.clone(), f.clone()))).collect();
         for (kid, f) in kids {
             let p = &self.db.tables[name];
             let mut moved: HashMap<Key, Option<Vec<Value>>> = HashMap::new();
-            for (o, n) in &old {
+            for (_, o, n) in old.iter() {
                 let Some(k) = key_of(o, &f.refs) else { continue };
                 if n.as_ref().is_some_and(|n| key_of(n, &f.refs).as_ref() == Some(&k)) || !p.matching(&f.refs, &k).is_empty() { continue }
                 moved.insert(k, n.as_ref().map(|n| f.refs.iter().map(|c| n[*c].clone()).collect()));
@@ -765,6 +913,7 @@ impl Engine {
                 Self::check_row(&cx, &c, &v)?;
                 edits.push((i, Some(v.into())));
             }
+            drop(c);
             self.replace(&kid, edits)?;
         }
         self.check_parents(name, Some(&news))
@@ -819,12 +968,14 @@ impl Engine {
             }
         }
         drop(cx);
+        let heads: Vec<(String, Type)> = t.cols.iter().map(|c| (c.name.clone(), c.ty)).collect();
+        drop(t);
         let count = edits.len() + fresh.len();
         self.replace(name, edits)?;
         for (ix, v) in fresh {
             let lit = |v: Option<Value>, ty| match v { Some(v) => Expr { pos: 0, kind: ExprKind::Lit(v, ty) }, None => Expr { pos: 0, kind: ExprKind::Default } };
-            let row = v.into_iter().zip(&ix).map(|(v, i)| lit(v, t.cols[*i].ty)).collect();
-            let cols: Vec<String> = ix.iter().map(|i| t.cols[*i].name.clone()).collect();
+            let row = v.into_iter().zip(&ix).map(|(v, i)| lit(v, heads[*i].1)).collect();
+            let cols: Vec<String> = ix.iter().map(|i| heads[*i].0.clone()).collect();
             self.insert(name, None, &cols, Source::Query(lower::plain(Body::Values(vec![row]))), None, &[], false)?;
         }
         Ok(Outcome::Done(format!("MERGE {count}")))

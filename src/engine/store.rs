@@ -30,8 +30,8 @@ pub(super) enum Op {
     Ddl(String),
     /// the whole content of a table
     Rows(String, Vec<i64>, Tree),
-    /// its id is one more than the last
-    Push(String, Row),
+    /// ids go on from the last
+    Push(String, Vec<Row>),
     /// by row id
     Edit(String, Vec<(u64, Option<Row>)>),
     /// version 1: by position
@@ -103,8 +103,9 @@ impl Out {
                     let run = ops[i - 1..].iter().take_while(|o| matches!(o, Op::Push(u, _) if u == t)).count();
                     self.0.push(3);
                     self.s(t);
-                    self.n(run as u64);
-                    for o in &ops[i - 1..i - 1 + run] { if let Op::Push(_, r) = o { self.row(r) } }
+                    let rows = || ops[i - 1..i - 1 + run].iter().flat_map(|o| if let Op::Push(_, r) = o { &r[..] } else { &[] });
+                    self.n(rows().count() as u64);
+                    for r in rows() { self.row(r) }
                     i += run - 1;
                 }
                 Op::Edit(t, e) | Op::EditAt(t, e) => {
@@ -163,7 +164,7 @@ impl In<'_> {
         out.push(match self.b()? {
             1 => Op::Ddl(self.s()?),
             2 => Op::Rows(self.s()?, self.many(Self::i)?, Tree::from_sorted(self.many(Self::row)?.into_iter().zip(0..).collect())),
-            3 => { let t = self.s()?; for r in self.many(Self::row)? { out.push(Op::Push(t.clone(), r)) } return Some(()) }
+            3 => Op::Push(self.s()?, self.many(Self::row)?),
             k @ (4 | 7) => (if k == 7 { Op::Edit } else { Op::EditAt })(self.s()?, self.many(|s| { let at = s.n()?; Some((at, match s.b()? { 0 => None, 1 => Some(s.row()?), _ => return None })) })?),
             5 => Op::Next(self.s()?, self.many(Self::i)?),
             6 => {
@@ -202,11 +203,11 @@ impl Loader {
                 self.ddl.push(sql);
             }
             Op::Rows(t, next, rows) => { self.next(&t, next)?; self.written += rows.len(); self.rows.insert(t, rows); }
-            Op::Push(t, r) => {
-                self.written += 1;
+            Op::Push(t, new) => {
+                self.written += new.len();
                 let rows = self.rows.entry(t).or_default();
                 let id = rows.last().map_or(0, |x| x.1 + 1);
-                rows.insert((r, id), by_id);
+                if rows.is_empty() { *rows = Tree::from_sorted(new.into_iter().zip(0..).collect()) } else { for x in new.into_iter().zip(id..) { rows.insert(x, by_id) } }
             }
             Op::EditAt(t, edits) => {
                 let ids: Vec<u64> = self.rows.get(&t).map_or(vec![], |r| r.iter().map(|x| x.1).collect());

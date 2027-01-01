@@ -87,30 +87,33 @@ plain SQL text every time; SQLite parses it, slopsql usually reuses an earlier p
 
 | | slopsql | SQLite | ratio | fresh parse |
 |---|--:|--:|--:|--:|
-| insert 10000 rows, one statement | 23.10 ms | 4.38 ms | 5.3x slower | 1.14 ms |
-| insert 200000 rows, one statement | 825.28 ms | 151.89 ms | 5.4x slower | 1.81 ms |
-| create an index | 60.39 ms | 54.57 ms | 1.1x slower | 190.2 us |
-| create a second index | 69.43 ms | 63.26 ms | 1.1x slower | 281.6 us |
-| count rows | 6.7 us | 11.8 us | 1.8x faster | 164.7 us |
-| filter without an index, then sum | 9.61 ms | 6.96 ms | 1.4x slower | 643.3 us |
-| text search (LIKE) | 29.58 ms | 12.26 ms | 2.4x slower | 344.8 us |
-| range on an index (1%) | 137.0 us | 111.4 us | 1.2x slower | 639.3 us |
-| group by | 29.93 ms | 20.05 ms | 1.5x slower | 774.2 us |
-| join everything, then group | 117.47 ms | 94.05 ms | 1.2x slower | 1.10 ms |
-| join through an index | 301.5 us | 311.2 us | 1.0x faster | 1.11 ms |
-| correlated EXISTS | 39.32 ms | 81.03 ms | 2.1x faster | 1.03 ms |
-| top 10 without an index | 9.86 ms | 12.56 ms | 1.3x faster | 649.8 us |
-| top 10 from an index | 15.5 us | 6.2 us | 2.5x slower | 666.1 us |
-| highest value from an index | 7.8 us | 2.7 us | 2.9x slower | 261.4 us |
-| window function | 161.58 ms | 235.24 ms | 1.5x faster | 992.0 us |
-| sort everything | 437.47 ms | 354.01 ms | 1.2x slower | 914.9 us |
-| select by primary key, each | 11.9 us | 4.1 us | 2.9x slower | 184.1 us |
-| select by index, each | 21.3 us | 14.1 us | 1.5x slower | 366.6 us |
-| insert, each | 26.6 us | 5.0 us | 5.4x slower | 399.7 us |
-| update by key, each | 31.8 us | 4.8 us | 6.6x slower | 321.6 us |
-| delete by key, each | 21.1 us | 3.9 us | 5.4x slower | 173.7 us |
-| insert and commit to disk, each (SQLite WAL) | 149.2 us | 157.8 us | 1.1x faster |  |
-| insert and commit to disk, each (SQLite DELETE) | 149.2 us | 527.5 us | 3.5x faster |  |
+| insert 10000 rows, one statement | 10.48 ms | 4.17 ms | 2.5x slower | 1.16 ms |
+| insert 200000 rows, one statement | 309.16 ms | 153.77 ms | 2.0x slower | 1.79 ms |
+| create an index | 55.46 ms | 54.77 ms | 1.0x slower | 200.4 us |
+| create a second index | 61.88 ms | 65.06 ms | 1.1x faster | 296.4 us |
+| count rows | 6.0 us | 11.6 us | 1.9x faster | 163.1 us |
+| filter without an index, then sum | 6.73 ms | 6.73 ms | 1.0x slower | 659.7 us |
+| text search (LIKE) | 25.23 ms | 12.24 ms | 2.1x slower | 332.3 us |
+| range on an index (1%) | 145.0 us | 111.4 us | 1.3x slower | 644.6 us |
+| group by | 24.39 ms | 20.02 ms | 1.2x slower | 820.7 us |
+| join everything, then group | 118.66 ms | 95.72 ms | 1.2x slower | 1.14 ms |
+| join through an index | 250.8 us | 319.4 us | 1.3x faster | 1.09 ms |
+| correlated EXISTS | 40.56 ms | 80.60 ms | 2.0x faster | 940.9 us |
+| top 10 without an index | 7.30 ms | 12.57 ms | 1.7x faster | 658.7 us |
+| top 10 from an index | 13.5 us | 6.4 us | 2.1x slower | 639.8 us |
+| highest value from an index | 7.0 us | 2.7 us | 2.6x slower | 261.6 us |
+| window function | 140.60 ms | 235.03 ms | 1.7x faster | 953.2 us |
+| sort everything | 376.98 ms | 355.06 ms | 1.1x slower | 911.5 us |
+| copy a table | 37.20 ms | 34.45 ms | 1.1x slower | 163.0 us |
+| update every row | 136.05 ms | 28.36 ms | 4.8x slower | 201.4 us |
+| delete half the rows | 50.22 ms | 17.05 ms | 2.9x slower | 232.6 us |
+| select by primary key, each | 10.9 us | 4.0 us | 2.8x slower | 190.3 us |
+| select by index, each | 20.0 us | 14.9 us | 1.3x slower | 388.2 us |
+| insert, each | 17.9 us | 5.3 us | 3.4x slower | 417.5 us |
+| update by key, each | 24.6 us | 5.0 us | 4.9x slower | 298.0 us |
+| delete by key, each | 15.2 us | 4.1 us | 3.7x slower | 165.0 us |
+| insert and commit to disk, each (SQLite WAL) | 125.3 us | 162.7 us | 1.3x faster |  |
+| insert and commit to disk, each (SQLite DELETE) | 125.3 us | 569.2 us | 4.5x faster |  |
 
 "Fresh parse" is what a statement costs extra the first time. The parser interprets ISO's grammar
 directly, which takes 0.2 to 1 ms, so parses are reused: statements that differ only in numbers,
@@ -125,12 +128,13 @@ customers):
 | join | slopsql best order | slopsql worst order | SQLite best | SQLite worst |
 |---|--:|--:|--:|--:|
 | one customer's items, 4 tables | 0.11 ms | 0.14 ms | 0.03 ms | 0.04 ms |
-| one customer by name, 3 tables | 0.11 ms | 0.15 ms | 33.63 ms | 34.22 ms |
-| one region, one product, 5 tables | 0.25 ms | 0.34 ms | 31.69 ms | 32.55 ms |
-| everything, 3 tables | 77.46 ms | 86.45 ms | 40.32 ms | 40.68 ms |
+| one customer by name, 3 tables | 0.10 ms | 0.15 ms | 33.77 ms | 34.42 ms |
+| one region, one product, 5 tables | 0.24 ms | 0.32 ms | 31.78 ms | 32.55 ms |
+| everything, 3 tables | 67.68 ms | 73.64 ms | 39.99 ms | 40.91 ms |
 
 To repeat it: `cd tools/bench && cargo run --release`, and the same with `--bin joins`.
-`tools/compare_joins.py` checks random joins against PostgreSQL. `tools/compare_builds.py` checks that
+`tools/compare_joins.py` checks random joins against PostgreSQL, and `tools/compare_writes.py` random
+writes, many of them failing. `tools/compare_builds.py` checks that
 queries give the same rows with and without indexes.
 
 ## How a statement is judged

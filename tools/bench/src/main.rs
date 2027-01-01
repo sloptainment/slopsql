@@ -70,6 +70,10 @@ fn run() {
     once("window function", "SELECT MAX(r) FROM (SELECT RANK() OVER (PARTITION BY customer ORDER BY cents DESC, id) AS r FROM orders) AS t", 3);
     once("sort everything", "SELECT MAX(x) FROM (SELECT note || id AS x FROM orders ORDER BY note, id LIMIT 1000000) AS t", 3);
 
+    once("copy a table", "CREATE TABLE copy AS SELECT * FROM orders", 1);
+    once("update every row", "UPDATE copy SET cents = cents + 1", 1);
+    once("delete half the rows", "DELETE FROM copy WHERE id % 2 = 0", 1);
+
     // many small statements; times are per statement
     let mut many = |name: &str, n: i64, f: &dyn Fn(i64) -> String, tx: bool| {
         let sql: Vec<String> = (0..n).map(|i| f(i * 7919 % n)).collect();

@@ -205,6 +205,8 @@ impl<'a> V<'a> {
     fn node(&mut self, n: u32) {
         const SQ: &[&str] = SCOPES;
         match self.t.name(n) {
+            // a short plain one has nothing to check
+            "regular identifier" if self.text(n).len() <= 128 && self.text(n).is_ascii() && !self.text(n).starts_with('"') => {}
             "regular identifier" | "delimited identifier" | "Unicode delimited identifier" => match normal(self.text(n)) {
                 Err(m) => self.err(n, m),
                 Ok(v) if v.chars().count() > 128 => self.ansi(n, "identifier is longer than 128 characters"),
@@ -272,8 +274,9 @@ impl<'a> V<'a> {
             }
             "from constructor" | "from subquery" => {
                 let c = self.kid(n, "insert column list").map(|l| self.find(l, &["column name"], &[]).len());
+                let Some(c) = c else { return };
                 let d = self.kid(n, "contextually typed table value constructor").or_else(|| self.kid(n, "query expression")).and_then(|q| self.degree(q));
-                if let (Some(c), Some(d)) = (c, d) { if c != d { self.err(n, format!("INSERT names {c} columns but supplies {d} values")) } }
+                if let Some(d) = d { if c != d { self.err(n, format!("INSERT names {c} columns but supplies {d} values")) } }
             }
             "query expression body" | "query term" if self.kids(n).len() > 1 && self.kid(n, "corresponding spec").is_none() => {
                 let (a, b) = (self.degree(self.kids(n)[0]), self.degree(*self.kids(n).last().unwrap()));

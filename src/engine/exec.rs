@@ -129,6 +129,7 @@ impl<'a> Ctx<'a> {
                 let (x, y) = (self.eval(x, env)?, self.eval(y, env)?);
                 if x.is_null() || y.is_null() { Null } else { Bool(holds(*op, x.cmp(&y))) }
             }
+            BK::Arith(..) if b.ty.is_whole() => self.whole(b, env)?.map_or(Null, Int),
             BK::Arith(op, x, y) => { let (x, y) = (self.eval(x, env)?, self.eval(y, env)?); if x.is_null() || y.is_null() { Null } else { arith(*op, x, y, b.ty)? } }
             BK::IsNull(x) => Bool(match peek(x, env) { Some(v) => v.is_null(), None => self.eval(x, env)?.is_null() }),
             BK::IsTruth(x, t) => Bool(self.eval(x, env)?.truth() == *t),
@@ -162,6 +163,21 @@ impl<'a> Ctx<'a> {
             }
             BK::Sub(s) => self.sub(s, env)?,
         })
+    }
+    /// An integer expression, without going through a `Value` at every step.
+    fn whole(&self, b: &B, env: &Env) -> Res<Option<i64>> {
+        if let Some(v) = peek(b, env) { if let Value::Int(i) = v { return Ok(Some(*i)) } }
+        if let BK::Arith(op, x, y) = &b.k {
+            if x.ty.is_whole() && y.ty.is_whole() {
+                let (x, y) = (self.whole(x, env)?, self.whole(y, env)?);
+                let (Some(x), Some(y)) = (x, y) else { return Ok(None) };
+                return whole(*op, x, y, b.ty).map(Some);
+            }
+            let (x, y) = (self.eval(x, env)?, self.eval(y, env)?);
+            if x.is_null() || y.is_null() { return Ok(None) }
+            return arith(*op, x, y, b.ty).map(|v| Some(v.int()));
+        }
+        Ok(match self.eval(b, env)? { Value::Null => None, v => Some(v.int()) })
     }
     fn sub(&self, s: &Sub, env: &Env) -> Res<Value> {
         let lhs = s.lhs.iter().map(|x| self.eval(x, env)).collect::<Res<Vec<_>>>()?;
@@ -402,6 +418,16 @@ impl<'a> Ctx<'a> {
     }
 
     fn select(&self, s: &SelectPlan, env: &Env) -> Res<Vec<Row>> {
+        if s.group.is_none() && s.having.is_none() && s.wins.is_empty() {
+            let (mut out, mut seen, mut row) = (vec![], HashSet::default(), Vec::with_capacity(s.proj.len()));
+            self.each(&s.from, s.filter.as_ref(), env, &mut |r| {
+                let e = Env::of(r, Some(env));
+                for b in &s.proj { row.push(self.eval(b, &e)?) }
+                if !s.distinct || seen.insert(Key(row.clone())) { out.push(row.drain(..).collect()) } else { row.clear() }
+                Ok(())
+            })?;
+            return Ok(out);
+        }
         let (rows, aggs) = match &s.group {
             Some(g) if g.sets.len() == 1 && (0..g.keys.len()).all(|k| g.sets[0].contains(&k)) && g.aggs.iter().all(|p| p.order.is_empty()) => self.stream(s, g, env)?,
             g => {
@@ -827,11 +853,15 @@ fn set_op(op: SetOp, all: bool, l: Vec<Row>, r: Vec<Row>) -> Vec<Row> {
     }
 }
 
+fn whole(op: Op, x: i64, y: i64, t: Type) -> Res<i64> {
+    if y == 0 && matches!(op, Op::Div | Op::Mod) { return div0() }
+    check_int(match op { Op::Add => x.checked_add(y), Op::Sub => x.checked_sub(y), Op::Mul => x.checked_mul(y), Op::Div => x.checked_div(y), _ => Some(x.wrapping_rem(y)) }, t).map(|v| v.int())
+}
 pub fn arith(op: Op, a: Value, b: Value, t: Type) -> Res<Value> {
     use Value::*;
     let over = |f: f64| if f.is_infinite() && a.f64().is_finite() && b.f64().is_finite() { err("22003", "value out of range: overflow") } else { Ok(Dbl(if t == Type::Real { f as f32 as f64 } else { f })) };
     Ok(match (op, &a, &b) {
-        (Op::Concat, ..) => Value::str(format!("{}{}", a.text(), b.text())),
+        (Op::Concat, ..) => { let (x, y) = (a.text(), b.text()); let mut s = String::with_capacity(x.len() + y.len()); s.push_str(x); s.push_str(y); Value::str(s) }
         (Op::Pow, ..) => func::power(a.f64(), b.f64())?,
         (Op::Add, Date(d), Int(i)) | (Op::Sub, Date(d), Int(i)) => match i32::try_from(if op == Op::Add { *d as i64 + i } else { *d as i64 - i }) { Ok(d) => Date(d), Err(_) => return err("22008", "date out of range") },
         (Op::Sub, Date(x), Date(y)) => Int(*x as i64 - *y as i64),
@@ -845,10 +875,7 @@ pub fn arith(op: Op, a: Value, b: Value, t: Type) -> Res<Value> {
         (Op::Sub, Iv(x), Iv(y)) => Iv(x.add(y.neg())),
         (Op::Mul, Iv(x), _) => Iv(x.scale(b.f64())),
         (Op::Div, Iv(x), _) => { if b.f64() == 0.0 { return div0() } Iv(x.scale(1.0 / b.f64())) }
-        (_, Int(x), Int(y)) if !matches!(t, Type::Numeric(_)) => {
-            if *y == 0 && matches!(op, Op::Div | Op::Mod) { return div0() }
-            check_int(match op { Op::Add => x.checked_add(*y), Op::Sub => x.checked_sub(*y), Op::Mul => x.checked_mul(*y), Op::Div => x.checked_div(*y), _ => Some(x.wrapping_rem(*y)) }, t)?
-        }
+        (_, Int(x), Int(y)) if !matches!(t, Type::Numeric(_)) => Int(whole(op, *x, *y, t)?),
         (_, Dbl(x), Dbl(y)) => match op {
             Op::Add => over(x + y)?, Op::Sub => over(x - y)?, Op::Mul => over(x * y)?,
             _ => { if *y == 0.0 { return div0() } over(x / y)? }

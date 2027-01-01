@@ -91,7 +91,9 @@ struct AggState { keys: Vec<B>, aggs: Vec<AggPlan>, inside: bool }
 struct FrameState { scope: Scope, agg: Option<AggState>, wins: Option<Vec<WinPlan>>, windows: Vec<(String, Window)>, no_agg: &'static str }
 struct CteInfo { name: String, id: usize, cols: Vec<(String, Type)>, volatile: bool }
 
-pub struct Binder<'a> { db: &'a Db, frames: Vec<FrameState>, ctes: Vec<CteInfo>, next: usize, low: usize, volatile: bool }
+pub struct Binder<'a> { db: &'a Db, frames: Vec<FrameState>, ctes: Vec<CteInfo>, next: usize, low: usize, volatile: bool,
+    /// column types an INSERT expects from its query, for literals with no type of their own
+    pub want: Option<Vec<Type>> }
 
 fn konst(v: Value, ty: Type) -> B { B { ty, k: BK::Const(v) } }
 fn at<T>(p: usize, r: Res<T>) -> Res<T> { r.map_err(|e| e.at(p)) }
@@ -226,7 +228,7 @@ fn label(e: &Expr) -> String {
 }
 
 impl<'a> Binder<'a> {
-    pub fn new(db: &'a Db) -> Self { Binder { db, frames: vec![], ctes: vec![], next: 0, low: usize::MAX, volatile: false } }
+    pub fn new(db: &'a Db) -> Self { Binder { db, frames: vec![], ctes: vec![], next: 0, low: usize::MAX, volatile: false, want: None } }
     fn id(&mut self) -> usize { self.next += 1; self.next }
     pub fn push_scope(&mut self, scope: Scope) { self.frames.push(FrameState { scope, agg: None, wins: None, windows: vec![], no_agg: "here" }) }
     pub fn pop_scope(&mut self) -> Scope { self.frames.pop().unwrap().scope }
@@ -289,10 +291,11 @@ impl<'a> Binder<'a> {
         Ok(out)
     }
     fn query_in(&mut self, q: &Query) -> Res<Plan> {
+        let want = self.want.take();
         let ctes = self.with(&q.with, q.recursive)?;
         let mut p = match &q.body {
-            Body::Select(s) => self.select(s, &q.order)?,
-            Body::Nested(n) if q.order.is_empty() && q.limit.is_none() && q.offset.is_none() => self.query(n)?,
+            Body::Select(s) => self.select(s, &q.order, want)?,
+            Body::Nested(n) if q.order.is_empty() && q.limit.is_none() && q.offset.is_none() => { self.want = want; self.query(n)? }
             b => {
                 let mut p = self.body(b)?;
                 let mut s = Scope::default();
@@ -326,7 +329,7 @@ impl<'a> Binder<'a> {
     fn body(&mut self, b: &Body) -> Res<Plan> {
         let simple = |cols, body| Plan { cols, ctes: vec![], body, sort: vec![], distinct_on: vec![], limit: None, offset: None, ties: false };
         Ok(match b {
-            Body::Select(s) => self.select(s, &[])?,
+            Body::Select(s) => self.select(s, &[], None)?,
             Body::Nested(q) => { let p = self.query(q)?; simple(p.cols.clone(), Node::Nested(Box::new(p))) }
             Body::Table(n, pos) => { let (f, s) = at(*pos, self.named(n, &Alias::default()))?; simple(s.cols.into_iter().map(|c| (c.name, c.ty)).collect(), Node::Rows(f)) }
             Body::Values(rows) => {
@@ -354,16 +357,16 @@ impl<'a> Binder<'a> {
         })
     }
 
-    fn select(&mut self, s: &Select, order: &[Order]) -> Res<Plan> {
+    fn select(&mut self, s: &Select, order: &[Order], want: Option<Vec<Type>>) -> Res<Plan> {
         let (mut from, scope) = self.from_list(&s.from)?;
         self.push_scope(scope);
-        let r = self.select_in(s, order, &mut from);
+        let r = self.select_in(s, order, &mut from, &want.unwrap_or_default());
         self.frames.pop();
         r
     }
     fn top(&mut self) -> &mut FrameState { self.frames.last_mut().unwrap() }
 
-    fn select_in(&mut self, s: &Select, order: &[Order], from: &mut FromPlan) -> Res<Plan> {
+    fn select_in(&mut self, s: &Select, order: &[Order], from: &mut FromPlan, want: &[Type]) -> Res<Plan> {
         self.top().no_agg = "in WHERE";
         let mut filter = None;
         if let Some(f) = &s.filter {
@@ -424,7 +427,8 @@ impl<'a> Binder<'a> {
         let mut proj = vec![];
         let mut cols = vec![];
         for (i, n) in &items {
-            let b = settle(match i { It::Col(c) => self.column_checked(*c, 0)?, It::Expr(e) => self.expr(e)? })?;
+            let b = match i { It::Col(c) => self.column_checked(*c, 0)?, It::Expr(e) => self.expr(e)? };
+            let b = match want.get(proj.len()) { Some(t) if b.ty == Type::Unknown => coerce(b, *t, Cast::Assignment)?, _ => settle(b)? };
             cols.push((n.clone(), b.ty));
             proj.push(b);
         }
@@ -502,7 +506,7 @@ impl<'a> Binder<'a> {
             (FromPlan::Scan { table: name.into(), ids: false, tests: vec![] }, t.cols.iter().map(|c| (c.name.clone(), c.ty)).collect(), true)
         } else if let Some(v) = self.db.views.get(name) {
             // a view sees neither the caller's columns nor its WITH queries
-            let mut b = Binder { db: self.db, frames: vec![], ctes: vec![], next: self.next, low: usize::MAX, volatile: false };
+            let mut b = Binder { db: self.db, frames: vec![], ctes: vec![], next: self.next, low: usize::MAX, volatile: false, want: None };
             let p = b.query(&v.query)?;
             self.next = b.next;
             let cols = p.cols.iter().enumerate().map(|(i, c)| (v.cols.get(i).unwrap_or(&c.0).clone(), c.1)).collect();
@@ -646,7 +650,7 @@ impl<'a> Binder<'a> {
         self.push_scope(scope);
         let s = Select { items: items.to_vec(), ..Select::default() };
         if s.items.iter().any(|i| matches!(i, Item::Expr(e, _) if has_agg(e))) { return err("42803", "aggregate functions are not allowed in RETURNING") }
-        self.select_in(&s, &[], &mut FromPlan::One)
+        self.select_in(&s, &[], &mut FromPlan::One, &[])
     }
     /// Column `i` of an `n`-column subquery that returns one row.
     pub fn sub_column(&mut self, q: &Query, i: usize, n: usize) -> Res<B> {
