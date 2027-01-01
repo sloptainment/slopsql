@@ -6,7 +6,7 @@ slopsql: SQL:2023 (ISO/IEC 9075:2023) parser and validator that also takes Postg
 
   slopsql check [--strict] [--as CONTEXT] [FILE...]   validate (stdin if no FILE)
   slopsql check --catalog [FILE...]   also check names and types against the script's own tables
-  slopsql run [FILE...]               execute on an empty in-memory database (prompt if no FILE)
+  slopsql run [--db DATABASE] [FILE...]   execute (prompt if no FILE); --db keeps the data in a file
   slopsql tree [--strict] [--full] [--as CONTEXT] [FILE]   print the syntax tree
 
 --strict  SQL:2023 only, no PostgreSQL syntax
@@ -52,19 +52,18 @@ fn execute(db: &mut engine::Engine, f: &str, sql: &str) -> usize {
     }
 }
 
-fn prompt() -> i32 {
-    let mut db = engine::Engine::new();
+fn prompt(db: &mut engine::Engine, file: Option<&str>) -> i32 {
     let (mut buf, mut line) = (String::new(), String::new());
     let tty = std::io::stdin().is_terminal();
-    if tty { println!("slopsql: in-memory, nothing is saved. End statements with ; and quit with \\q") }
+    if tty { println!("slopsql: {}. End statements with ; and quit with \\q", file.map_or("in memory, nothing is saved (use --db FILE to keep it)".into(), |f| format!("saving to {f}"))) }
     let mut bad = 0;
     loop {
         if tty { print!("{}", if buf.is_empty() { "slopsql> " } else { "      -> " }); let _ = std::io::stdout().flush(); }
         line.clear();
-        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 { bad += execute(&mut db, "-", &buf); return (bad > 0) as i32 }
+        if std::io::stdin().read_line(&mut line).unwrap_or(0) == 0 { bad += execute(db, "-", &buf); return (bad > 0) as i32 }
         if buf.is_empty() && matches!(line.trim(), "\\q" | "quit" | "exit") { return 0 }
         buf += &line;
-        if tty && line.trim_end().ends_with(';') { execute(&mut db, "-", &buf); buf.clear() }
+        if tty && line.trim_end().ends_with(';') { execute(db, "-", &buf); buf.clear() }
         if buf.trim().is_empty() { buf.clear() }
     }
 }
@@ -73,11 +72,12 @@ fn run() -> i32 {
     let mut a = std::env::args().skip(1);
     let cmd = a.next().unwrap_or_default();
     if cmd != "check" && cmd != "tree" && cmd != "run" { die(USAGE) }
-    let mut catalog = false;
+    let (mut catalog, mut store) = (false, None);
     let (mut mode, mut full, mut files, mut dialect) = ("direct".to_string(), false, vec![], Dialect::Slop);
     while let Some(x) = a.next() {
         match x.as_str() {
             "--as" => mode = a.next().unwrap_or_else(|| die(USAGE)),
+            "--db" if cmd == "run" => store = Some(a.next().unwrap_or_else(|| die(USAGE))),
             "--strict" => dialect = Dialect::Ansi,
             "--catalog" => catalog = true,
             "--full" => full = true,
@@ -86,9 +86,11 @@ fn run() -> i32 {
         }
     }
     if cmd == "run" {
-        if files.is_empty() { return prompt() }
-        let mut db = engine::Engine::new();
-        return (files.iter().map(|f| execute(&mut db, f, &read(f))).sum::<usize>() > 0) as i32;
+        let mut db = match &store { None => engine::Engine::new(), Some(f) => engine::Engine::open(f).unwrap_or_else(|e| die(&format!("slopsql: {}", e.message))) };
+        if db.dropped > 0 { eprintln!("slopsql: the last commit was never finished; dropped {} bytes of it", db.dropped) }
+        let code = if files.is_empty() { prompt(&mut db, store.as_deref()) } else { (files.iter().map(|f| execute(&mut db, f, &read(f))).sum::<usize>() > 0) as i32 };
+        if store.is_some() && db.in_transaction() { eprintln!("slopsql: the open transaction was not committed, so it was not saved") }
+        return code;
     }
     if files.is_empty() { files.push("-".into()) }
     let mut bad = false;

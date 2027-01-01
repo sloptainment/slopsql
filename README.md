@@ -6,7 +6,7 @@ Written in Rust with no dependencies. It does three things:
 
 - **validates** SQL and gives you a syntax tree (all of the dialect);
 - **checks names and types** against your tables (most of it);
-- **runs** SQL in memory (the everyday part, listed below).
+- **runs** SQL (the everyday part, listed below), in memory or saved to a file.
 
 Neither grammar was retyped by hand. The ANSI side runs ISO's own published BNF, and the
 PostgreSQL side is generated from PostgreSQL 18's `gram.y`.
@@ -25,6 +25,7 @@ slopsql check file.sql                 # SQL:2023 + PostgreSQL syntax
 slopsql check --strict file.sql        # SQL:2023 and nothing else
 slopsql check --catalog file.sql       # also check names and types against the file's own tables
 slopsql run file.sql                   # execute; with no file, a prompt
+slopsql run --db my.db file.sql        # the same, keeping the data in my.db
 slopsql tree file.sql                  # syntax tree (--full for every production)
 slopsql check --as prepared q.sql      # allows ? parameters
 slopsql check --as module m.sql        # SQL-client modules
@@ -36,13 +37,21 @@ slopsql check --as '<query expression>' q.sql   # any ISO nonterminal
 ```rust
 let (statements, errors) = slopsql::check_script(sql, slopsql::Dialect::Slop);
 
-let mut db = slopsql::engine::Engine::new();
+let mut db = slopsql::engine::Engine::new();   // or Engine::open("my.db")?
 let results = db.execute("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1); TABLE t;")?;
 ```
 
 ## The engine
 
-In memory only: nothing is saved, and there is no network server or concurrency.
+Works in memory, with no network server or concurrency.
+
+**Saving:** with `--db FILE` the database lives in one file, and each commit is flushed to disk
+before its result is shown. Outside a transaction every statement is its own commit, so wrap bulk
+loads in `BEGIN` and `COMMIT`. After a crash, the next open drops a commit that was only partly
+written and says so. Damage before the last commit is refused, not guessed at. Damage to the last
+commit itself looks the same as an unfinished write, so it is dropped too. One process can have
+the file open at a time, the data must fit in memory, and old row versions are cleaned out when
+the file is opened. The layout is described in `src/engine/store.rs`.
 
 **Runs:** `SELECT` with every kind of join, `LATERAL`, grouping sets, window functions, set
 operations, correlated subqueries and recursive `WITH`; `INSERT` (with `ON CONFLICT`), `UPDATE`,

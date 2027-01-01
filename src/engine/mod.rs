@@ -1,4 +1,4 @@
-//! An in-memory SQL engine.
+//! A SQL engine that works in memory and can keep its database in a file (see `store`).
 //!
 //! Every statement is parsed with the slopsql dialect grammar, lowered to `ast`, bound and typed
 //! against the catalog, and run. A failed statement changes nothing.
@@ -7,6 +7,7 @@ mod bind;
 mod exec;
 mod func;
 mod lower;
+mod store;
 pub mod value;
 
 use ast::*;
@@ -14,6 +15,7 @@ use bind::*;
 use exec::{Ctx, Env, Row};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use store::{Op, Store};
 use value::*;
 pub use value::{Error, Type, Value};
 
@@ -39,7 +41,12 @@ pub enum Outcome {
 
 #[derive(Default)]
 pub struct Engine {
-    db: Db, tx: Option<Db>, saves: Vec<(String, Db)>,
+    db: Db, tx: Option<Db>, saves: Vec<(String, Db, usize)>,
+    store: Option<Store>,
+    /// what the open transaction has changed, kept only when there is a file to save it to
+    log: Vec<Op>,
+    /// bytes of an unfinished commit that `open` found and dropped
+    pub dropped: u64,
     /// bind and type-check only; DDL still updates the catalog
     pub check_only: bool,
 }
@@ -67,6 +74,12 @@ fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EP
 
 impl Engine {
     pub fn new() -> Self { Self::default() }
+    /// Opens a database file, creating it if needed. Every commit is on disk before its result is returned.
+    pub fn open(path: impl AsRef<std::path::Path>) -> Res<Self> {
+        let (store, db, dropped) = Store::open(path.as_ref())?;
+        Ok(Engine { db, store: Some(store), dropped, ..Self::default() })
+    }
+    pub fn in_transaction(&self) -> bool { self.tx.is_some() }
 
     /// Runs the statement starting at `p`. Returns the offset just past it and what happened.
     pub fn step(&mut self, sql: &str, p: usize) -> (usize, Res<Outcome>) {
@@ -82,7 +95,8 @@ impl Engine {
             }
         };
         if let Some(e) = crate::rules::check(sql, &tree).into_iter().find(|e| !e.ansi_only) { return (tree.end, Err(Error { code: "42601", message: e.message, pos: Some(e.pos) })) }
-        let r = lower::Lower { sql, t: &tree }.stmt().and_then(|s| self.run(s)).map_err(|e| e.at(p));
+        if self.store.as_ref().is_some_and(|s| s.broken) { return (tree.end, err("58030", "an earlier change could not be saved; reopen the database")) }
+        let r = lower::Lower { sql, t: &tree }.stmt().and_then(|s| self.logged(s, &sql[p..tree.end])).map_err(|e| e.at(p));
         (tree.end, r)
     }
     /// Runs a script, stopping at the first error.
@@ -102,6 +116,28 @@ impl Engine {
         self.db.tables.get(n).map_or_else(|| err("42P01", format!("table {n} does not exist")), Ok)
     }
 
+    /// Runs a statement, noting what it changed, and saves at the end of a transaction.
+    fn logged(&mut self, s: Stmt, text: &str) -> Res<Outcome> {
+        if self.store.is_none() { return self.run(s) }
+        let start = self.log.len();
+        let ddl = matches!(s, Stmt::CreateTable { .. } | Stmt::CreateTableAs { .. } | Stmt::CreateView { .. } | Stmt::CreateIndex { .. } | Stmt::Drop { .. } | Stmt::Alter { .. });
+        let before = (ddl || matches!(s, Stmt::Truncate(_))).then(|| self.db.clone());
+        let r = self.run(s);
+        if r.is_err() { self.log.truncate(start); return r }
+        if let Some(old) = before {
+            let same = |t: &str| old.tables.get(t).zip(self.db.tables.get(t)).is_some_and(|(a, b)| Rc::ptr_eq(a, b));
+            let idle = old.tables.len() == self.db.tables.len() && old.tables.keys().all(|t| same(t)) && old.views.len() == self.db.views.len() && old.views.iter().all(|(n, v)| self.db.views.get(n).is_some_and(|w| Rc::ptr_eq(v, w)));
+            if ddl && !idle { self.log.push(Op::Ddl(text.into())) }
+            for (n, t) in &self.db.tables {
+                if old.tables.get(n).is_some_and(|o| Rc::ptr_eq(o, t) || (o.nexts() == t.nexts() && o.rows.len() == t.rows.len() && o.rows.iter().zip(&t.rows).all(|(a, b)| Rc::ptr_eq(a, b)))) { continue }
+                self.log.push(t.snapshot(n));
+            }
+        }
+        if self.tx.is_none() && !self.log.is_empty() { let log = std::mem::take(&mut self.log); self.store.as_mut().unwrap().commit(&log)? }
+        r
+    }
+    fn note(&mut self, op: impl FnOnce() -> Op) { if self.store.is_some() { self.log.push(op()) } }
+
     fn run(&mut self, s: Stmt) -> Res<Outcome> {
         let done = |t: &str| Ok(Outcome::Done(t.into()));
         // statements that touch several tables roll back through this; it only copies pointers
@@ -109,9 +145,9 @@ impl Engine {
         let r = match s {
             Stmt::Begin => { if self.tx.is_some() { return err("25001", "a transaction is already in progress") } self.tx = Some(self.db.clone()); return done("BEGIN") }
             Stmt::Commit => { self.tx = None; self.saves.clear(); return done("COMMIT") }
-            Stmt::Rollback(None) => { if let Some(d) = self.tx.take() { self.db = d } self.saves.clear(); return done("ROLLBACK") }
-            Stmt::Rollback(Some(n)) => { let i = self.save(&n)?; self.saves.truncate(i + 1); self.db = self.saves[i].1.clone(); return done("ROLLBACK") }
-            Stmt::Savepoint(n) => { if self.tx.is_none() { return err("25P01", "SAVEPOINT needs a transaction") } self.saves.push((n, self.db.clone())); return done("SAVEPOINT") }
+            Stmt::Rollback(None) => { if let Some(d) = self.tx.take() { self.db = d } self.saves.clear(); self.log.clear(); return done("ROLLBACK") }
+            Stmt::Rollback(Some(n)) => { let i = self.save(&n)?; self.saves.truncate(i + 1); self.db = self.saves[i].1.clone(); self.log.truncate(self.saves[i].2); return done("ROLLBACK") }
+            Stmt::Savepoint(n) => { if self.tx.is_none() { return err("25P01", "SAVEPOINT needs a transaction") } self.saves.push((n, self.db.clone(), self.log.len())); return done("SAVEPOINT") }
             Stmt::Release(n) => { let i = self.save(&n)?; self.saves.truncate(i); return done("RELEASE") }
             Stmt::Query(q) => {
                 let plan = Binder::new(&self.db).query(&q)?;
@@ -507,6 +543,7 @@ impl Engine {
                     (None, None) => {
                         for (i, u) in m.uniques.iter_mut().enumerate() { if let Some(k) = key_of(&r, &u.cols) { u.keys.insert(k.clone()); added.push((i, k)) } }
                         m.rows.push(r.clone());
+                        self.note(|| Op::Push(name.into(), r.clone()));
                         changed.push(r);
                     }
                 }
@@ -521,6 +558,7 @@ impl Engine {
             }
             return Err(e);
         }
+        if self.db.tables[name].nexts() != next { self.note(|| Op::Next(name.into(), next.clone())) }
         for (c, n) in Rc::make_mut(self.db.tables.get_mut(name).unwrap()).cols.iter_mut().zip(next) { c.next = n }
         let n = changed.len();
         self.finish(ret, changed, format!("INSERT 0 {n}"))
@@ -617,6 +655,7 @@ impl Engine {
     /// Replaces or deletes rows by position, then enforces constraints and referential actions.
     fn replace(&mut self, name: &str, edits: Vec<(usize, Option<Row>)>) -> Res<()> {
         if edits.is_empty() { return Ok(()) }
+        self.note(|| Op::Edit(name.into(), edits.clone()));
         let m = Rc::make_mut(self.db.tables.get_mut(name).unwrap());
         let mut old: Vec<(Row, Option<Row>)> = vec![];
         let mut gone = HashSet::new();
