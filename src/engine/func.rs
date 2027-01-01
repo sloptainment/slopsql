@@ -136,7 +136,7 @@ impl Pattern {
 fn float(f: f64) -> Res<Value> { if f.is_infinite() { err("22003", "value out of range: overflow") } else { Ok(Value::Dbl(f)) } }
 
 /// Arguments have already been converted to the types `resolve` named.
-pub fn call(name: &str, a: &[Value], ts: impl Fn(usize) -> Type, now: i64) -> Res<Value> {
+pub fn call(name: &str, a: &[Value], ts: impl Fn(usize) -> Type, now: &dyn Fn() -> i64) -> Res<Value> {
     use Value::*;
     let s = |i: usize| a[i].text();
     match name {
@@ -240,9 +240,9 @@ pub fn call(name: &str, a: &[Value], ts: impl Fn(usize) -> Type, now: i64) -> Re
                 u => return err("22023", format!("unknown unit '{u}'")),
             })
         }
-        "CURRENT_DATE" => Date(now.div_euclid(DAY) as i32),
-        "NOW" => Ts(now),
-        "LOCALTIME" => Time(now.rem_euclid(DAY)),
+        "CURRENT_DATE" => Date(now().div_euclid(DAY) as i32),
+        "NOW" => Ts(now()),
+        "LOCALTIME" => Time(now().rem_euclid(DAY)),
         "USER" => Value::str("slopsql"),
         "CATALOG" => Value::str("slopsql"),
         _ => return unsupported(name),

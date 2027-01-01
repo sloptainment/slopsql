@@ -5,7 +5,7 @@ use slopsql::engine::{check, Engine, Outcome};
 fn show(o: &Outcome) -> String {
     match o {
         Outcome::Done(t) => t.clone(),
-        Outcome::Rows { cols, rows } => rows.iter().map(|r| r.iter().zip(cols).map(|(v, c)| if v.is_null() { "-".into() } else { v.show(c.1) }).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("|"),
+        Outcome::Rows { cols, rows } => rows.iter().map(|r| r.iter().zip(cols.iter()).map(|(v, c)| if v.is_null() { "-".into() } else { v.show(c.1) }).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("|"),
     }
 }
 fn db(setup: &str) -> Engine { let mut e = Engine::new(); e.execute(setup).unwrap(); e }
@@ -297,4 +297,65 @@ fn insert_details() {
     assert!(m.code == "23505" && m.message.to_uppercase().contains("UB"), "{m:?}");
     is(e, "SELECT COUNT(*) FROM u;", "1");
     assert!(e.consistent());
+}
+
+/// A plan that is reused must answer exactly like one made for the statement at hand.
+#[test]
+fn plans_are_reused_safely() {
+    const T: &str = "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, n NUMERIC(6,2), s VARCHAR(6), c CHAR(4), d DATE, b BIGINT);
+        INSERT INTO t SELECT i, i % 7, i * 1.5, 's' || (i % 9), 'c' || (i % 5), DATE '2024-01-01' + i, CAST(i AS BIGINT) * 1000000000 FROM GENERATE_SERIES(1, 60) AS g (i);";
+    let shapes = ["SELECT * FROM t WHERE id = {i}", "SELECT id, {i} FROM t ORDER BY {k}, 1 DESC LIMIT {i}", "SELECT a, COUNT(*) FROM t GROUP BY {k} HAVING COUNT(*) > {i} ORDER BY 1", "SELECT a + {i}, COUNT(*) FROM t GROUP BY a + {i} ORDER BY 1",
+        "SELECT id FROM t WHERE s = {s} ORDER BY id", "SELECT id FROM t WHERE s LIKE {s} OR s LIKE {s} ORDER BY id", "SELECT id FROM t WHERE c = {s} ORDER BY id", "SELECT COUNT(*) FROM t WHERE d > {s}", "SELECT COUNT(*) FROM t WHERE n = {i} OR n < {n}", "SELECT COUNT(*) FROM t WHERE b > {i} AND b < {n}",
+        "SELECT -{i}, - {n}, {s}, {i} + {n}, {s} || {i}", "SELECT CAST({s} AS INTEGER) + {i}", "SELECT CASE WHEN a = {i} THEN {s} ELSE s END FROM t ORDER BY id LIMIT 9", "SELECT id FROM t WHERE id IN ({i}, {i}, {n}) ORDER BY 1", "SELECT id FROM t WHERE id BETWEEN {i} AND {i} + {k} ORDER BY id",
+        "SELECT DATE '2024-02-1{k}', INTERVAL '{k}' DAY, SUBSTRING({s} FROM {k}), 1 / {i}", "UPDATE t SET a = {i}, s = {s} WHERE id = {i}", "UPDATE t SET n = {n}, b = {i} WHERE a = {k}", "INSERT INTO t (id, n, s, d) VALUES ({i}, {n}, {s}, {s})", "INSERT INTO t (id, a) SELECT id + {i}, {k} FROM t WHERE id < {i}",
+        "DELETE FROM t WHERE id = {i} OR s = {s}", "INSERT INTO t (id, a) VALUES ({i}, {i}) ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a + {k} RETURNING id, a, {s}", "SELECT (SELECT MAX(id) FROM t AS u WHERE u.a = t.a AND u.id < {i}) FROM t WHERE id < {i} ORDER BY id", "SELECT x.v + {i} FROM (VALUES ({i}, {s}), ({k}, {s})) AS x (v, w) ORDER BY {k}", "SELECT COALESCE(s, {s}), NULLIF(a, {i}), ROUND(n, {k}) FROM t WHERE id = {k}"];
+    let (ints, nums, strs) = (["0", "1", "2", "3", "7", "40", "007", "2147483647", "2147483648", "9223372036854775807", "99999999999999999999"], ["1.5", "60.0", "0.005", "12345.67", "7.", "2"], ["'s1'", "'s%'", "''", "'c2'", "'c2  '", "'2024-01-20'", "'it''s'", "'longer than six'", "'5'", "'%'", "'2024-13-01'"]);
+    let mut x = 0xA076_1D64_78BD_642Fu64;
+    let mut r = |n: usize| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 20) as usize % n };
+    let run = |e: &mut Engine, s: &str| e.execute(s).map(|o| show(o.last().unwrap())).map_err(|e| (e.code, e.message.clone()));
+    let mut reused = db(T);
+    for step in 0..4000 {
+        let mut s = shapes[r(shapes.len())].to_string();
+        for (k, v) in [("{i}", &ints[..]), ("{k}", &ints[1..4]), ("{n}", &nums[..]), ("{s}", &strs[..])] { while s.contains(k) { s = s.replacen(k, v[r(v.len())], 1) } }
+        // a comment keeps the other one from being reused, and so does a fresh engine
+        let mut fresh = Engine::new();
+        fresh.copy_of(&reused);
+        let (a, b) = (run(&mut reused, &s), run(&mut fresh, &format!("{s} -- now")));
+        assert_eq!(a, b, "step {step}: {s}");
+        if step % 40 == 39 { for e in [&mut reused] { e.execute("DELETE FROM t WHERE id > 60; UPDATE t SET a = id % 7;").unwrap(); } }
+        if step % 500 == 499 { reused.execute("ALTER TABLE t ALTER COLUMN a TYPE BIGINT; CREATE INDEX i ON t (a); DROP INDEX i; ALTER TABLE t ADD COLUMN z INTEGER;").unwrap(); reused.execute("ALTER TABLE t DROP COLUMN z;").unwrap(); }
+    }
+}
+
+#[test]
+fn prepared_statements() {
+    use slopsql::engine::Value as V;
+    let e = &mut db("CREATE TABLE t (id INTEGER PRIMARY KEY, n NUMERIC(6,2), s VARCHAR(5), d DATE);");
+    let put = e.prepare("INSERT INTO t VALUES (?, ?, ?, ?)").unwrap();
+    assert_eq!(put.params, 4);
+    for i in 1..=3i64 { e.run_prepared(&put, &[i.into(), "1.25".into(), format!("s{i}").into(), V::Null]).unwrap(); }
+    let get = e.prepare("SELECT s FROM t WHERE id = $1 OR n > $2 OR id = $1 + 100 ORDER BY id").unwrap();
+    assert_eq!(show(&e.run_prepared(&get, &[2i64.into(), 5i64.into()]).unwrap()), "s2");
+    // the schema may change between runs
+    e.execute("ALTER TABLE t DROP COLUMN d; ALTER TABLE t ADD COLUMN x INTEGER DEFAULT 4;").unwrap();
+    assert_eq!(show(&e.run_prepared(&get, &[V::Null, 1i64.into()]).unwrap()), "s1|s2|s3");
+    let code = |r: Result<Outcome, slopsql::engine::Error>| r.unwrap_err().code;
+    assert_eq!(code(e.run_prepared(&get, &[1i64.into()])), "42601");
+    assert_eq!(code(e.run_prepared(&get, &[1.5.into(), 1i64.into()])), "42804");
+    assert_eq!(code(e.run_prepared(&get, &["x".into(), 1i64.into()])), "22P02");
+    assert_eq!(code(e.run_prepared(&get, &[3_000_000_000i64.into(), 1i64.into()])), "22003");
+    assert_eq!(code(e.run_prepared(&put, &[1i64.into(), V::Null, V::Null, V::Null])), "23505");
+    for (s, c) in [("SELECT ? FROM nowhere", "42P01"), ("SELECT 1; SELECT 2", "42601"), ("SELECT ? + $1", "42601"), ("SELECT 'a", "42601")] { assert_eq!(e.prepare(s).map(|_| ()).unwrap_err().code, c, "{s}") }
+    let odd = e.prepare("SELECT '?', \"S\", ? /* ? */ FROM t WHERE s LIKE ? -- ?\n ORDER BY id LIMIT ?").unwrap();
+    assert_eq!(show(&e.run_prepared(&odd, &["q".into(), "s%".into(), 2i64.into()]).unwrap()), "? s1 q|? s2 q");
+    // by name, as in psql
+    is(e, "PREPARE p (INTEGER) AS SELECT s, $2 FROM t WHERE id = $1; EXECUTE p (1 + 1, 'z');", "s2 z");
+    is(e, "EXECUTE p(3, NULL)", "s3 -");
+    fails(e, "PREPARE p AS SELECT 1;", "42P05");
+    is(e, "DEALLOCATE PREPARE p;", "DEALLOCATE");
+    fails(e, "EXECUTE p (1);", "26000");
+    is(e, "PREPARE q AS DELETE FROM t WHERE id = $1; EXECUTE q (1); SELECT COUNT(*) FROM t;", "2");
+    fails(e, "SELECT ?;", "42601");
+    // longer text than the column holds is simply different
+    is(e, "SELECT COUNT(*) FROM t WHERE s = 'much longer';", "0");
 }

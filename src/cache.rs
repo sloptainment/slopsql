@@ -20,25 +20,30 @@ use std::sync::OnceLock;
 pub struct Lit { pub start: usize, pub end: usize, pub string: bool }
 
 #[derive(Default)]
-struct Shape {
-    key: Vec<u8>,
-    lits: Vec<Lit>,
+pub struct Shape {
+    pub key: Vec<u8>,
+    pub lits: Vec<Lit>,
     /// both ends of everything that was replaced; positions are stored relative to these
     marks: Vec<usize>,
-    end: usize,
+    pub end: usize,
 }
 
 /// The shape of the statement at `p`, up to its `;` or the end of the text.
-fn shape(s: &str, p: usize) -> Option<Shape> {
+fn shape(s: &str, p: usize) -> Option<Shape> { let mut o = Shape::default(); o.read(s, p).then_some(o) }
+impl Shape {
+    /// Reads it into this one, reusing the space. False if the statement has something unusual.
+    pub fn read(&mut self, s: &str, p: usize) -> bool { self.key.clear(); self.lits.clear(); self.marks.clear(); self.scan(s, p).is_some() }
+    fn scan(&mut self, s: &str, p: usize) -> Option<()> {
+    let o = self;
     let b = s.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 128;
     let space = |c: u8| matches!(c, 9..=13 | b' ');
-    let mut o = Shape { marks: vec![p], ..Shape::default() };
+    o.marks.push(p);
     let mut i = p;
     while let Some(&c) = b.get(i) {
         let start = i;
         match c {
-            b';' => { o.key.push(c); o.end = i + 1; return Some(o) }
+            b';' => { o.key.push(c); o.end = i + 1; return Some(()) }
             _ if space(c) => {
                 while b.get(i).is_some_and(|c| space(*c)) { i += 1 }
                 // a line break lets a string continue
@@ -75,7 +80,8 @@ fn shape(s: &str, p: usize) -> Option<Shape> {
     }
     o.key.push(0);
     o.end = i;
-    Some(o)
+    Some(())
+    }
 }
 
 /// Terminals whose match depends on what a number (first) or string (second) says.
@@ -142,4 +148,9 @@ pub fn parse(g: &'static Grammar, s: &str, p: usize, parse: impl FnOnce(Option<&
         });
     }
     Ok(t)
+}
+
+/// The literals of this shape whose content the parser looked at. `None` if its parse is not cached.
+pub fn content_used(sh: &Shape) -> Option<Vec<usize>> {
+    CACHE.with_borrow(|c| c.new.get(&sh.key).map(|v| { let mut u: Vec<usize> = v.iter().flat_map(|e| e.fixed.iter().map(|f| f.0)).collect(); u.sort(); u.dedup(); u }))
 }

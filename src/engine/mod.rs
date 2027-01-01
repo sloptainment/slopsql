@@ -8,15 +8,19 @@ mod exec;
 mod func;
 mod join;
 mod lower;
+mod plans;
 mod store;
 mod tree;
 pub mod value;
 
 use ast::*;
 use bind::*;
-use exec::{Ctx, Env, Row};
+pub use exec::Row;
+use exec::{Ctx, Env};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use plans::*;
+pub use plans::Prepared;
 use std::cmp::Ordering;
 use store::{Op, Store};
 use tree::{Entry, Tree};
@@ -36,11 +40,11 @@ pub struct Table { pub cols: Vec<TableCol>, /** by row id */ pub rows: Tree, pub
 #[derive(Debug)]
 pub struct View { pub cols: Vec<String>, pub query: Query }
 #[derive(Clone, Debug, Default)]
-pub struct Db { pub tables: BTreeMap<String, Rc<Table>>, pub views: BTreeMap<String, Rc<View>> }
+pub struct Db { pub tables: BTreeMap<String, Rc<Table>>, pub views: BTreeMap<String, Rc<View>>, /** changes with every change to the schema, and goes back with it */ version: u64 }
 
 #[derive(Debug)]
 pub enum Outcome {
-    Rows { cols: Vec<(String, Type)>, rows: Vec<Vec<Value>> },
+    Rows { cols: Rc<[(String, Type)]>, rows: Vec<Row> },
     /// a command tag such as `INSERT 0 3`
     Done(String),
 }
@@ -53,6 +57,10 @@ pub struct Engine {
     log: Vec<Op>,
     /// how to take back what the current statement has done to rows
     undo: Vec<Undo>,
+    versions: u64,
+    plans: Plans,
+    /// by name, from PREPARE
+    prepared: HashMap<String, Rc<Prepared>>,
     /// bytes of an unfinished commit that `open` found and dropped
     pub dropped: u64,
     /// bind and type-check only; DDL still updates the catalog
@@ -229,7 +237,6 @@ fn key_of(r: &[Value], cols: &[usize]) -> Option<Key> {
 }
 fn duplicate<T>(name: &str) -> Res<T> { err("23505", format!("duplicate key violates unique constraint {name}")) }
 
-fn now() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64) }
 
 impl Engine {
     pub fn new() -> Self { Self::default() }
@@ -247,10 +254,21 @@ impl Engine {
                 && t.rows.iter().zip(t.rows.iter().skip(1)).all(|(x, y)| x.1 < y.1)
         })
     }
+    /// Takes over another engine's data, sharing it. For tests.
+    #[doc(hidden)]
+    pub fn copy_of(&mut self, o: &Engine) { self.db = o.db.clone(); self.versions = o.versions }
     pub fn in_transaction(&self) -> bool { self.tx.is_some() }
 
     /// Runs the statement starting at `p`. Returns the offset just past it and what happened.
     pub fn step(&mut self, sql: &str, p: usize) -> (usize, Res<Outcome>) {
+        let known = if self.check_only { None } else { self.plans.find(sql, p, self.db.version) };
+        if let Some(Some(program)) = &known {
+            let values = std::mem::take(&mut self.plans.values);
+            let r = self.ready().and_then(|_| self.perform(&program.work, &values)).map_err(|e| e.at(p));
+            self.plans.values = values;
+            return (self.plans.shape.end, r);
+        }
+        if let Some(w) = sql[p..].get(..3) { if ["PRE", "EXE", "DEA"].iter().any(|x| w.eq_ignore_ascii_case(x)) { if let Some(r) = self.by_name(sql, p) { return r } } }
         let tree = match crate::mixed(sql, p) {
             Ok(t) => t,
             Err(e) => {
@@ -263,9 +281,116 @@ impl Engine {
             }
         };
         if let Some(e) = crate::rules::check(sql, &tree).into_iter().find(|e| !e.ansi_only) { return (tree.end, Err(Error::new("42601", e.message, Some(e.pos)))) }
-        if self.store.as_ref().is_some_and(|s| s.broken) { return (tree.end, err("58030", "an earlier change could not be saved; reopen the database")) }
-        let r = lower::Lower { sql, t: &tree }.stmt().and_then(|s| self.logged(s, &sql[p..tree.end])).map_err(|e| e.at(p));
+        if let Err(e) = self.ready() { return (tree.end, Err(e)) }
+        let r = lower::Lower { sql, t: &tree, args: &[] }.stmt().and_then(|s| {
+            if known.is_none() && !self.check_only { self.learn(sql, p, tree.end, &s) }
+            self.logged(s, &sql[p..tree.end])
+        }).map_err(|e| e.at(p));
         (tree.end, r)
+    }
+    fn ready(&self) -> Res<()> { if self.store.as_ref().is_some_and(|s| s.broken) { return err("58030", "an earlier change could not be saved; reopen the database") } Ok(()) }
+    /// Makes a plan for the next statement of this shape.
+    fn learn(&mut self, sql: &str, p: usize, end: usize, s: &Stmt) {
+        if !matches!(s, Stmt::Query(_) | Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. }) { return }
+        let mut plans = std::mem::take(&mut self.plans);
+        if plans.shape.read(sql, p) && end <= plans.shape.end {
+            if let Some(content) = crate::cache::content_used(&plans.shape) {
+                let slots = Rc::new(Slots::of(sql, &plans.shape.lits));
+                let program = self.compile(s, Some(slots.clone())).ok().map(|work| Rc::new(Program { work, slots: slots.take() }));
+                plans.keep(sql, self.db.version, &slots, program, &content);
+            }
+        }
+        self.plans = plans;
+    }
+    /// Prepares one statement, which may have `?` or `$1`, `$2` and so on for values to give later.
+    pub fn prepare(&mut self, sql: &str) -> Res<Prepared> {
+        // `$n` is read as `?`, in the same place
+        let (mut text, mut args, mut b) = (sql.as_bytes().to_vec(), vec![], 0);
+        while let Some(&c) = text.get(b) {
+            match c {
+                b'\'' | b'"' => { b = crate::lex::quoted(sql, b, c).unwrap_or(text.len()); continue }
+                b'-' if text[b..].starts_with(b"--") => { b += text[b..].iter().position(|c| *c == b'\n').unwrap_or(text.len() - b); continue }
+                b'/' if text[b..].starts_with(b"/*") => { b = crate::lex::comment_end(sql, b).unwrap_or(text.len()); continue }
+                b'?' if !text[b..].starts_with(b"??") => args.push((b, args.len())),
+                b'$' if b == 0 || !(text[b - 1].is_ascii_alphanumeric() || matches!(text[b - 1], b'_' | b'$' | 128..)) => {
+                    let n = text[b + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                    if n == 0 { if let Some(e) = crate::pg::string(sql, b) { b = e; continue } }
+                    else if let Ok(i @ 1..=1000) = sql[b + 1..b + 1 + n].parse::<usize>() { args.push((b, i - 1)); text[b] = b'?'; text[b + 1..b + 1 + n].fill(b' ') }
+                }
+                _ => {}
+            }
+            b += 1;
+        }
+        let params = args.iter().map(|a| a.1 + 1).max().unwrap_or(0);
+        if [b'?', b'$'].iter().all(|c| args.iter().any(|a| sql.as_bytes()[a.0] == *c)) { return err("42601", "a statement cannot mix ? and $1") }
+        let text = String::from_utf8(text).expect("only ASCII was replaced");
+        let tree = crate::mixed_params(&text).map_err(|e| Error::new("42601", e.message, Some(e.pos)))?;
+        if let Some(e) = crate::rules::check(&text, &tree).into_iter().find(|e| !e.ansi_only) { return Err(Error::new("42601", e.message, Some(e.pos))) }
+        if crate::lex::skip(&text, tree.end, &Default::default()).0 < text.len() { return err("42601", "only one statement can be prepared").map_err(|e| e.at(tree.end)) }
+        let stmt = lower::Lower { sql: &text, t: &tree, args: &args }.stmt()?;
+        if !matches!(stmt, Stmt::Query(_) | Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. }) && params > 0 { return unsupported("a parameter in this statement") }
+        let s = Prepared { sql: sql[..tree.end].into(), stmt, params, plan: Default::default() };
+        // report mistakes now rather than on the first run
+        if matches!(s.stmt, Stmt::Query(_) | Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. }) { self.program(&s)?; }
+        Ok(s)
+    }
+    fn program(&self, s: &Prepared) -> Res<Rc<Program>> {
+        let mut plan = s.plan.borrow_mut();
+        if let Some((v, p)) = &*plan { if *v == self.db.version { return Ok(p.clone()) } }
+        let slots = Rc::new(Slots::default());
+        let p = Rc::new(Program { work: self.compile(&s.stmt, Some(slots.clone()))?, slots: slots.take() });
+        *plan = Some((self.db.version, p.clone()));
+        Ok(p)
+    }
+    /// Runs a prepared statement with these values for its parameters.
+    pub fn run_prepared(&mut self, s: &Prepared, values: &[Value]) -> Res<Outcome> {
+        self.ready()?;
+        if values.len() != s.params { return err("42601", format!("the statement takes {} values but got {}", s.params, values.len())) }
+        if !matches!(s.stmt, Stmt::Query(_) | Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. }) { return self.logged(s.stmt.clone(), &s.sql) }
+        let p = self.program(s)?;
+        let values = p.slots.iter().map(|x| given(x.src + 1, &values[x.src], &x.steps)).collect::<Res<Vec<_>>>()?;
+        self.perform(&p.work, &values)
+    }
+    /// PREPARE, EXECUTE and DEALLOCATE, as PostgreSQL writes them.
+    fn by_name(&mut self, sql: &str, p: usize) -> Option<(usize, Res<Outcome>)> {
+        let t = crate::pg::statement(sql, p).ok()?;
+        let (end, text) = (t.end, sql[p..t.end].trim_end_matches(';'));
+        let space = |i: usize| crate::lex::skip(text, i, &Default::default()).0;
+        let word = |i: usize| -> Option<(String, usize)> {
+            let i = space(i);
+            let e = if text[i..].starts_with('"') { crate::lex::quoted(text, i, b'"')? } else { crate::lex::word_end(text, i)? };
+            Some((crate::rules::normal(&text[i..e]).ok()?, e))
+        };
+        let (verb, mut i) = word(0)?;
+        let (mut name, e) = word(i)?;
+        if verb == "DEALLOCATE" && name == "PREPARE" && space(e) < text.len() { (name, i) = word(e)? } else { i = e }
+        let i = space(i);
+        let run = |s: &mut Self| -> Res<Outcome> {
+            match &verb[..] {
+                "PREPARE" => {
+                    if s.prepared.contains_key(&name) { return err("42P05", format!("prepared statement {name} already exists")) }
+                    // the types are optional and only PostgreSQL needs them
+                    let mut j = i;
+                    if text[j..].starts_with('(') { let mut d = 0; for (k, c) in text[j..].char_indices() { match c { '(' => d += 1, ')' => { d -= 1; if d == 0 { j = space(j + k + 1); break } } _ => {} } } }
+                    let from = j + 2; // AS
+                    let st = s.prepare(&text[from..]).map_err(|e| { let at = e.pos.map(|q| q + p + from); Error::new(e.code, e.message.clone(), at) })?;
+                    s.prepared.insert(name, Rc::new(st));
+                    Ok(Outcome::Done("PREPARE".into()))
+                }
+                "EXECUTE" => {
+                    let Some(st) = s.prepared.get(&name).cloned() else { return err("26000", format!("prepared statement {name} does not exist")) };
+                    let values = if i < text.len() { match s.step(&format!("VALUES {}", &text[i..]), 0).1? { Outcome::Rows { rows, .. } => rows[0].to_vec(), _ => vec![] } } else { vec![] };
+                    s.run_prepared(&st, &values)
+                }
+                _ => {
+                    if name == "ALL" { s.prepared.clear() } else if s.prepared.remove(&name).is_none() { return err("26000", format!("prepared statement {name} does not exist")) }
+                    Ok(Outcome::Done("DEALLOCATE".into()))
+                }
+            }
+        };
+        if !matches!(&verb[..], "PREPARE" | "EXECUTE" | "DEALLOCATE") { return None }
+        if self.check_only { return None }
+        Some((end, run(self).map_err(|e| e.at(p))))
     }
     /// Runs a script, stopping at the first error.
     pub fn execute(&mut self, sql: &str) -> Res<Vec<Outcome>> {
@@ -301,7 +426,44 @@ impl Engine {
                 self.log.push(t.snapshot(n));
             }
         }
+        self.save_log()?;
+        r
+    }
+    /// Binds a statement that reads or changes rows.
+    fn compile(&self, s: &Stmt, slots: Option<Rc<Slots>>) -> Res<Work> {
+        Ok(match s {
+            Stmt::Query(q) => { let p = self.binder(&slots).query(q)?; let h = p.cols.clone().into(); Work::Query(p, h) }
+            Stmt::Insert { table, alias, cols, source, conflict, returning, user_value } => Work::Insert(self.insert_plan(table, alias.as_deref(), cols, source, conflict.as_ref(), returning, *user_value, &slots)?),
+            Stmt::Update { table, alias, set, from, filter, returning, with } => Work::Change(self.change_plan(table, alias.as_deref(), Some(set), from, filter.as_ref(), returning, with, &slots)?),
+            Stmt::Delete { table, alias, using, filter, returning, with } => Work::Change(self.change_plan(table, alias.as_deref(), None, using, filter.as_ref(), returning, with, &slots)?),
+            _ => unreachable!("only for statements about rows"),
+        })
+    }
+    fn binder(&self, slots: &Option<Rc<Slots>>) -> Binder<'_> { let mut b = Binder::new(&self.db); b.slots = slots.clone(); b }
+    /// Runs a plan, and saves what it changed if it is not part of a transaction.
+    fn perform(&mut self, w: &Work, values: &[Value]) -> Res<Outcome> {
+        if self.store.is_none() || matches!(w, Work::Query(..)) { return self.carry_out(w, values) }
+        let start = self.log.len();
+        let r = self.carry_out(w, values);
+        if r.is_err() { self.log.truncate(start); return r }
+        self.save_log()?;
+        r
+    }
+    fn save_log(&mut self) -> Res<()> {
         if self.tx.is_none() && !self.log.is_empty() { let log = std::mem::take(&mut self.log); self.store.as_mut().unwrap().commit(&log)? }
+        Ok(())
+    }
+    fn carry_out(&mut self, w: &Work, values: &[Value]) -> Res<Outcome> {
+        let empty = |h: &Heads| Outcome::Rows { cols: h.clone(), rows: vec![] };
+        let r = match w {
+            Work::Query(p, h) => return Ok(Outcome::Rows { cols: h.clone(), rows: if self.check_only { vec![] } else { Ctx::new(&self.db, values).run(p, &Env::root())? } }),
+            Work::Insert(i) if self.check_only => return Ok(i.ret.as_ref().map_or(Outcome::Done("INSERT 0 0".into()), |r| empty(&r.0))),
+            Work::Change(c) if self.check_only => return Ok(c.ret.as_ref().map_or(Outcome::Done("CHECKED".into()), |r| empty(&r.0))),
+            Work::Insert(i) => self.insert(i, values),
+            Work::Change(c) => self.change(c, values),
+        };
+        if r.is_err() { self.take_back() }
+        self.undo.clear();
         r
     }
     fn take_back(&mut self) {
@@ -325,8 +487,9 @@ impl Engine {
     fn run(&mut self, s: Stmt) -> Res<Outcome> {
         let done = |t: &str| Ok(Outcome::Done(t.into()));
         // a failed statement takes back its changes to rows; changes to tables go back to a snapshot
-        let rows_only = matches!(s, Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. } | Stmt::Merge { .. });
-        let before = (!self.check_only && !rows_only && !matches!(s, Stmt::Query(_) | Stmt::Begin | Stmt::Commit | Stmt::Rollback(_) | Stmt::Savepoint(_) | Stmt::Release(_))).then(|| self.db.clone());
+        if matches!(s, Stmt::Query(_) | Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. }) { let w = self.compile(&s, None)?; return self.carry_out(&w, &[]) }
+        let rows_only = matches!(s, Stmt::Merge { .. });
+        let before = (!self.check_only && !rows_only && !matches!(s, Stmt::Begin | Stmt::Commit | Stmt::Rollback(_) | Stmt::Savepoint(_) | Stmt::Release(_))).then(|| self.db.clone());
         let r = match s {
             Stmt::Begin => { if self.tx.is_some() { return err("25001", "a transaction is already in progress") } self.tx = Some(self.db.clone()); return done("BEGIN") }
             Stmt::Commit => { self.tx = None; self.saves.clear(); return done("COMMIT") }
@@ -334,11 +497,6 @@ impl Engine {
             Stmt::Rollback(Some(n)) => { let i = self.save(&n)?; self.saves.truncate(i + 1); self.db = self.saves[i].1.clone(); self.log.truncate(self.saves[i].2); return done("ROLLBACK") }
             Stmt::Savepoint(n) => { if self.tx.is_none() { return err("25P01", "SAVEPOINT needs a transaction") } self.saves.push((n, self.db.clone(), self.log.len())); return done("SAVEPOINT") }
             Stmt::Release(n) => { let i = self.save(&n)?; self.saves.truncate(i); return done("RELEASE") }
-            Stmt::Query(q) => {
-                let plan = Binder::new(&self.db).query(&q)?;
-                let rows = if self.check_only { vec![] } else { Ctx::new(&self.db, now()).run(&plan, &Env::root())? };
-                return Ok(Outcome::Rows { cols: plan.cols, rows: rows.into_iter().map(|r| r.to_vec()).collect() });
-            }
             Stmt::CreateTable { name, cols, constraints, if_not_exists } => self.create_table(name, cols, constraints, if_not_exists).map(|_| Outcome::Done("CREATE TABLE".into())),
             Stmt::CreateTableAs { name, cols, query, data, if_not_exists } => self.create_as(name, cols, query, data, if_not_exists),
             Stmt::CreateView { name, cols, query, replace } => self.create_view(name, cols, query, replace),
@@ -346,11 +504,10 @@ impl Engine {
             Stmt::Drop { kind, names, if_exists, cascade } => self.drop_all(kind, names, if_exists, cascade),
             Stmt::Alter { table, action } => self.alter(table, action),
             Stmt::Truncate(t) => self.truncate(&t),
-            Stmt::Insert { table, alias, cols, source, conflict, returning, user_value } => self.insert(&table, alias, &cols, source, conflict, &returning, user_value),
-            Stmt::Update { table, alias, set, from, filter, returning, with } => self.change(&table, alias, Some(&set), &from, filter.as_ref(), &returning, &with),
-            Stmt::Delete { table, alias, using, filter, returning, with } => self.change(&table, alias, None, &using, filter.as_ref(), &returning, &with),
+            Stmt::Query(_) | Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. } => unreachable!(),
             Stmt::Merge { table, alias, using, on, whens } => self.merge(&table, alias, &using, &on, &whens),
         };
+        if before.is_some() { self.versions += 1; self.db.version = self.versions }
         if let (Err(_), Some(d)) = (&r, before) { self.db = d }
         if r.is_err() && rows_only { self.take_back() }
         self.undo.clear();
@@ -421,7 +578,7 @@ impl Engine {
                 let mut cols = vec![];
                 walk(&x, &mut |x| if let BK::Ref(0, Src::Row, i) = x.k { if !cols.contains(&i) { cols.push(i) } });
                 let name = pick(match cols[..] { [i] => format!("{short}_{}_CHECK", t.cols[i].name), _ => format!("{short}_CHECK") })?;
-                let cx = Ctx::new(&self.db, now());
+                let cx = Ctx::new(&self.db, &[]);
                 for r in t.rows.rows() { if cx.eval(&x, &Env::of(r, None))?.truth() == Some(false) { return err("23514", format!("check constraint {name} is violated by an existing row")) } }
                 drop(cx);
                 Rc::make_mut(self.db.tables.get_mut(table).unwrap()).checks.push((name, x));
@@ -446,7 +603,7 @@ impl Engine {
         self.free(&name)?;
         let plan = Binder::new(&self.db).query(&q)?;
         if names.len() > plan.cols.len() { return err("42601", "too many column names") }
-        let rows = if data && !self.check_only { Ctx::new(&self.db, now()).run(&plan, &Env::root())? } else { vec![] };
+        let rows = if data && !self.check_only { Ctx::new(&self.db, &[]).run(&plan, &Env::root())? } else { vec![] };
         let n = rows.len();
         let cols: Vec<TableCol> = plan.cols.iter().enumerate().map(|(i, c)| TableCol { name: names.get(i).unwrap_or(&c.0).clone(), ty: c.1, default: None, not_null: false, identity: None, generated: None, next: 1 }).collect();
         for (i, c) in cols.iter().enumerate() { if cols[..i].iter().any(|d| d.name == c.name) { return err("42701", format!("column {} appears twice", c.name)) } }
@@ -504,7 +661,7 @@ impl Engine {
                 m.cols.push(TableCol { name: c.name.clone(), ty: c.ty, default: default.clone(), not_null: c.not_null, identity: c.identity, generated: None, next: 1 });
                 let gen = c.generated.as_ref().map(|g| self.generated(&name, g, &c)).transpose()?;
                 let mut rows = vec![];
-                let cx = Ctx::new(&self.db, now());
+                let cx = Ctx::new(&self.db, &[]);
                 for (i, (r, id)) in t.rows.iter().enumerate() {
                     let v = if c.identity.is_some() { Value::Int(i as i64 + 1) } else if let Some(g) = &gen { cx.eval(g, &Env::of(&[r, &[Value::Null][..]].concat(), None))? } else { default.as_ref().map_or(Ok(Value::Null), |d| cx.eval(d, &Env::root()))? };
                     if c.not_null && v.is_null() { return err("23502", format!("column {} contains NULLs", c.name)) }
@@ -627,63 +784,55 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn insert(&mut self, name: &str, alias: Option<String>, cols: &[String], source: Source, conflict: Option<Conflict>, returning: &[Item], user_value: bool) -> Res<Outcome> {
-        let t = self.table(name)?.clone();
-        let ix: Vec<usize> = if cols.is_empty() { (0..t.cols.len()).collect() } else { t.cols(cols)? };
-        // what each row supplies: None means the column's default
-        let mut given: Vec<Vec<Option<Value>>> = vec![];
-        let mut whole: Option<Vec<Row>> = None;
-        let mut width = ix.len();
-        let cx = Ctx::new(&self.db, now());
+    #[allow(clippy::too_many_arguments)]
+    fn insert_plan(&self, name: &str, alias: Option<&str>, cols: &[String], source: &Source, conflict: Option<&Conflict>, returning: &[Item], user_value: bool, slots: &Option<Rc<Slots>>) -> Res<InsertPlan> {
+        let t = self.table(name)?;
+        let mut ix: Vec<usize> = if cols.is_empty() { (0..t.cols.len()).collect() } else { t.cols(cols)? };
         let count = |n: usize| -> Res<()> { if n > ix.len() || (n < ix.len() && !cols.is_empty()) { return err("42601", format!("INSERT has {} target columns but {n} values", ix.len())) } Ok(()) };
         let guard = |i: usize| -> Res<()> {
             if t.cols[i].generated.is_some() || (t.cols[i].identity == Some(true) && !user_value) { return err("428C9", format!("column {} is generated and only accepts DEFAULT", t.cols[i].name)) }
             Ok(())
         };
-        match &source {
-            Source::Defaults => given.push(vec![]),
+        let supply = match source {
+            Source::Defaults => Supply::Defaults,
             Source::Query(Query { body: Body::Values(rows), with, order, limit: None, offset: None, .. }) if with.is_empty() && order.is_empty() => {
-                let mut b = Binder::new(&self.db);
-                for r in rows {
+                let mut b = self.binder(slots);
+                Supply::Rows(rows.iter().map(|r| {
                     count(r.len())?;
-                    let v = r.iter().zip(&ix).map(|(e, i)| {
+                    r.iter().zip(&ix).map(|(e, i)| {
                         if matches!(e.kind, ExprKind::Default) { return Ok(None) }
                         guard(*i).map_err(|x| x.at(e.pos))?;
                         let c = &t.cols[*i];
                         let x = b.expr(e)?;
-                        let x = coerce(x, c.ty, Cast::Assignment).map_err(|x| if x.code == "42804" { let m = format!("column {}: {}", c.name, x.message); x.saying(m) } else { x }.at(e.pos))?;
-                        if self.check_only { Ok(Some(Value::Null)) } else { cx.eval(&x, &Env::root()).map(Some) }
-                    }).collect::<Res<Vec<_>>>()?;
-                    given.push(v);
-                }
+                        coerce(x, c.ty, Cast::Assignment).map(Some).map_err(|x| if x.code == "42804" { let m = format!("column {}: {}", c.name, x.message); x.saying(m) } else { x }.at(e.pos))
+                    }).collect()
+                }).collect::<Res<_>>()?)
             }
             Source::Query(q) => {
-                let mut b = Binder::new(&self.db);
+                let mut b = self.binder(slots);
                 b.want = Some(ix.iter().map(|i| t.cols[*i].ty).collect());
                 let p = b.query(q)?;
-                count(p.cols.len())?;
-                width = p.cols.len();
+                let width = p.cols.len();
+                count(width)?;
                 for i in &ix[..width] { guard(*i)? }
                 let types: Vec<Type> = ix[..width].iter().map(|i| t.cols[*i].ty).collect();
+                let whole = width == t.cols.len() && ix.iter().copied().eq(0..width);
                 let p = recast_how(p, &types, Cast::Assignment)?;
-                if !self.check_only {
-                    let rows = cx.run(&p, &Env::root())?;
-                    // already rows of this table?
-                    if width == t.cols.len() && ix.iter().copied().eq(0..width) { whole = Some(rows) } else { given = rows.into_iter().map(|r| r.iter().cloned().map(Some).collect()).collect() }
-                }
+                ix.truncate(width);
+                Supply::Query(p, whole)
             }
-        }
+        };
         // ON CONFLICT
-        let target = conflict.as_ref().map(|c| -> Res<Vec<usize>> {
+        let target = conflict.map(|c| -> Res<Vec<usize>> {
             if c.cols.is_empty() { return if c.update.is_some() { err("42601", "ON CONFLICT DO UPDATE needs a conflict target") } else { Ok((0..t.uniques.len()).collect()) } }
             let mut want = t.cols(&c.cols)?;
             want.sort();
             t.uniques.iter().position(|u| { let mut v = u.cols.clone(); v.sort(); v == want }).map_or_else(|| err("42P10", "there is no unique constraint matching the ON CONFLICT columns"), |i| Ok(vec![i]))
         }).transpose()?;
-        let scope = Binder::new(&self.db).table_scope(name, alias.as_deref())?;
-        let update = match conflict.and_then(|c| c.update) {
+        let scope = self.binder(slots).table_scope(name, alias)?;
+        let update = match conflict.and_then(|c| c.update.as_ref()) {
             Some((set, filter)) => {
-                let mut b = Binder::new(&self.db);
+                let mut b = self.binder(slots);
                 let mut s = scope.clone();
                 let ex = b.table_scope(name, Some("EXCLUDED"))?;
                 let n = s.cols.len();
@@ -692,19 +841,33 @@ impl Engine {
                 // unqualified names mean the existing row
                 for c in &mut s.cols[n..] { c.merged = true }
                 b.push_scope(s);
-                Some((self.assignments(&mut b, &t, &set)?, filter.map(|f| b.bool(&f)).transpose()?))
+                Some((self.assignments(&mut b, t, set)?, filter.as_ref().map(|f| b.bool(f)).transpose()?))
             }
             None => None,
         };
-        let ret = self.returning(returning, scope)?;
-        if self.check_only { return Ok(ret.map_or(Outcome::Done("INSERT 0 0".into()), |r| Outcome::Rows { cols: r.0, rows: vec![] })) }
+        let ret = self.returning(returning, scope, slots)?;
+        Ok(InsertPlan { table: name.into(), ix, supply, target, update, ret })
+    }
+    fn insert(&mut self, plan: &InsertPlan, values: &[Value]) -> Res<Outcome> {
+        let InsertPlan { table: name, ix, target, update, ret, .. } = plan;
+        let t = self.table(name)?.clone();
+        let cx = Ctx::new(&self.db, values);
+        let root = Env::root();
+        // what each row supplies: None means the column's default
+        let mut given: Vec<Vec<Option<Value>>> = vec![];
+        let mut whole: Option<Vec<Row>> = None;
+        match &plan.supply {
+            Supply::Defaults => given.push(vec![]),
+            Supply::Rows(rows) => given = rows.iter().map(|r| r.iter().map(|b| b.as_ref().map(|b| cx.eval(b, &root)).transpose()).collect()).collect::<Res<_>>()?,
+            Supply::Query(p, all) => { let rows = cx.run(p, &root)?; if *all { whole = Some(rows) } else { given = rows.into_iter().map(|r| r.iter().cloned().map(Some).collect()).collect() } }
+        }
         let mut next: Vec<i64> = t.cols.iter().map(|c| c.next).collect();
         let mut fresh: Vec<Row> = whole.unwrap_or_default();
         for r in &fresh { Self::check_row(&cx, &t, r)? }
         for g in given {
             let mut r: Vec<Value> = vec![Value::Null; t.cols.len()];
             let mut set = vec![false; t.cols.len()];
-            for (i, v) in ix[..width].iter().zip(g) { if let Some(v) = v { r[*i] = v; set[*i] = true } }
+            for (i, v) in ix.iter().zip(g) { if let Some(v) = v { r[*i] = v; set[*i] = true } }
             for (i, c) in t.cols.iter().enumerate() {
                 if set[i] || c.generated.is_some() { continue }
                 if c.identity.is_some() { r[i] = check_int(Some(next[i]), c.ty)?; next[i] += 1 } else if let Some(d) = &c.default { r[i] = cx.eval(d, &Env::root())? }
@@ -727,11 +890,11 @@ impl Engine {
         for r in fresh {
             let m = Rc::make_mut(self.db.tables.get_mut(name).unwrap());
             if let Some(at) = target.as_ref().and_then(|t| t.iter().find_map(|i| m.uniques[*i].clash(&r))).map(|x| x.1) {
-                let Some((set, filter)) = &update else { continue };
+                let Some((set, filter)) = update else { continue };
                 if !touched.insert(at) || at >= start { return err("21000", "ON CONFLICT DO UPDATE cannot change the same row twice") }
                 let old = m.get(at).unwrap().clone();
                 let both: Vec<Value> = old.iter().chain(r.iter()).cloned().collect();
-                let cx = Ctx::new(&self.db, now());
+                let cx = Ctx::new(&self.db, values);
                 let e = Env::of(&both, None);
                 if let Some(f) = filter { if cx.eval(f, &e)?.truth() != Some(true) { continue } }
                 let t = &self.db.tables[name];
@@ -759,24 +922,24 @@ impl Engine {
             for (c, n) in Rc::make_mut(self.db.tables.get_mut(name).unwrap()).cols.iter_mut().zip(next) { c.next = n }
         }
         let n = changed.len();
-        self.finish(ret, changed, format!("INSERT 0 {n}"))
+        self.finish(ret.as_ref(), changed, format!("INSERT 0 {n}"), values)
     }
 
-    fn returning(&self, items: &[Item], scope: Scope) -> Res<Option<(Vec<(String, Type)>, Plan)>> {
+    fn returning(&self, items: &[Item], scope: Scope, slots: &Option<Rc<Slots>>) -> Res<Option<(Heads, Plan)>> {
         if items.is_empty() { return Ok(None) }
         // RETURNING is a select list over the changed rows
-        let mut b = Binder::new(&self.db);
+        let mut b = self.binder(slots);
         let n = scope.cols.len();
         let p = b.returning(items, scope)?;
         debug_assert!(n > 0);
-        Ok(Some((p.cols.clone(), p)))
+        Ok(Some((p.cols.clone().into(), p)))
     }
-    fn finish(&self, ret: Option<(Vec<(String, Type)>, Plan)>, rows: Vec<Row>, tag: String) -> Res<Outcome> {
+    fn finish(&self, ret: Option<&(Heads, Plan)>, rows: Vec<Row>, tag: String, values: &[Value]) -> Res<Outcome> {
         let Some((cols, plan)) = ret else { return Ok(Outcome::Done(tag)) };
         let Node::Select(s) = &plan.body else { unreachable!() };
-        let cx = Ctx::new(&self.db, now());
-        let rows = rows.iter().map(|r| s.proj.iter().map(|b| cx.eval(b, &Env::of(r, None))).collect::<Res<Vec<_>>>()).collect::<Res<_>>()?;
-        Ok(Outcome::Rows { cols, rows })
+        let cx = Ctx::new(&self.db, values);
+        let rows = rows.iter().map(|r| s.proj.iter().map(|b| cx.eval(b, &Env::of(r, None))).collect()).collect::<Res<_>>()?;
+        Ok(Outcome::Rows { cols: cols.clone(), rows })
     }
 
     /// (column, value) pairs for SET, bound in the binder's current scope.
@@ -809,29 +972,34 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn change(&mut self, name: &str, alias: Option<String>, set: Option<&[Assign]>, from: &[From], filter: Option<&Expr>, returning: &[Item], with: &[Cte]) -> Res<Outcome> {
-        let t = self.table(name)?.clone();
-        let mut b = Binder::new(&self.db);
+    #[allow(clippy::too_many_arguments)]
+    fn change_plan(&self, name: &str, alias: Option<&str>, set: Option<&Vec<Assign>>, from: &[From], filter: Option<&Expr>, returning: &[Item], with: &[Cte], slots: &Option<Rc<Slots>>) -> Res<ChangePlan> {
+        let t = self.table(name)?;
+        let mut b = self.binder(slots);
         let ctes = b.with(with, true)?;
         // target columns, then the target's row number, then FROM / USING
-        let (plan, scope) = b.target(name, alias.as_deref(), from)?;
+        let (plan, scope) = b.target(name, alias, from)?;
         b.push_scope(scope.clone());
         let filter = filter.map(|f| b.bool(f)).transpose()?;
-        let set = set.map(|s| self.assignments(&mut b, &t, s)).transpose()?;
-        let (plan, filter) = with_filter(plan, filter);
-        let ret = self.returning(returning, scope)?;
-        if self.check_only { return Ok(ret.map_or(Outcome::Done("CHECKED".into()), |r| Outcome::Rows { cols: r.0, rows: vec![] })) }
-        let cx = Ctx::new(&self.db, now());
-        cx.ctes(&ctes, &Env::root())?;
+        let set = set.map(|s| self.assignments(&mut b, t, s)).transpose()?;
+        let (from, filter) = with_filter(plan, filter);
+        let ret = self.returning(returning, scope, slots)?;
+        Ok(ChangePlan { table: name.into(), ctes, from, filter, set, ret })
+    }
+    fn change(&mut self, plan: &ChangePlan, values: &[Value]) -> Res<Outcome> {
+        let ChangePlan { table: name, ctes, from, filter, set, ret } = plan;
+        let t = self.table(name)?.clone();
+        let cx = Ctx::new(&self.db, values);
+        cx.ctes(ctes, &Env::root())?;
         let n = t.cols.len();
         let mut seen = HashSet::new();
         let (mut edits, mut shown) = (vec![], vec![]);
-        for r in cx.from(&plan, &Env::root())? {
+        for r in cx.from(from, &Env::root())? {
             let e = Env::of(&r, None);
-            if let Some(f) = &filter { if cx.eval(f, &e)?.truth() != Some(true) { continue } }
+            if let Some(f) = filter { if cx.eval(f, &e)?.truth() != Some(true) { continue } }
             let at = r[n].int() as u64;
             if !seen.insert(at) { continue }
-            let new = match &set {
+            let new = match set {
                 None => None,
                 Some(s) => {
                     let mut v = r[..n].to_vec();
@@ -848,7 +1016,7 @@ impl Engine {
         drop(t);
         let k = edits.len();
         self.replace(name, edits)?;
-        self.finish(ret, shown, format!("{} {k}", if set.is_some() { "UPDATE" } else { "DELETE" }))
+        self.finish(ret.as_ref(), shown, format!("{} {k}", if set.is_some() { "UPDATE" } else { "DELETE" }), values)
     }
 
     /// Replaces or deletes rows by position, then enforces constraints and referential actions.
@@ -906,9 +1074,9 @@ impl Engine {
                     (Action::Cascade, None) => { edits.push((i, None)); continue }
                     (Action::Cascade, Some(n)) => for (c, x) in f.cols.iter().zip(n) { v[*c] = x.clone() },
                     (Action::SetNull, _) => for c in &f.cols { v[*c] = Value::Null },
-                    (Action::SetDefault, _) => { let cx = Ctx::new(&self.db, now()); for k in &f.cols { v[*k] = c.cols[*k].default.as_ref().map_or(Ok(Value::Null), |d| cx.eval(d, &Env::root()))? } }
+                    (Action::SetDefault, _) => { let cx = Ctx::new(&self.db, &[]); for k in &f.cols { v[*k] = c.cols[*k].default.as_ref().map_or(Ok(Value::Null), |d| cx.eval(d, &Env::root()))? } }
                 }
-                let cx = Ctx::new(&self.db, now());
+                let cx = Ctx::new(&self.db, &[]);
                 Self::generate(&cx, &c, &mut v)?;
                 Self::check_row(&cx, &c, &v)?;
                 edits.push((i, Some(v.into())));
@@ -940,7 +1108,7 @@ impl Engine {
             }));
         }
         if self.check_only { return Ok(Outcome::Done("CHECKED".into())) }
-        let cx = Ctx::new(&self.db, now());
+        let cx = Ctx::new(&self.db, &[]);
         let n = t.cols.len();
         let (mut edits, mut fresh, mut seen) = (vec![], vec![], HashSet::new());
         for r in cx.from(&plan, &Env::root())? {
@@ -973,10 +1141,8 @@ impl Engine {
         let count = edits.len() + fresh.len();
         self.replace(name, edits)?;
         for (ix, v) in fresh {
-            let lit = |v: Option<Value>, ty| match v { Some(v) => Expr { pos: 0, kind: ExprKind::Lit(v, ty) }, None => Expr { pos: 0, kind: ExprKind::Default } };
-            let row = v.into_iter().zip(&ix).map(|(v, i)| lit(v, heads[*i].1)).collect();
-            let cols: Vec<String> = ix.iter().map(|i| heads[*i].0.clone()).collect();
-            self.insert(name, None, &cols, Source::Query(lower::plain(Body::Values(vec![row]))), None, &[], false)?;
+            let row = v.into_iter().zip(&ix).map(|(v, i)| v.map(|v| B { ty: heads[*i].1, k: BK::Const(v) })).collect();
+            self.insert(&InsertPlan { table: name.into(), ix, supply: Supply::Rows(vec![row]), target: None, update: None, ret: None }, &[])?;
         }
         Ok(Outcome::Done(format!("MERGE {count}")))
     }
@@ -997,7 +1163,7 @@ pub fn check(sql: &str) -> (usize, usize, Vec<Error>) {
 }
 
 /// Formats a result the way psql does.
-pub fn format_table(cols: &[(String, Type)], rows: &[Vec<Value>]) -> String {
+pub fn format_table(cols: &[(String, Type)], rows: &[Row]) -> String {
     let cells: Vec<Vec<String>> = rows.iter().map(|r| r.iter().zip(cols).map(|(v, c)| v.show(c.1).replace('\n', "\\n")).collect()).collect();
     let len = |s: &str| s.chars().count();
     let w: Vec<usize> = cols.iter().enumerate().map(|(i, c)| cells.iter().map(|r| len(&r[i])).max().unwrap_or(0).max(len(&c.0))).collect();

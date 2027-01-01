@@ -353,6 +353,7 @@ impl Value {
     pub fn num(d: Dec) -> Value { match i64::try_from(d.m) { Ok(m) if d.s < 256 => Num(m, d.s as u8), _ => Big(Rc::new(d)) } }
     pub fn as_num(&self) -> Option<Dec> { match self { Num(m, s) => Some(Dec { m: *m as i128, s: *s as u32 }), Big(d) => Some(**d), _ => None } }
     pub fn iv(i: Interval) -> Value { Iv(Rc::new(i)) }
+    pub fn is_text(&self) -> bool { matches!(self, Short(_) | Long(_)) }
     pub fn is_null(&self) -> bool { matches!(self, Null) }
     pub fn text(&self) -> &str { self.as_str().unwrap_or("") }
     pub fn int(&self) -> i64 { match self { Int(i) => *i, _ => 0 } }
@@ -465,6 +466,8 @@ pub fn cast(v: Value, from: Type, to: Type, how: Cast) -> Res<Value> {
             let len = s.chars().count();
             if len > n as usize {
                 let cut: String = s.chars().take(n as usize).collect();
+                // comparing with something longer is not an error, it just differs
+                if how == Cast::Implicit { return Ok(Value::str(s)) }
                 if how != Cast::Explicit && !s[cut.len()..].trim_end_matches(' ').is_empty() { return err("22001", format!("value too long for {to}")) }
                 s = cut;
             } else if matches!(to, T::Char(_)) { s.extend(std::iter::repeat(' ').take(n as usize - len)) }
@@ -519,3 +522,11 @@ pub fn cast(v: Value, from: Type, to: Type, how: Cast) -> Res<Value> {
         _ => return err("42846", format!("cannot cast {from} to {to}")),
     })
 }
+
+impl From<i64> for Value { fn from(i: i64) -> Value { Value::Int(i) } }
+impl From<i32> for Value { fn from(i: i32) -> Value { Value::Int(i as i64) } }
+impl From<f64> for Value { fn from(f: f64) -> Value { Value::Dbl(f) } }
+impl From<bool> for Value { fn from(b: bool) -> Value { Value::Bool(b) } }
+impl From<&str> for Value { fn from(s: &str) -> Value { Value::str(s) } }
+impl From<String> for Value { fn from(s: String) -> Value { Value::str(s) } }
+impl<T: Into<Value>> From<Option<T>> for Value { fn from(v: Option<T>) -> Value { v.map_or(Value::Null, Into::into) } }

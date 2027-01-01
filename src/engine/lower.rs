@@ -4,7 +4,7 @@ use super::value::*;
 use crate::earley::{Kind, Tree};
 use crate::rules;
 
-pub struct Lower<'a> { pub sql: &'a str, pub t: &'a Tree }
+pub struct Lower<'a> { pub sql: &'a str, pub t: &'a Tree, /** the position and number of each `?` */ pub args: &'a [(usize, usize)] }
 
 type Names = &'static [&'static str];
 const QUERY: Names = &["query expression", "subquery"];
@@ -571,6 +571,7 @@ impl<'a> Lower<'a> {
                 if self.kid(n, "sign").is_some_and(|s| self.text(s) == "-") { i = i.neg() }
                 Lit(Value::iv(i), Type::Interval)
             }
+            "dynamic parameter specification" => match self.args.iter().find(|a| a.0 == self.pos(n)) { Some(a) => Arg(a.1), None => return self.no(n) },
             "null specification" | "default specification" | "current date value function" => return self.leaf(n),
             "current timestamp value function" | "current local timestamp value function" | "current time value function" | "current local time value function" if k.len() == 1 => return self.leaf(n),
             // names

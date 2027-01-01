@@ -10,6 +10,8 @@ pub enum Op { Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, Mod, Pow, Concat }
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Lit(Value, Type),
+    /// the nth `?`, from 0
+    Arg(usize),
     Column(Vec<String>),
     Default,
     Row(Vec<Expr>),

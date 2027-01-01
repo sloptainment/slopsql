@@ -39,10 +39,12 @@ impl std::hash::Hasher for Fast {
 }
 
 struct Cached { rows: Vec<Row>, set: Option<HashSet<Key>>, nulls: bool }
-pub struct Ctx<'a> { pub db: &'a Db, ctes: RefCell<HashMap<usize, Rc<Vec<Row>>>>, cache: RefCell<HashMap<usize, Rc<Cached>>>, /** compiled LIKE patterns, by the address of their text, which is kept to be sure */ likes: RefCell<HashMap<usize, (String, Rc<func::Pattern>)>>,
+pub struct Ctx<'a> { pub db: &'a Db, ctes: RefCell<HashMap<usize, Rc<Vec<Row>>>>, cache: RefCell<HashMap<usize, Rc<Cached>>>, /** compiled LIKE patterns, by parameter or else by text */ likes: RefCell<Vec<(Option<usize>, String, func::Pattern)>>,
     /// the join planner's samples: how selective some tests are, how many values a column has
     pub(super) guesses: RefCell<HashMap<(usize, usize), f64>>,
-    pub now: i64 }
+    /// the time of the statement, read when first asked for
+    now: std::cell::Cell<Option<i64>>,
+    pub params: &'a [Value] }
 
 pub const MAX_ROWS: usize = 50_000_000;
 
@@ -63,10 +65,10 @@ pub fn sort_cmp(a: &[Value], b: &[Value], how: &[(bool, bool)]) -> Ordering {
     Ordering::Equal
 }
 
-fn peek<'x>(b: &'x B, env: &Env<'x>) -> Option<&'x Value> {
-    match &b.k { BK::Const(v) => Some(v), BK::Ref(0, Src::Row, i) => Some(&env.row[*i]),
+fn peek<'x>(b: &'x B, env: &Env<'x>, params: &'x [Value]) -> Option<&'x Value> {
+    match &b.k { BK::Const(v) => Some(v), BK::Param(i, _) => Some(&params[*i]), BK::Ref(0, Src::Row, i) => Some(&env.row[*i]),
         // these casts leave the value as it is
-        BK::Cast(x, _) if matches!((x.ty, b.ty), (Type::Varchar(_), Type::Text) | (Type::SmallInt, Type::Int | Type::BigInt) | (Type::Int, Type::BigInt)) => peek(x, env),
+        BK::Cast(x, _) if matches!((x.ty, b.ty), (Type::Varchar(_), Type::Text) | (Type::SmallInt, Type::Int | Type::BigInt) | (Type::Int, Type::BigInt)) => peek(x, env, params),
         _ => None,
     }
 }
@@ -100,7 +102,12 @@ impl Path<'_> { pub fn count(&self) -> usize { self.spans.iter().map(|s| s.1 - s
 pub struct Probe<'t, 'p> { index: &'t Index, pub keys: Vec<usize>, ids: bool, tests: &'p [B] }
 
 impl<'a> Ctx<'a> {
-    pub fn new(db: &'a Db, now: i64) -> Self { Ctx { db, ctes: Default::default(), cache: Default::default(), likes: Default::default(), guesses: Default::default(), now } }
+    pub fn new(db: &'a Db, params: &'a [Value]) -> Self { Ctx { db, params, now: Default::default(), ctes: Default::default(), cache: Default::default(), likes: Default::default(), guesses: Default::default() } }
+
+    fn now(&self) -> i64 {
+        if self.now.get().is_none() { self.now.set(Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64))) }
+        self.now.get().unwrap()
+    }
 
     // ---- expressions ----
 
@@ -108,6 +115,7 @@ impl<'a> Ctx<'a> {
         use Value::*;
         Ok(match &b.k {
             BK::Const(v) => v.clone(),
+            BK::Param(i, _) => self.params[*i].clone(),
             BK::Ref(d, src, i) => {
                 let mut e = env;
                 for _ in 0..*d { e = e.up.expect("outer row") }
@@ -125,13 +133,13 @@ impl<'a> Ctx<'a> {
             BK::Neg(x) => match self.eval(x, env)? { Null => Null, Int(i) => check_int(i.checked_neg(), b.ty)?, Dbl(f) => Dbl(-f), Iv(i) => Value::iv(i.neg()), v => match v.as_num() { Some(d) => Value::num(Dec { m: -d.m, s: d.s }), None => v } },
             BK::Cmp(op, x, y) => {
                 // plain columns and constants need no copy
-                if let (Some(x), Some(y)) = (peek(x, env), peek(y, env)) { return Ok(if x.is_null() || y.is_null() { Null } else { Bool(holds(*op, x.cmp(y))) }) }
+                if let (Some(x), Some(y)) = (peek(x, env, self.params), peek(y, env, self.params)) { return Ok(if x.is_null() || y.is_null() { Null } else { Bool(holds(*op, x.cmp(y))) }) }
                 let (x, y) = (self.eval(x, env)?, self.eval(y, env)?);
                 if x.is_null() || y.is_null() { Null } else { Bool(holds(*op, x.cmp(&y))) }
             }
             BK::Arith(..) if b.ty.is_whole() => self.whole(b, env)?.map_or(Null, Int),
             BK::Arith(op, x, y) => { let (x, y) = (self.eval(x, env)?, self.eval(y, env)?); if x.is_null() || y.is_null() { Null } else { arith(*op, x, y, b.ty)? } }
-            BK::IsNull(x) => Bool(match peek(x, env) { Some(v) => v.is_null(), None => self.eval(x, env)?.is_null() }),
+            BK::IsNull(x) => Bool(match peek(x, env, self.params) { Some(v) => v.is_null(), None => self.eval(x, env)?.is_null() }),
             BK::IsTruth(x, t) => Bool(self.eval(x, env)?.truth() == *t),
             BK::Distinct(x, y) => { let (x, y) = (self.eval(x, env)?, self.eval(y, env)?); Bool(Key(vec![x]) != Key(vec![y])) }
             BK::In(x, l) => {
@@ -146,16 +154,18 @@ impl<'a> Ctx<'a> {
                 match e { Some(e) => self.eval(e, env)?, None => Null }
             }
             BK::Cast(x, how) => cast(self.eval(x, env)?, x.ty, b.ty, *how)?,
-            BK::Func("LIKE", a) if a.len() == 2 && matches!(&a[1].k, BK::Const(p) if p.as_str().is_some()) => {
-                let BK::Const(p) = &a[1].k else { unreachable!() };
+            BK::Func("LIKE", a) if a.len() == 2 && matches!(&a[1].k, BK::Const(_) | BK::Param(..)) => {
+                let p = peek(&a[1], env, self.params).unwrap();
                 let own;
-                let Some(x) = (match peek(&a[0], env) { Some(v) => v, None => { own = self.eval(&a[0], env)?; &own } }).as_str() else { return Ok(Null) };
-                let at = p as *const Value as usize;
-                let hit = self.likes.borrow().get(&at).filter(|l| l.0 == p.text()).map(|l| l.1.clone());
-                let like = match hit { Some(l) => l, None => { let l = Rc::new(func::Pattern::new(p.text(), None)?); self.likes.borrow_mut().insert(at, (p.text().into(), l.clone())); l } };
-                Bool(like.matches(x))
+                let (Some(p), Some(x)) = (p.as_str(), (match peek(&a[0], env, self.params) { Some(v) => v, None => { own = self.eval(&a[0], env)?; &own } }).as_str()) else { return Ok(Null) };
+                let slot = if let BK::Param(i, _) = a[1].k { Some(i) } else { None };
+                if let Some(l) = self.likes.borrow().iter().find(|l| l.0 == slot && (slot.is_some() || l.1 == p)) { return Ok(Bool(l.2.matches(x))) }
+                let l = func::Pattern::new(p, None)?;
+                let r = l.matches(x);
+                self.likes.borrow_mut().push((slot, p.to_string(), l));
+                Bool(r)
             }
-            BK::Func(n, a) => { let v = a.iter().map(|x| self.eval(x, env)).collect::<Res<Vec<_>>>()?; func::call(n, &v, |i| a[i].ty, self.now)? }
+            BK::Func(n, a) => { let v = a.iter().map(|x| self.eval(x, env)).collect::<Res<Vec<_>>>()?; func::call(n, &v, |i| a[i].ty, &|| self.now())? }
             BK::Extreme(max, a) => {
                 // SQL:2023: any NULL argument makes the result NULL
                 let v = a.iter().map(|x| self.eval(x, env)).collect::<Res<Vec<_>>>()?;
@@ -166,7 +176,7 @@ impl<'a> Ctx<'a> {
     }
     /// An integer expression, without going through a `Value` at every step.
     fn whole(&self, b: &B, env: &Env) -> Res<Option<i64>> {
-        if let Some(v) = peek(b, env) { if let Value::Int(i) = v { return Ok(Some(*i)) } }
+        if let Some(v) = peek(b, env, self.params) { if let Value::Int(i) = v { return Ok(Some(*i)) } }
         if let BK::Arith(op, x, y) = &b.k {
             if x.ty.is_whole() && y.ty.is_whole() {
                 let (x, y) = (self.whole(x, env)?, self.whole(y, env)?);
@@ -281,7 +291,7 @@ impl<'a> Ctx<'a> {
         if p.sort.is_empty() || p.limit.is_none() || p.ties || !p.distinct_on.is_empty() || s.group.is_some() || s.having.is_some() || s.distinct || !s.wins.is_empty() { return Ok(None) }
         let Some(by) = p.sort.iter().map(|k| match k.0.k { BK::Ref(0, Src::Row, i) => Some((i, &s.proj[i])), _ => None }).collect::<Option<Vec<_>>>() else { return Ok(None) };
         // an output that could fail must be computed for every row, as without a limit
-        let plain = |b: &B| match &b.k { BK::Const(_) | BK::Ref(..) => true, BK::Cast(x, _) => column(x).is_some() && column(b).is_some(), _ => false };
+        let plain = |b: &B| match &b.k { BK::Const(_) | BK::Param(..) | BK::Ref(..) => true, BK::Cast(x, _) => column(x).is_some() && column(b).is_some(), _ => false };
         if !s.proj.iter().enumerate().all(|(i, b)| plain(b) || by.iter().any(|k| k.0 == i)) { return Ok(None) }
         let (Ok(Some(n)), Ok(skip)) = (self.count(&p.limit, "LIMIT", env), self.count(&p.offset, "OFFSET", env)) else { return Ok(None) };
         let n = n.saturating_add(skip.unwrap_or(0));
@@ -302,7 +312,7 @@ impl<'a> Ctx<'a> {
                     if let Some(w) = &worst {
                         for ((b, w), h) in by.iter().zip(w).zip(&how) {
                             let own;
-                            let v = match peek(b, &e) { Some(v) => v, None => { own = self.eval(b, &e)?; &own } };
+                            let v = match peek(b, &e, self.params) { Some(v) => v, None => { own = self.eval(b, &e)?; &own } };
                             match sort_cmp(std::slice::from_ref(v), std::slice::from_ref(w), &[*h]) { Ordering::Less => break, Ordering::Greater => return self.rest(&by, &e), _ => {} }
                         }
                     }
@@ -323,7 +333,7 @@ impl<'a> Ctx<'a> {
         rows.iter().skip(skip.unwrap_or(0)).map(|r| { let e = Env::of(r, Some(env)); s.proj[..w].iter().map(|b| self.eval(b, &e)).collect() }).collect::<Res<_>>().map(Some)
     }
     /// Computes sort keys only for the errors they may raise.
-    fn rest(&self, by: &[&B], e: &Env) -> Res<()> { for b in by { if peek(b, e).is_none() { self.eval(b, e)?; } } Ok(()) }
+    fn rest(&self, by: &[&B], e: &Env) -> Res<()> { for b in by { if peek(b, e, self.params).is_none() { self.eval(b, e)?; } } Ok(()) }
     /// The first `n` rows from an index that already has the order, if that looks quick.
     fn in_order(&self, s: &SelectPlan, p: &Plan, by: &[&B], n: usize, env: &Env) -> Res<Option<Vec<Row>>> {
         let (FromPlan::Scan { table, ids: false, tests }, None) = (&s.from, &s.filter) else { return Ok(None) };
@@ -406,7 +416,7 @@ impl<'a> Ctx<'a> {
                 if let Some(f) = &p.filter { if !test(self.eval(f, &e)?) { continue } }
                 match &p.args[..] {
                     [] => acc.add(&[])?,
-                    [x] => match peek(x, &e) { Some(v) => acc.add(std::slice::from_ref(v))?, None => acc.add(&[self.eval(x, &e)?])? },
+                    [x] => match peek(x, &e, self.params) { Some(v) => acc.add(std::slice::from_ref(v))?, None => acc.add(&[self.eval(x, &e)?])? },
                     a => acc.add(&a.iter().map(|x| self.eval(x, &e)).collect::<Res<Vec<_>>>()?)?,
                 }
             }

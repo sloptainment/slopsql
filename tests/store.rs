@@ -15,7 +15,7 @@ fn q(e: &mut Engine, sql: &str) -> String {
         Err(e) => format!("!{}", e.code),
         Ok(o) => match o.last().unwrap() {
             Outcome::Done(t) => t.clone(),
-            Outcome::Rows { cols, rows } => rows.iter().map(|r| r.iter().zip(cols).map(|(v, c)| if v.is_null() { "-".into() } else { v.show(c.1) }).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("|"),
+            Outcome::Rows { cols, rows } => rows.iter().map(|r| r.iter().zip(cols.iter()).map(|(v, c)| if v.is_null() { "-".into() } else { v.show(c.1) }).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("|"),
         },
     }
 }

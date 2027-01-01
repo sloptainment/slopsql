@@ -15,7 +15,7 @@ fn lite(c: &Connection, sql: &str) -> Vec<String> {
 }
 fn slop(e: &mut Engine, sql: &str) -> Vec<String> {
     match e.step(sql, 0).1.unwrap_or_else(|e| panic!("{e:?}: {sql}")) {
-        Outcome::Rows { cols, rows } => rows.iter().map(|r| r.iter().zip(&cols).map(|(v, c)| if v.is_null() { "-".into() } else { v.show(c.1) }).collect::<Vec<_>>().join("|")).collect(),
+        Outcome::Rows { cols, rows } => rows.iter().map(|r| r.iter().zip(cols.iter()).map(|(v, c)| if v.is_null() { "-".into() } else { v.show(c.1) }).collect::<Vec<_>>().join("|")).collect(),
         Outcome::Done(_) => vec![],
     }
 }

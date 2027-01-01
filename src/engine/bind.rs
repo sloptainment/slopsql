@@ -2,6 +2,7 @@
 //! `slopsql check --catalog` runs it without executing anything.
 use super::ast::*;
 use super::func;
+use super::plans::{Slot, Slots, Step};
 use super::value::*;
 use super::Db;
 use std::rc::Rc;
@@ -15,6 +16,8 @@ pub enum Src { Row, Agg, Win }
 #[derive(Clone, Debug, PartialEq)]
 pub enum BK {
     Const(Value),
+    /// a literal or `?` of a plan that is run more than once
+    Param(usize, Rc<Slots>),
     /// how many queries out, which part of that query's row, and where in it
     Ref(usize, Src, usize),
     And(Box<B>, Box<B>), Or(Box<B>, Box<B>), Not(Box<B>), Neg(Box<B>),
@@ -93,7 +96,9 @@ struct CteInfo { name: String, id: usize, cols: Vec<(String, Type)>, volatile: b
 
 pub struct Binder<'a> { db: &'a Db, frames: Vec<FrameState>, ctes: Vec<CteInfo>, next: usize, low: usize, volatile: bool,
     /// column types an INSERT expects from its query, for literals with no type of their own
-    pub want: Option<Vec<Type>> }
+    pub want: Option<Vec<Type>>,
+    /// where literals and `?` become parameters
+    pub slots: Option<Rc<Slots>> }
 
 fn konst(v: Value, ty: Type) -> B { B { ty, k: BK::Const(v) } }
 fn at<T>(p: usize, r: Res<T>) -> Res<T> { r.map_err(|e| e.at(p)) }
@@ -102,6 +107,11 @@ fn bx(b: B) -> Box<B> { Box::new(b) }
 pub fn coerce(b: B, to: Type, how: Cast) -> Res<B> {
     if b.ty == to { return Ok(b) }
     if !can_cast(b.ty, to, how) { return err("42804", format!("expected {to} but found {}", b.ty)) }
+    if let BK::Param(i, s) = &b.k {
+        // an untyped literal is read as text
+        let from = if b.ty == Type::Unknown { Type::Text } else { b.ty };
+        return Ok(B { ty: to, k: BK::Param(s.then(*i, Step::Cast(from, to, how)), s.clone()) });
+    }
     if let BK::Const(v) = &b.k { return Ok(konst(cast(v.clone(), if b.ty == Type::Unknown { Type::Text } else { b.ty }, to, how)?, to)) }
     let from_unknown = b.ty == Type::Unknown;
     Ok(B { ty: to, k: BK::Cast(bx(if from_unknown { B { ty: Type::Text, ..b } } else { b }), how) })
@@ -119,7 +129,7 @@ pub fn walk(b: &B, f: &mut dyn FnMut(&B)) -> bool {
     f(b);
     let mut v: Vec<&B> = vec![];
     match &b.k {
-        BK::Const(_) | BK::Ref(..) => {}
+        BK::Const(_) | BK::Param(..) | BK::Ref(..) => {}
         BK::And(a, c) | BK::Or(a, c) | BK::Cmp(_, a, c) | BK::Arith(_, a, c) | BK::Distinct(a, c) => v.extend([&**a, &**c]),
         BK::Not(a) | BK::Neg(a) | BK::IsNull(a) | BK::IsTruth(a, _) | BK::Cast(a, _) => v.push(a),
         BK::In(a, l) => { v.push(a); v.extend(l) }
@@ -133,7 +143,7 @@ pub fn walk(b: &B, f: &mut dyn FnMut(&B)) -> bool {
 pub fn refs(b: &mut B, f: &mut dyn FnMut(&mut B)) {
     match &mut b.k {
         BK::Ref(0, Src::Row, _) => f(b),
-        BK::Const(_) | BK::Ref(..) | BK::Sub(_) => {}
+        BK::Const(_) | BK::Param(..) | BK::Ref(..) | BK::Sub(_) => {}
         BK::And(a, c) | BK::Or(a, c) | BK::Cmp(_, a, c) | BK::Arith(_, a, c) | BK::Distinct(a, c) => { refs(a, f); refs(c, f) }
         BK::Not(a) | BK::Neg(a) | BK::IsNull(a) | BK::IsTruth(a, _) | BK::Cast(a, _) => refs(a, f),
         BK::In(a, l) => { refs(a, f); l.iter_mut().for_each(|x| refs(x, f)) }
@@ -201,7 +211,7 @@ fn add_join_cond(c: B, lw: usize, eq: &mut Vec<(B, B)>, rest: &mut Option<B>) {
 fn children(e: &Expr) -> Vec<&Expr> {
     use ExprKind::*;
     match &e.kind {
-        Lit(..) | Column(_) | Default | Exists(_) | Scalar(_) => vec![],
+        Lit(..) | Arg(_) | Column(_) | Default | Exists(_) | Scalar(_) => vec![],
         Row(v) | Call(_, v) | Grouping(v) => v.iter().collect(),
         Neg(a) | Not(a) | IsNull(a) | IsTruth(a, _) | Cast(a, _) | Quantified(a, ..) => vec![a],
         And(a, b) | Or(a, b) | Bin(_, a, b) | Distinct(a, b) => vec![a, b],
@@ -228,7 +238,7 @@ fn label(e: &Expr) -> String {
 }
 
 impl<'a> Binder<'a> {
-    pub fn new(db: &'a Db) -> Self { Binder { db, frames: vec![], ctes: vec![], next: 0, low: usize::MAX, volatile: false, want: None } }
+    pub fn new(db: &'a Db) -> Self { Binder { db, frames: vec![], ctes: vec![], next: 0, low: usize::MAX, volatile: false, want: None, slots: None } }
     fn id(&mut self) -> usize { self.next += 1; self.next }
     pub fn push_scope(&mut self, scope: Scope) { self.frames.push(FrameState { scope, agg: None, wins: None, windows: vec![], no_agg: "here" }) }
     pub fn pop_scope(&mut self) -> Scope { self.frames.pop().unwrap().scope }
@@ -506,7 +516,7 @@ impl<'a> Binder<'a> {
             (FromPlan::Scan { table: name.into(), ids: false, tests: vec![] }, t.cols.iter().map(|c| (c.name.clone(), c.ty)).collect(), true)
         } else if let Some(v) = self.db.views.get(name) {
             // a view sees neither the caller's columns nor its WITH queries
-            let mut b = Binder { db: self.db, frames: vec![], ctes: vec![], next: self.next, low: usize::MAX, volatile: false, want: None };
+            let mut b = Binder { db: self.db, frames: vec![], ctes: vec![], next: self.next, low: usize::MAX, volatile: false, want: None, slots: None };
             let p = b.query(&v.query)?;
             self.next = b.next;
             let cols = p.cols.iter().enumerate().map(|(i, c)| (v.cols.get(i).unwrap_or(&c.0).clone(), c.1)).collect();
@@ -715,7 +725,7 @@ impl<'a> Binder<'a> {
     fn expr_in(&mut self, e: &Expr) -> Res<B> {
         use ExprKind as K;
         // after grouping, anything that matches a GROUP BY expression is that key
-        if !self.frames.is_empty() && !matches!(e.kind, K::Lit(..) | K::Column(_) | K::Agg(_) | K::Window(..) | K::Grouping(_)) && !has_agg(e) {
+        if !self.frames.is_empty() && !matches!(e.kind, K::Lit(..) | K::Arg(_) | K::Column(_) | K::Agg(_) | K::Window(..) | K::Grouping(_)) && !has_agg(e) {
             if self.top().agg.as_ref().is_some_and(|a| !a.inside && a.keys.iter().any(|k| !matches!(k.k, BK::Ref(..)))) {
                 self.top().agg.as_mut().unwrap().inside = true;
                 let low = self.low;
@@ -734,7 +744,11 @@ impl<'a> Binder<'a> {
         use ExprKind as K;
         let boolean = |k| Ok(B { ty: Type::Bool, k });
         match &e.kind {
-            K::Lit(v, t) => Ok(konst(v.clone(), *t)),
+            K::Lit(v, t) => {
+                if let Some(s) = &self.slots { if let Some(i) = s.literal(e.pos, v, *t) { return Ok(B { ty: *t, k: BK::Param(s.slot(Slot { src: i, steps: vec![] }), s.clone()) }) } }
+                Ok(konst(v.clone(), *t))
+            }
+            K::Arg(n) => match &self.slots { Some(s) => Ok(B { ty: Type::Unknown, k: BK::Param(s.slot(Slot { src: *n, steps: vec![] }), s.clone()) }), None => unsupported("a parameter here") },
             K::Column(c) => self.resolve(c),
             K::Default => err("42601", "DEFAULT is only allowed as a value in INSERT, UPDATE and MERGE"),
             K::Row(_) => unsupported("a row value here"),
@@ -750,6 +764,7 @@ impl<'a> Binder<'a> {
             K::Neg(a) => {
                 let a = self.expr(a)?;
                 if let BK::Const(Value::Int(i)) = a.k { return Ok(konst(Value::Int(-i), a.ty)) }
+                if let (BK::Param(i, s), true) = (&a.k, a.ty.is_whole()) { return Ok(B { ty: a.ty, k: BK::Param(s.then(*i, Step::Neg(a.ty)), s.clone()) }) }
                 let a = if a.ty == Type::Unknown { coerce(a, Type::Double, Cast::Implicit)? } else { a };
                 if !a.ty.is_num() && a.ty != Type::Interval { return err("42883", format!("cannot negate {}", a.ty)) }
                 Ok(B { ty: if let Type::Numeric(_) = a.ty { Type::Numeric(None) } else { a.ty }, k: BK::Neg(bx(a)) })

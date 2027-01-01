@@ -158,17 +158,24 @@ fn slop_ctx() -> Ctx {
 
 /// Parses one statement with ISO's grammar plus dialect/slopsql.bnf. The final `;` is optional.
 pub fn mixed(sql: &str, p: usize) -> Result<Tree, Error> {
-    cache::parse(grammar::slop(), sql, p, |probe| parse_mixed(sql, p, probe)).map_err(|f| syntax_error(grammar::slop(), sql, &f, &slop_ctx()))
+    cache::parse(grammar::slop(), sql, p, |probe| parse_mixed(sql, p, probe, &slop_ctx())).map_err(|f| syntax_error(grammar::slop(), sql, &f, &slop_ctx()))
 }
 /// The same without the cache.
-pub fn mixed_fresh(sql: &str, p: usize) -> Result<Tree, Error> { parse_mixed(sql, p, None).map_err(|f| syntax_error(grammar::slop(), sql, &f, &slop_ctx())) }
-fn parse_mixed(sql: &str, p: usize, mut probe: Option<&mut earley::Probe>) -> Result<Tree, earley::Fail> {
-    let (g, ctx) = (grammar::slop(), slop_ctx());
-    let full = |probe: Option<&mut earley::Probe>| earley::parse_probed(g, g.ids["directly executable statement"], sql, p, &ctx, Stop::Full, probe);
+pub fn mixed_fresh(sql: &str, p: usize) -> Result<Tree, Error> { parse_mixed(sql, p, None, &slop_ctx()).map_err(|f| syntax_error(grammar::slop(), sql, &f, &slop_ctx())) }
+/// With `?` allowed, as in a prepared statement.
+pub(crate) fn mixed_params(sql: &str) -> Result<Tree, Error> {
+    let g = grammar::slop();
+    let mut ctx = slop_ctx();
+    ctx.banned.remove(&g.ids["dynamic parameter specification"]);
+    parse_mixed(sql, 0, None, &ctx).map_err(|f| syntax_error(g, sql, &f, &ctx))
+}
+fn parse_mixed(sql: &str, p: usize, mut probe: Option<&mut earley::Probe>, ctx: &Ctx) -> Result<Tree, earley::Fail> {
+    let g = grammar::slop();
+    let full = |probe: Option<&mut earley::Probe>| earley::parse_probed(g, g.ids["directly executable statement"], sql, p, ctx, Stop::Full, probe);
     // without a `;` only this can work; on failure the other attempt gives the better message
-    let open = lex::bracket_ahead(sql, p, &ctx).0 > sql.len();
+    let open = lex::bracket_ahead(sql, p, ctx).0 > sql.len();
     if open { if let Ok(t) = full(probe.as_deref_mut()) { return Ok(t) } }
-    earley::parse_probed(g, g.ids["direct SQL statement"], sql, p, &ctx, Stop::First, probe.as_deref_mut()).or_else(|f| {
+    earley::parse_probed(g, g.ids["direct SQL statement"], sql, p, ctx, Stop::First, probe.as_deref_mut()).or_else(|f| {
         if open || f.pos < sql.len() { return Err(f) }
         full(probe).map_err(|_| f)
     })
