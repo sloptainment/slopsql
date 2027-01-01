@@ -85,7 +85,7 @@ impl Engine {
     /// Does every index hold exactly the rows of its table, in order? For tests.
     #[doc(hidden)]
     pub fn consistent(&self) -> bool {
-        self.undo.is_empty() && self.db.tables.values().all(|t| {
+        (self.tx || self.undo.is_empty()) && self.db.tables.values().all(|t| {
             let mut u = (**t).clone();
             u.rebuild().is_ok() && t.uniques.iter().chain(&t.indexes).zip(u.uniques.iter().chain(&u.indexes)).all(|(a, b)| a.tree.len() == b.tree.len() && a.tree.iter().zip(b.tree.iter()).all(|(x, y)| x.1 == y.1 && Rc::ptr_eq(&x.0, &y.0)))
                 && t.rows.iter().zip(t.rows.iter().skip(1)).all(|(x, y)| x.1 < y.1)
@@ -687,6 +687,7 @@ impl Engine {
     }
     fn insert(&mut self, plan: &InsertPlan, values: &[Value]) -> Res<Outcome> {
         let InsertPlan { table: name, full, ix, target, update, ret, .. } = plan;
+        let mark = self.undo.len();
         let t = self.table(name)?;
         let cx = Ctx::new(&self.db, values);
         let root = Env::root();
@@ -765,7 +766,8 @@ impl Engine {
                 if let Some(u) = m.uniques.iter().find(|u| u.clash(&r).is_some()) { return duplicate(&u.name) }
                 let id = m.next_id();
                 m.push(r.clone());
-                if !matches!(self.undo.last(), Some(Undo::Push(t, _)) if t == name) { self.undo.push(Undo::Push(name.clone(), id)) }
+                // one record for a run of them, but never the previous statement's
+                if self.undo.len() == mark || !matches!(self.undo.last(), Some(Undo::Push(t, _)) if t == name) { self.undo.push(Undo::Push(name.clone(), id)) }
                 self.note(|| Op::Push(name.to_string(), vec![r.clone()]));
                 changed.push(r);
             }

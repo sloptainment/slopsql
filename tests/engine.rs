@@ -246,8 +246,9 @@ fn failures_leave_no_trace() {
         CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, up INTEGER REFERENCES c ON DELETE SET NULL, v INTEGER UNIQUE CHECK (v < 2000));
         CREATE TABLE g (c INTEGER REFERENCES c, n INTEGER NOT NULL); CREATE INDEX c_p ON c (p); CREATE INDEX c_u ON c (up, v); CREATE INDEX g_c ON g (c);");
     let dump = |e: &mut Engine| ["TABLE p;", "TABLE c;", "TABLE g;"].map(|q| show(&e.execute(q).unwrap()[0]));
+    let mut points: Vec<[String; 3]> = vec![];
     let (mut failed, mut codes) = (0, std::collections::BTreeSet::new());
-    for step in 0..1500 {
+    for step in 0..4000 {
         let (a, b, k, n) = (r(50), r(300), r(9), [1, 5, 20, 90][r(4) as usize]);
         let sql = match r(21) {
             0 | 1 => format!("INSERT INTO p (a, s) SELECT i, 's' || (i % {}) FROM GENERATE_SERIES({a}, {}) AS t (i);", k + 1, a + n),
@@ -269,6 +270,15 @@ fn failures_leave_no_trace() {
             19 => format!("MERGE INTO p USING GENERATE_SERIES({a}, {}) AS q (i) ON p.id = q.i WHEN MATCHED AND p.a > 5 THEN DELETE WHEN MATCHED THEN UPDATE SET a = p.a + 1 WHEN NOT MATCHED THEN INSERT (a, s) VALUES (q.i, 'm{k}');", a + n),
             _ => format!("UPDATE p SET a = a + 1 RETURNING 1 / (id - {b});"),
         };
+        // rolling back, also to a savepoint, must restore everything since
+        match r(12) {
+            0 if !e.in_transaction() => { e.execute("BEGIN;").unwrap(); points = vec![dump(e)]; }
+            1 | 2 if e.in_transaction() => { e.execute(&format!("SAVEPOINT s{};", points.len())).unwrap(); points.push(dump(e)); }
+            3 if points.len() > 1 => { let i = 1 + r(points.len() as u64 - 1) as usize; e.execute(&format!("ROLLBACK TO SAVEPOINT s{i};")).unwrap(); points.truncate(i + 1); assert_eq!(dump(e), points[i], "step {step}"); }
+            4 if e.in_transaction() => { let back = r(3) > 0; e.execute(if back { "ROLLBACK;" } else { "COMMIT;" }).unwrap(); if back { assert_eq!(dump(e), points[0], "step {step}") } points.clear(); }
+            5 if e.in_transaction() => { e.execute("CREATE TABLE extra AS SELECT * FROM p; CREATE INDEX x ON extra (a); DROP TABLE extra;").unwrap(); }
+            _ => {}
+        }
         let before = dump(e);
         if let Err(x) = e.execute(&sql) {
             failed += 1;
@@ -277,7 +287,7 @@ fn failures_leave_no_trace() {
         }
         assert!(e.consistent(), "step {step}: {sql}");
     }
-    assert!(failed > 300 && failed < 1200 && codes.len() > 3, "{failed} {codes:?}");
+    assert!(failed > 800 && failed < 3200 && codes.len() > 3, "{failed} {codes:?}");
 }
 
 #[test]

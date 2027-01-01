@@ -81,5 +81,8 @@ for i in range(0, len(S), 4):
     if a[1:] == b[1:]: c['same data, other outcome'] += 1; why = 'outcome'
     else: c['DIFFERENT DATA'] += 1; why = 'DATA'
     if shown < 4: shown += 1; print('--', i // 4, why, S[i], '\n   first: ', a[0][:150], '\n   second:', b[0][:150])
-    if why == 'DATA': break
+    if why == 'DATA':
+        for x, y, t in zip(a[1:], b[1:], 'pcg'):
+            if x != y: p, q = set(x[1:].split('\x01')), set(y[1:].split('\x01')); print('   table', t, 'only first:', sorted(p - q)[:5], 'only second:', sorted(q - p)[:5])
+        break
 print(); [print(v, k) for k, v in c.most_common()]
