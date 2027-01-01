@@ -53,7 +53,7 @@ nothing.
 
 **Join order:** inner joins run in whatever order looks cheapest, judged from index counts and small
 samples, so there is nothing like `ANALYZE` to run (`src/engine/join.rs`). Outer and `LATERAL`
-joins stay where they are written, and so do the joins on either side of them.
+joins stay where they are written, and no other join moves across them.
 
 **Saving:** with `--db FILE` the database lives in one file, and each commit is flushed to disk
 before its result is shown. Outside a transaction every statement is its own commit, so wrap bulk
