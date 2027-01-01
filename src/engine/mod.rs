@@ -6,6 +6,7 @@ pub mod ast;
 mod bind;
 mod exec;
 mod func;
+mod join;
 mod lower;
 mod store;
 mod tree;

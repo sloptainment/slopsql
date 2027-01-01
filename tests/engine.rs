@@ -199,3 +199,40 @@ fn ordered_reads() {
     e.execute("UPDATE t SET k = NULL;").unwrap();
     is(e, "SELECT MIN(k), MAX(k) FROM t;", "- -");
 }
+
+/// Joins give the same rows in any written order, and the same as plain nested loops.
+#[test]
+fn join_order() {
+    let e = &mut db("CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER, n VARCHAR(5)); CREATE TABLE b (id INTEGER PRIMARY KEY, a INTEGER, x INTEGER);
+        CREATE TABLE c (id INTEGER PRIMARY KEY, b INTEGER, x NUMERIC(5,1)); CREATE TABLE d (x INTEGER, y INTEGER);
+        INSERT INTO a SELECT i, NULLIF(i % 5, 4), 'n' || (i % 3) FROM GENERATE_SERIES(1, 12) AS g (i);
+        INSERT INTO b SELECT i, NULLIF(i % 13, 5), i % 4 FROM GENERATE_SERIES(1, 40) AS g (i);
+        INSERT INTO c SELECT i, i % 41, i % 7 + 0.5 * (i % 2) FROM GENERATE_SERIES(1, 90) AS g (i);
+        INSERT INTO d SELECT i % 6, i FROM GENERATE_SERIES(1, 20) AS g (i);
+        CREATE INDEX b_a ON b (a); CREATE INDEX c_b ON c (b, x); CREATE INDEX d_x ON d (x);");
+    let conds = ["a.id = b.a AND b.id = c.b AND c.x = d.x", "a.id = b.a AND b.id = c.b AND d.y = a.x + b.x", "a.x = b.x AND c.b = b.id AND d.x = a.x AND a.n = 'n1'", "a.id = b.a AND b.id = c.b AND c.x < d.x AND d.y = 7",
+        "a.id = b.a AND c.id = 7 AND c.b = b.id AND a.x = d.x", "b.a = a.id AND c.b = b.id AND d.x = 2 AND EXISTS (SELECT 1 FROM d AS z WHERE z.y = a.id + c.id)"];
+    for w in conds {
+        // LATERAL is always run as written
+        let want = e.execute(&format!("SELECT * FROM a, LATERAL (SELECT * FROM b) AS b, LATERAL (SELECT * FROM c) AS c, LATERAL (SELECT * FROM d) AS d WHERE {w} ORDER BY a.id, b.id, c.id, d.y;")).map(|o| show(o.last().unwrap())).unwrap();
+        assert!(!want.is_empty(), "{w}");
+        for f in ["a, b, c, d", "d, c, b, a", "a CROSS JOIN d CROSS JOIN b CROSS JOIN c", "(c CROSS JOIN a) CROSS JOIN (b CROSS JOIN d)"] {
+            is(e, &format!("SELECT a.*, b.*, c.*, d.* FROM {f} WHERE {w} ORDER BY a.id, b.id, c.id, d.y;"), &want);
+        }
+    }
+    // merged columns keep their place whatever runs first
+    is(e, "SELECT * FROM b JOIN a USING (x) JOIN d USING (x) WHERE a.id = 3 AND b.id < 8 AND d.y < 10 ORDER BY b.id, d.y;", "3 3 3 3 n0 3|3 3 3 3 n0 9|3 7 7 3 n0 3|3 7 7 3 n0 9");
+    is(e, "SELECT * FROM d NATURAL JOIN a WHERE a.id = 1 ORDER BY y;", "1 1 1 n1|1 7 1 n1|1 13 1 n1|1 19 1 n1");
+}
+
+/// Written badly, these would pass through hundreds of millions of rows.
+#[test]
+fn bad_join_orders_are_fixed() {
+    let e = &mut db("CREATE TABLE r (id INTEGER PRIMARY KEY, n VARCHAR(9)); CREATE TABLE c (id INTEGER PRIMARY KEY, r INTEGER); CREATE TABLE o (id INTEGER PRIMARY KEY, c INTEGER); CREATE TABLE i (id INTEGER PRIMARY KEY, o INTEGER);
+        INSERT INTO r SELECT n, 'r' || n FROM GENERATE_SERIES(1, 50) AS g (n); INSERT INTO c SELECT n, n % 50 + 1 FROM GENERATE_SERIES(1, 1000) AS g (n);
+        INSERT INTO o SELECT n, n % 1000 + 1 FROM GENERATE_SERIES(1, 10000) AS g (n); INSERT INTO i SELECT n, n % 10000 + 1 FROM GENERATE_SERIES(1, 30000) AS g (n);");
+    for index in ["", "CREATE INDEX c_r ON c (r); CREATE INDEX o_c ON o (c); CREATE INDEX i_o ON i (o);"] {
+        e.execute(index).unwrap();
+        for f in ["i, r, o, c", "r, o, c, i", "r CROSS JOIN i CROSS JOIN c CROSS JOIN o"] { is(e, &format!("SELECT COUNT(*) FROM {f} WHERE r.id = c.r AND c.id = o.c AND o.id = i.o AND r.n = 'r7';"), "600") }
+    }
+}

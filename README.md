@@ -48,9 +48,12 @@ Works in memory, with no network server or concurrency.
 **Indexes:** primary keys, `UNIQUE` and `CREATE INDEX` are used for `=`, `IN`, `<`, `>`, `BETWEEN`,
 joins, correlated subqueries, foreign keys, `UPDATE` and `DELETE`, when they look cheaper than
 reading the table. They also serve `ORDER BY` with a `LIMIT` on one table, and `MIN` and `MAX` of a
-whole table. They are not used for `LIKE`, `OR` or `CHAR(n)` columns, and joins run in the order
-written. An index on an expression is accepted but does
+whole table. They are not used for `LIKE`, `OR` or `CHAR(n)` columns. An index on an expression is accepted but does
 nothing.
+
+**Join order:** inner joins run in whatever order looks cheapest, judged from index counts and small
+samples, so there is nothing like `ANALYZE` to run (`src/engine/join.rs`). Outer and `LATERAL`
+joins stay where they are written, and so do the joins on either side of them.
 
 **Saving:** with `--db FILE` the database lives in one file, and each commit is flushed to disk
 before its result is shown. Outside a transaction every statement is its own commit, so wrap bulk
@@ -84,30 +87,30 @@ plain SQL text every time; SQLite parses it, slopsql usually reuses an earlier p
 
 | | slopsql | SQLite | ratio | fresh parse |
 |---|--:|--:|--:|--:|
-| insert 10000 rows, one statement | 22.57 ms | 4.15 ms | 5.4x slower | 1.17 ms |
-| insert 200000 rows, one statement | 836.59 ms | 151.29 ms | 5.5x slower | 1.86 ms |
-| create an index | 56.19 ms | 54.89 ms | 1.0x slower | 206.4 us |
-| create a second index | 68.46 ms | 63.60 ms | 1.1x slower | 299.6 us |
-| count rows | 6.4 us | 11.6 us | 1.8x faster | 160.8 us |
-| filter without an index, then sum | 9.06 ms | 6.88 ms | 1.3x slower | 702.6 us |
-| text search (LIKE) | 29.44 ms | 12.32 ms | 2.4x slower | 356.5 us |
-| range on an index (1%) | 138.2 us | 112.6 us | 1.2x slower | 693.4 us |
-| group by | 30.77 ms | 20.27 ms | 1.5x slower | 789.8 us |
-| join everything, then group | 116.98 ms | 95.04 ms | 1.2x slower | 1.18 ms |
-| join through an index | 283.2 us | 332.4 us | 1.2x faster | 1.12 ms |
-| correlated EXISTS | 42.02 ms | 82.52 ms | 2.0x faster | 1000.0 us |
-| top 10 without an index | 10.40 ms | 12.66 ms | 1.2x faster | 642.9 us |
-| top 10 from an index | 14.4 us | 6.4 us | 2.3x slower | 621.2 us |
-| highest value from an index | 7.7 us | 2.8 us | 2.8x slower | 254.4 us |
-| window function | 156.03 ms | 240.75 ms | 1.5x faster | 1.13 ms |
-| sort everything | 455.32 ms | 361.27 ms | 1.3x slower | 950.7 us |
-| select by primary key, each | 12.3 us | 4.0 us | 3.0x slower | 190.5 us |
-| select by index, each | 22.1 us | 14.4 us | 1.5x slower | 377.2 us |
-| insert, each | 29.6 us | 5.1 us | 5.8x slower | 410.3 us |
-| update by key, each | 33.9 us | 5.1 us | 6.7x slower | 333.9 us |
-| delete by key, each | 21.8 us | 4.0 us | 5.5x slower | 183.0 us |
-| insert and commit to disk, each (SQLite WAL) | 130.5 us | 149.6 us | 1.1x faster |  |
-| insert and commit to disk, each (SQLite DELETE) | 130.5 us | 501.8 us | 3.8x faster |  |
+| insert 10000 rows, one statement | 23.10 ms | 4.38 ms | 5.3x slower | 1.14 ms |
+| insert 200000 rows, one statement | 825.28 ms | 151.89 ms | 5.4x slower | 1.81 ms |
+| create an index | 60.39 ms | 54.57 ms | 1.1x slower | 190.2 us |
+| create a second index | 69.43 ms | 63.26 ms | 1.1x slower | 281.6 us |
+| count rows | 6.7 us | 11.8 us | 1.8x faster | 164.7 us |
+| filter without an index, then sum | 9.61 ms | 6.96 ms | 1.4x slower | 643.3 us |
+| text search (LIKE) | 29.58 ms | 12.26 ms | 2.4x slower | 344.8 us |
+| range on an index (1%) | 137.0 us | 111.4 us | 1.2x slower | 639.3 us |
+| group by | 29.93 ms | 20.05 ms | 1.5x slower | 774.2 us |
+| join everything, then group | 117.47 ms | 94.05 ms | 1.2x slower | 1.10 ms |
+| join through an index | 301.5 us | 311.2 us | 1.0x faster | 1.11 ms |
+| correlated EXISTS | 39.32 ms | 81.03 ms | 2.1x faster | 1.03 ms |
+| top 10 without an index | 9.86 ms | 12.56 ms | 1.3x faster | 649.8 us |
+| top 10 from an index | 15.5 us | 6.2 us | 2.5x slower | 666.1 us |
+| highest value from an index | 7.8 us | 2.7 us | 2.9x slower | 261.4 us |
+| window function | 161.58 ms | 235.24 ms | 1.5x faster | 992.0 us |
+| sort everything | 437.47 ms | 354.01 ms | 1.2x slower | 914.9 us |
+| select by primary key, each | 11.9 us | 4.1 us | 2.9x slower | 184.1 us |
+| select by index, each | 21.3 us | 14.1 us | 1.5x slower | 366.6 us |
+| insert, each | 26.6 us | 5.0 us | 5.4x slower | 399.7 us |
+| update by key, each | 31.8 us | 4.8 us | 6.6x slower | 321.6 us |
+| delete by key, each | 21.1 us | 3.9 us | 5.4x slower | 173.7 us |
+| insert and commit to disk, each (SQLite WAL) | 149.2 us | 157.8 us | 1.1x faster |  |
+| insert and commit to disk, each (SQLite DELETE) | 149.2 us | 527.5 us | 3.5x faster |  |
 
 "Fresh parse" is what a statement costs extra the first time. The parser interprets ISO's grammar
 directly, which takes 0.2 to 1 ms, so parses are reused: statements that differ only in numbers,
@@ -116,7 +119,18 @@ different every time pays the full price. Dates and times cost about 30 us more,
 say is checked by the grammar. Statements with comments, `$` or prefixed strings are not cached.
 Disk timings vary a lot between runs.
 
-To repeat it: `cd tools/bench && cargo run --release`. `tools/compare_builds.py` checks that
+Joins with their tables written in every possible order (100,000 items, 20,000 orders, 2,000
+customers):
+
+| join | slopsql best order | slopsql worst order | SQLite best | SQLite worst |
+|---|--:|--:|--:|--:|
+| one customer's items, 4 tables | 0.11 ms | 0.14 ms | 0.03 ms | 0.04 ms |
+| one customer by name, 3 tables | 0.11 ms | 0.15 ms | 33.63 ms | 34.22 ms |
+| one region, one product, 5 tables | 0.25 ms | 0.34 ms | 31.69 ms | 32.55 ms |
+| everything, 3 tables | 77.46 ms | 86.45 ms | 40.32 ms | 40.68 ms |
+
+To repeat it: `cd tools/bench && cargo run --release`, and the same with `--bin joins`.
+`tools/compare_joins.py` checks random joins against PostgreSQL. `tools/compare_builds.py` checks that
 queries give the same rows with and without indexes.
 
 ## How a statement is judged

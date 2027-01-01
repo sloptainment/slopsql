@@ -127,18 +127,20 @@ pub fn walk(b: &B, f: &mut dyn FnMut(&B)) -> bool {
     }
     v.into_iter().fold(true, |ok, x| walk(x, f) && ok)
 }
-/// Rewrites references to the current row.
-pub fn remap(b: &mut B, f: &dyn Fn(usize) -> usize) {
+/// Calls `f` on every reference to the current row, which it may replace.
+pub fn refs(b: &mut B, f: &mut dyn FnMut(&mut B)) {
     match &mut b.k {
-        BK::Ref(0, Src::Row, i) => *i = f(*i),
+        BK::Ref(0, Src::Row, _) => f(b),
         BK::Const(_) | BK::Ref(..) | BK::Sub(_) => {}
-        BK::And(a, c) | BK::Or(a, c) | BK::Cmp(_, a, c) | BK::Arith(_, a, c) | BK::Distinct(a, c) => { remap(a, f); remap(c, f) }
-        BK::Not(a) | BK::Neg(a) | BK::IsNull(a) | BK::IsTruth(a, _) | BK::Cast(a, _) => remap(a, f),
-        BK::In(a, l) => { remap(a, f); l.iter_mut().for_each(|x| remap(x, f)) }
-        BK::Case(w, e) => { for (a, c) in w { remap(a, f); remap(c, f) } if let Some(e) = e { remap(e, f) } }
-        BK::Func(_, a) | BK::Extreme(_, a) => a.iter_mut().for_each(|x| remap(x, f)),
+        BK::And(a, c) | BK::Or(a, c) | BK::Cmp(_, a, c) | BK::Arith(_, a, c) | BK::Distinct(a, c) => { refs(a, f); refs(c, f) }
+        BK::Not(a) | BK::Neg(a) | BK::IsNull(a) | BK::IsTruth(a, _) | BK::Cast(a, _) => refs(a, f),
+        BK::In(a, l) => { refs(a, f); l.iter_mut().for_each(|x| refs(x, f)) }
+        BK::Case(w, e) => { for (a, c) in w { refs(a, f); refs(c, f) } if let Some(e) = e { refs(e, f) } }
+        BK::Func(_, a) | BK::Extreme(_, a) => a.iter_mut().for_each(|x| refs(x, f)),
     }
 }
+/// Renumbers references to the current row.
+pub fn remap(b: &mut B, f: &dyn Fn(usize) -> usize) { refs(b, &mut |x| if let BK::Ref(0, Src::Row, i) = &mut x.k { *i = f(*i) }) }
 fn conjuncts(b: B, out: &mut Vec<B>) { match b.k { BK::And(a, c) => { conjuncts(*a, out); conjuncts(*c, out) } _ => out.push(b) } }
 fn and_all(v: Vec<B>) -> Option<B> { v.into_iter().reduce(|a, b| B { ty: Type::Bool, k: BK::And(bx(a), bx(b)) }) }
 /// (lowest, highest) column used, or `None` if it cannot be moved.
@@ -181,7 +183,7 @@ fn push_right(r: &mut FromPlan, lateral: bool, lw: usize, lo: usize, mut c: B) -
     Some(c)
 }
 /// Can this be evaluated knowing one table's row (and the enclosing queries')?
-fn self_contained(b: &B) -> bool { let mut ok = true; walk(b, &mut |x| if let BK::Sub(s) = &x.k { ok &= s.cached && s.lhs.is_empty() }); ok }
+pub fn self_contained(b: &B) -> bool { let mut ok = true; walk(b, &mut |x| if let BK::Sub(s) = &x.k { ok &= s.cached && s.lhs.is_empty() }); ok }
 fn add_join_cond(c: B, lw: usize, eq: &mut Vec<(B, B)>, rest: &mut Option<B>) {
     if let BK::Cmp(Op::Eq, a, b) = &c.k {
         if let (Some((al, ah)), Some((bl, bh))) = (span(a), span(b)) {
