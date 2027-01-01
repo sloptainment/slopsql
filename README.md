@@ -45,6 +45,12 @@ let results = db.execute("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1); 
 
 Works in memory, with no network server or concurrency.
 
+**Indexes:** primary keys, `UNIQUE` and `CREATE INDEX` are used for `=`, `IN`, `<`, `>`, `BETWEEN`,
+joins, correlated subqueries, foreign keys, `UPDATE` and `DELETE`, when they look cheaper than
+reading the table. They are not used for `ORDER BY`, `MIN`/`MAX`, `LIKE`, `OR` or `CHAR(n)`
+columns, and joins run in the order written. An index on an expression is accepted but does
+nothing.
+
 **Saving:** with `--db FILE` the database lives in one file, and each commit is flushed to disk
 before its result is shown. Outside a transaction every statement is its own commit, so wrap bulk
 loads in `BEGIN` and `COMMIT`. After a crash, the next open drops a commit that was only partly
@@ -68,6 +74,44 @@ Where ANSI and PostgreSQL disagree on meaning, ANSI wins: unquoted names fold to
 `1e3` is approximate, uniqueness is checked when the statement ends (so `SET id = id + 1` works),
 `GREATEST` with a NULL is NULL, `LIKE` has no escape character unless you give one, and a failed
 statement does not abort its transaction.
+
+### Compared with SQLite
+
+Same SQL text, same data (10,000 customers, 200,000 orders), one thread, in memory unless noted,
+answers checked to be equal. Measured on a 2.8 GHz Xeon with SQLite 3.55.0. Statements are parsed
+every time on both sides.
+
+| | slopsql | SQLite | ratio | slopsql, parsing only |
+|---|--:|--:|--:|--:|
+| insert 10000 rows, one statement | 23.68 ms | 4.15 ms | 5.7x slower | 2.13 ms |
+| insert 200000 rows, one statement | 823.51 ms | 151.29 ms | 5.4x slower | 3.50 ms |
+| create an index | 63.75 ms | 55.34 ms | 1.2x slower | 368.2 us |
+| create a second index | 71.70 ms | 63.83 ms | 1.1x slower | 565.2 us |
+| count rows | 268.3 us | 11.6 us | 23.2x slower | 251.9 us |
+| filter without an index, then sum | 11.64 ms | 6.95 ms | 1.7x slower | 1.06 ms |
+| text search (LIKE) | 75.12 ms | 12.34 ms | 6.1x slower | 613.3 us |
+| range on an index (1%) | 1.69 ms | 111.1 us | 15.2x slower | 1.16 ms |
+| group by | 142.59 ms | 20.66 ms | 6.9x slower | 1.45 ms |
+| join everything, then group | 175.12 ms | 95.33 ms | 1.8x slower | 2.06 ms |
+| join through an index | 2.61 ms | 335.0 us | 7.8x slower | 2.10 ms |
+| correlated EXISTS | 45.62 ms | 83.39 ms | 1.8x faster | 1.68 ms |
+| top 10 without an index | 124.93 ms | 12.54 ms | 10.0x slower | 1.10 ms |
+| window function | 177.17 ms | 238.04 ms | 1.3x faster | 1.80 ms |
+| sort everything | 499.98 ms | 356.33 ms | 1.4x slower | 1.63 ms |
+| select by primary key, each | 390.8 us | 4.0 us | 96.8x slower | 346.6 us |
+| select by index, each | 754.8 us | 15.0 us | 50.4x slower | 708.5 us |
+| insert, each | 869.5 us | 5.2 us | 168.3x slower | 777.5 us |
+| update by key, each | 693.4 us | 5.1 us | 136.7x slower | 647.8 us |
+| delete by key, each | 402.9 us | 4.1 us | 97.4x slower | 344.5 us |
+| insert and commit to disk, each (SQLite WAL) | 600.9 us | 128.9 us | 4.7x slower |  |
+| insert and commit to disk, each (SQLite DELETE) | 600.9 us | 491.5 us | 1.2x slower |  |
+
+Small statements are slow because of parsing: the parser interprets ISO's grammar directly, which
+takes around 0.3 to 0.8 ms per statement and is about 90% of the time in the "each" rows. Disk
+timings vary a lot between runs; in others, slopsql was 4x faster than SQLite's `DELETE` mode.
+
+To repeat it: `cd tools/bench && cargo run --release`. `tools/compare_builds.py` checks that
+queries give the same rows with and without indexes.
 
 ## How a statement is judged
 

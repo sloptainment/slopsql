@@ -1,0 +1,15 @@
+# Separate from slopsql itself, which has no dependencies.
+[package]
+name = "bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+slopsql = { path = "../.." }
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[profile.release]
+debug = 1
+
+[workspace]

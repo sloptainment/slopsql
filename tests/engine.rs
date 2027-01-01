@@ -106,3 +106,58 @@ fn catalog_check() {
     assert_eq!(errs.iter().map(|e| e.code).collect::<Vec<_>>(), ["42703", "42P01", "42883", "42803", "42804", "42702", "42883"]);
     assert_eq!(slopsql::line_col(sql, errs[0].pos.unwrap()), (3, 16));
 }
+
+/// Two copies of the same data, one with indexes: every statement and lookup must agree.
+#[test]
+fn indexes_change_nothing() {
+    const T: &str = "CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, b NUMERIC(5,1), s VARCHAR(9), UNIQUE (a, s));
+        CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, up INTEGER REFERENCES c ON DELETE SET NULL, v INTEGER, w BIGINT);
+        INSERT INTO p SELECT n, n % 40, n % 7 + 0.5, 's' || n FROM GENERATE_SERIES(1, 300) AS g (n);
+        INSERT INTO c SELECT n, n % 300 + 1, CASE WHEN n > 20 THEN n - 20 END, NULLIF(n % 11, 3), n % 5 FROM GENERATE_SERIES(1, 900) AS g (n);";
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut r = |n: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 20) % n };
+    let (mut plain, mut fast) = (db(T), db(T));
+    fast.execute("CREATE INDEX i1 ON c (p); CREATE INDEX i2 ON c (up); CREATE INDEX i3 ON c (v, w); CREATE INDEX i4 ON c (w, id); CREATE INDEX i5 ON p (b); CREATE INDEX i6 ON p (s);").unwrap();
+    let run = |e: &mut Engine, s: &str| e.execute(s).map(|o| show(o.last().unwrap())).map_err(|e| e.code);
+    for step in 0..500 {
+        let (a, b, n) = (r(320), r(900), r(12));
+        let sql = match r(22) {
+            0 => format!("INSERT INTO p VALUES ({a}, {n}, {n}.5, 's{b}');"),
+            1 => format!("INSERT INTO c VALUES ({}, {a}, {b}, {n}, NULL);", 900 + b),
+            2 => format!("DELETE FROM p WHERE id = {a};"),
+            3 => format!("DELETE FROM c WHERE v = {n} AND w = {};", n % 5),
+            4 => format!("UPDATE p SET id = id + 400 WHERE id = {a};"),
+            5 => format!("UPDATE c SET v = w, w = v WHERE p BETWEEN {a} AND {};", a + 5),
+            6 => format!("UPDATE p SET a = 79 - a WHERE a IN ({n}, {});", 79 - n),
+            7 => format!("UPDATE c SET v = {n} FROM p WHERE p.id = c.p AND p.s = 's{a}';"),
+            8 => format!("INSERT INTO p VALUES ({a}, {n}, 1, 'x') ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a, b = p.b + 1;"),
+            9 => format!("MERGE INTO c USING (SELECT id, a FROM p WHERE b = {n}.5) AS q ON c.id = q.id WHEN MATCHED AND c.v > 5 THEN DELETE WHEN MATCHED THEN UPDATE SET w = q.a WHEN NOT MATCHED THEN INSERT (id, v) VALUES (q.id, 77);"),
+            10 => format!("SELECT * FROM c WHERE v = {n} AND w >= {} ORDER BY id;", r(5)),
+            11 => format!("SELECT * FROM c WHERE v > {n} ORDER BY id;"),
+            12 => format!("SELECT * FROM c WHERE {n} >= v AND w IS NULL ORDER BY id;"),
+            13 => format!("SELECT * FROM c WHERE v IN ({n}, 3, 3, NULL, {}) AND w IN (1, 2, 1) ORDER BY id;", r(12)),
+            14 => format!("SELECT c.id, p.s FROM p JOIN c ON c.p = p.id AND c.v <> 4 WHERE p.id BETWEEN {a} AND {} ORDER BY c.id;", a + 9),
+            15 => format!("SELECT p.id, c.id FROM p LEFT JOIN c ON c.p = p.id AND c.v = {n} WHERE p.s = 's{a}' ORDER BY 1, 2;"),
+            16 => format!("SELECT id, (SELECT COUNT(*) FROM c WHERE c.p = p.id AND c.v < {n}) FROM p WHERE b > 5 ORDER BY id;"),
+            17 => format!("SELECT * FROM c WHERE w = {}.0 AND id > {b} ORDER BY id;", r(5)),
+            18 => format!("SELECT id FROM c WHERE w < 1.5 AND id BETWEEN {b} AND {} ORDER BY id DESC LIMIT 5;", b + 50),
+            19 => format!("SELECT k.id FROM c JOIN c AS k ON k.up = c.id WHERE c.id = {b} ORDER BY 1;"),
+            20 => format!("SELECT * FROM p WHERE s >= 's{a}' AND s < 's{a}~' AND b = NULL;"),
+            _ => format!("SELECT * FROM p WHERE s = 's{a}' OR a = {n} ORDER BY id;"),
+        };
+        assert_eq!(run(&mut plain, &sql), run(&mut fast, &sql), "step {step}: {sql}");
+        if step % 20 == 0 { for t in ["p", "c"] { let q = format!("TABLE {t} ORDER BY id;"); assert_eq!(run(&mut plain, &q), run(&mut fast, &q), "step {step}: {sql}") } }
+    }
+    // errors a scan would not reach are still not reached
+    let e = &mut fast;
+    is(e, "SELECT COUNT(*) FROM c WHERE v IS NOT NULL AND v = NULL AND w = 1 / 0;", "0");
+    fails(e, "SELECT * FROM c WHERE w = 1 / 0;", "22012");
+}
+
+/// Two long numerics that cannot be brought to one scale still have an exact order.
+#[test]
+fn long_numerics() {
+    let e = &mut db("CREATE TABLE t (n NUMERIC UNIQUE); INSERT INTO t VALUES (12345678901234567890123456789012345678), (12345678901234567890123456789012345677), (0.5), (1234567890123456789012345678901234567.5);");
+    is(e, "SELECT COUNT(*) FROM t WHERE n > 0.25;", "4");
+    is(e, "SELECT COUNT(*) FROM t WHERE n = 12345678901234567890123456789012345677;", "1");
+}

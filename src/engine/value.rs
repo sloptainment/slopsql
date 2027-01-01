@@ -156,7 +156,11 @@ impl Dec {
     pub fn from_f64(f: f64, digits: usize) -> Option<Dec> { if f.is_finite() { Dec::parse(&format!("{:.*e}", digits - 1, f)).map(Dec::normal) } else { None } }
     pub fn normal(mut self) -> Dec { while self.s > 0 && self.m % 10 == 0 { self.m /= 10; self.s -= 1 } self }
     pub fn cmp(self, o: Dec) -> Ordering {
-        match self.align(o) { Some((a, b, _)) => a.cmp(&b), None => self.f64().total_cmp(&o.f64()) }
+        if let Some((a, b, _)) = self.align(o) { return a.cmp(&b) }
+        // too long to bring to one scale: whole parts first, then fractions
+        let split = |d: Dec| pow10(d.s).map_or((0, d.m), |p| (d.m / p, d.m % p));
+        let ((a, x), (b, y)) = (split(self), split(o));
+        a.cmp(&b).then_with(|| Dec { m: x, s: self.s }.align(Dec { m: y, s: o.s }).map_or_else(|| self.f64().total_cmp(&o.f64()), |(x, y, _)| x.cmp(&y)))
     }
 }
 impl fmt::Display for Dec {

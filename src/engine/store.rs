@@ -11,24 +11,31 @@
 //! engine represents a bound expression. A crash can only leave an unfinished last record, which
 //! the next open drops.
 use super::exec::Row;
+use super::tree::Tree;
 use super::value::*;
-use super::{Db, Engine, Table};
+use super::{by_id, Db, Engine, Table};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-const MAGIC: &[u8; 16] = b"slopsql db v1\n\0\0";
+const MAGIC: &[u8; 16] = b"slopsql db v2\n\0\0";
+/// Version 1 located rows by position. It is still read, and becomes version 2 when opened.
+const MAGIC1: &[u8; 16] = b"slopsql db v1\n\0\0";
 const HEAD: usize = 16;
 
-/// One step of a transaction. Row positions are those at the time of the step.
+/// One step of a transaction.
 pub(super) enum Op {
     Ddl(String),
     /// the whole content of a table
-    Rows(String, Vec<i64>, Vec<Row>),
+    Rows(String, Vec<i64>, Tree),
+    /// its id is one more than the last
     Push(String, Row),
-    Edit(String, Vec<(usize, Option<Row>)>),
+    /// by row id
+    Edit(String, Vec<(u64, Option<Row>)>),
+    /// version 1: by position
+    EditAt(String, Vec<(u64, Option<Row>)>),
     Next(String, Vec<i64>),
 }
 
@@ -82,14 +89,15 @@ impl Out {
             }
         }
     }
-    fn rows(&mut self, r: &[Row]) { self.n(r.len() as u64); for r in r { self.row(r) } }
+    /// Ids are written as the gap to the one before.
+    fn rows(&mut self, t: &Tree) { self.n(t.len() as u64); let mut next = 0; for (r, id) in t.iter() { self.n(id - next); next = id + 1; self.row(r) } }
     fn ops(&mut self, ops: &[Op]) {
         let mut i = 0;
         while let Some(op) = ops.get(i) {
             i += 1;
             match op {
                 Op::Ddl(s) => { self.0.push(1); self.s(s) }
-                Op::Rows(t, next, rows) => { self.0.push(2); self.s(t); self.nexts(next); self.rows(rows) }
+                Op::Rows(t, next, rows) => { self.0.push(6); self.s(t); self.nexts(next); self.rows(rows) }
                 Op::Push(t, _) => {
                     // a run of inserts names its table once
                     let run = ops[i - 1..].iter().take_while(|o| matches!(o, Op::Push(u, _) if u == t)).count();
@@ -99,11 +107,11 @@ impl Out {
                     for o in &ops[i - 1..i - 1 + run] { if let Op::Push(_, r) = o { self.row(r) } }
                     i += run - 1;
                 }
-                Op::Edit(t, e) => {
-                    self.0.push(4);
+                Op::Edit(t, e) | Op::EditAt(t, e) => {
+                    self.0.push(if matches!(op, Op::Edit(..)) { 7 } else { 4 });
                     self.s(t);
                     self.n(e.len() as u64);
-                    for (at, r) in e { self.n(*at as u64); self.0.push(r.is_some() as u8); if let Some(r) = r { self.row(r) } }
+                    for (at, r) in e { self.n(*at); self.0.push(r.is_some() as u8); if let Some(r) = r { self.row(r) } }
                 }
                 Op::Next(t, next) => { self.0.push(5); self.s(t); self.nexts(next) }
             }
@@ -154,10 +162,15 @@ impl In<'_> {
     fn op(&mut self, out: &mut Vec<Op>) -> Option<()> {
         out.push(match self.b()? {
             1 => Op::Ddl(self.s()?),
-            2 => Op::Rows(self.s()?, self.many(Self::i)?, self.many(Self::row)?),
+            2 => Op::Rows(self.s()?, self.many(Self::i)?, Tree::from_sorted(self.many(Self::row)?.into_iter().zip(0..).collect())),
             3 => { let t = self.s()?; for r in self.many(Self::row)? { out.push(Op::Push(t.clone(), r)) } return Some(()) }
-            4 => Op::Edit(self.s()?, self.many(|s| { let at = s.n()?.try_into().ok()?; Some((at, match s.b()? { 0 => None, 1 => Some(s.row()?), _ => return None })) })?),
+            k @ (4 | 7) => (if k == 7 { Op::Edit } else { Op::EditAt })(self.s()?, self.many(|s| { let at = s.n()?; Some((at, match s.b()? { 0 => None, 1 => Some(s.row()?), _ => return None })) })?),
             5 => Op::Next(self.s()?, self.many(Self::i)?),
+            6 => {
+                let (t, next) = (self.s()?, self.many(Self::i)?);
+                let mut id = 0u64;
+                Op::Rows(t, next, Tree::from_sorted(self.many(|s| { let at = id.checked_add(s.n()?)?; id = at.checked_add(1)?; Some((s.row()?, at)) })?))
+            }
             _ => return None,
         });
         Some(())
@@ -171,7 +184,7 @@ impl In<'_> {
 #[derive(Default)]
 struct Loader {
     schema: Engine,
-    rows: BTreeMap<String, Vec<Row>>,
+    rows: BTreeMap<String, Tree>,
     ddl: Vec<String>,
     /// every table, view and index name there has ever been
     names: BTreeSet<String>,
@@ -185,20 +198,28 @@ impl Loader {
                 if let Err(e) = self.schema.step(&sql, 0).1 { return corrupt(format!("cannot repeat {sql:?}: {}", e.message)) }
                 let db = &self.schema.db;
                 self.rows.retain(|t, _| db.tables.contains_key(t));
-                self.names.extend(db.tables.keys().chain(db.views.keys()).chain(db.tables.values().flat_map(|t| t.indexes.iter().chain(t.uniques.iter().map(|u| &u.name)))).cloned());
+                self.names.extend(db.tables.keys().chain(db.views.keys()).chain(db.tables.values().flat_map(|t| t.indexes.iter().chain(&t.uniques).map(|u| &u.name))).cloned());
                 self.ddl.push(sql);
             }
             Op::Rows(t, next, rows) => { self.next(&t, next)?; self.written += rows.len(); self.rows.insert(t, rows); }
-            Op::Push(t, r) => { self.written += 1; match self.rows.get_mut(&t) { Some(v) => v.push(r), None => { self.rows.insert(t, vec![r]); } } }
+            Op::Push(t, r) => {
+                self.written += 1;
+                let rows = self.rows.entry(t).or_default();
+                let id = rows.last().map_or(0, |x| x.1 + 1);
+                rows.insert((r, id), by_id);
+            }
+            Op::EditAt(t, edits) => {
+                let ids: Vec<u64> = self.rows.get(&t).map_or(vec![], |r| r.iter().map(|x| x.1).collect());
+                let edits = edits.into_iter().map(|(at, r)| Some((*ids.get(at as usize)?, r))).collect::<Option<_>>();
+                return match edits { Some(e) => self.apply(Op::Edit(t, e)), None => corrupt(format!("missing row in {t}")) };
+            }
             Op::Edit(t, edits) => {
                 self.written += edits.len();
                 let Some(rows) = self.rows.get_mut(&t) else { return corrupt(format!("no rows in {t}")) };
-                let mut gone = HashSet::new();
-                for (at, r) in edits {
-                    if at >= rows.len() { return corrupt(format!("no row {at} in {t}")) }
-                    match r { Some(r) => rows[at] = r, None => { gone.insert(at); } }
+                for (id, r) in edits {
+                    let old = match r { Some(r) => rows.set((r, id), by_id), None => rows.remove(&(Rc::from([]), id), by_id) };
+                    if old.is_none() { return corrupt(format!("no row {id} in {t}")) }
                 }
-                if !gone.is_empty() { let mut i = 0; rows.retain(|_| { i += 1; !gone.contains(&(i - 1)) }) }
             }
             Op::Next(t, next) => self.next(&t, next)?,
         }
@@ -219,7 +240,7 @@ impl Loader {
     fn finish(&mut self) -> Res<Db> {
         for (t, rows) in std::mem::take(&mut self.rows) {
             let m = self.table(&t)?;
-            if rows.iter().any(|r| r.len() != m.cols.len()) { return corrupt(format!("a row of {t} has the wrong width")) }
+            if rows.rows().any(|r| r.len() != m.cols.len()) { return corrupt(format!("a row of {t} has the wrong width")) }
             m.rows = rows;
             if let Err(e) = m.rebuild() { return corrupt(e.message) }
         }
@@ -304,7 +325,10 @@ impl Store {
             io(&path, file.seek(SeekFrom::Start(0)).and_then(|_| file.write_all(MAGIC)).and_then(|_| file.sync_all()).and_then(|_| sync_dir(&path)))?;
             return Ok((Store { file, len: HEAD as u64, broken: false }, Db::default(), 0));
         }
-        if !b.starts_with(MAGIC) {
+        if b.starts_with(MAGIC1) {
+            // one byte, so it cannot be half done; nothing newer is written before it
+            io(&path, file.seek(SeekFrom::Start(0)).and_then(|_| file.write_all(MAGIC)).and_then(|_| file.sync_all()))?;
+        } else if !b.starts_with(MAGIC) {
             return err("58030", format!("{} is not a slopsql database{}", path.display(), if b.starts_with(b"slopsql db v") { " of this version" } else { "" }));
         }
         let (recs, good) = records(&b)?;
@@ -363,7 +387,7 @@ impl Store {
 
 /// Same names, columns, counters and rows?
 fn same(a: &Db, b: &Db) -> bool {
-    let bytes = |d: &Db| { let mut o = Out::default(); for (n, t) in &d.tables { o.ops(&[t.snapshot(n)]); for c in &t.cols { o.s(&format!("{c:?}")) } o.s(&format!("{:?}{:?}{:?}", t.checks, t.foreign, t.indexes)); for u in &t.uniques { o.s(&format!("{} {:?} {} {}", u.name, u.cols, u.primary, u.index)) } } o.0 };
+    let bytes = |d: &Db| { let mut o = Out::default(); for (n, t) in &d.tables { o.ops(&[t.snapshot(n)]); for c in &t.cols { o.s(&format!("{c:?}")) } o.s(&format!("{:?}{:?}{:?}", t.checks, t.foreign, t.cols.len())); for u in t.uniques.iter().chain(&t.indexes) { o.s(&format!("{} {:?} {} {}", u.name, u.cols, u.primary, u.index)) } } o.0 };
     a.views.keys().eq(b.views.keys()) && bytes(a) == bytes(b)
 }
 

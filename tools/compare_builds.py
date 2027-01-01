@@ -1,0 +1,41 @@
+"""Runs random queries on two builds of slopsql and compares the rows. The second build gets an
+index on every column, so this checks index use against plain scans.
+
+  cargo build --release --example engine
+  python3 tools/compare_builds.py OLD_ENGINE NEW_ENGINE [queries] [seed]
+
+Both arguments may be the same program.
+"""
+import collections, os, random, subprocess, sys
+src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'compare_results.py')).read()
+gen = src[src.index('COLS = {'):src.index('def show(v)')].replace('R.choice([9, 14, 20])', '{"t1": 7, "t2": 24, "t3": 70}[t]')
+N = int(sys.argv[3]) if len(sys.argv) > 3 else 3000
+R = random.Random(int(sys.argv[4]) if len(sys.argv) > 4 else 1)
+exec(gen)
+IX = ['CREATE INDEX %s_%s ON %s (%s)' % (t, c.replace(', ', ''), t, c) for t in ('t1', 't2', 't3') for c in list(COLS) + ['a, b', 'd, a', 'b, c, e']]
+def simple():
+    """Conditions an index can serve, more often than the general generator makes them."""
+    s, al = frm(R.choice([1, 2, 2, 3]))
+    def cond():
+        a = R.choice(al); k = R.choice(list(COLS)); t = COLS[k]; x = '%s.%s' % (a, k)
+        return R.choice([lambda: '%s = %s' % (x, lit(t)), lambda: '%s %s %s' % (lit(t), R.choice(['<', '>=', '=']), x), lambda: '%s %s %s' % (x, R.choice(['<', '<=', '>', '>=']), lit(t)),
+            lambda: '%s IN (%s, %s, NULL)' % (x, lit(t), lit(t)), lambda: '%s BETWEEN %s AND %s' % (x, lit(t), lit(t)), lambda: '%s = NULL' % x, lambda: '%s IS NULL' % x,
+            lambda: '%s.a = %s' % (a, R.choice(['1.0', '2.5', 'CAST(3 AS BIGINT)', '(SELECT MAX(b) FROM t2)'])), lambda: '%s.a %s (SELECT MIN(z.b) FROM t3 z WHERE z.a = %s.a)' % (a, R.choice(['=', '<']), a),
+            lambda: 'EXISTS (SELECT 1 FROM t3 z WHERE z.b = %s.a AND z.c > %s)' % (a, lit('num'))])()
+    return 'SELECT %s FROM %s WHERE %s' % (', '.join('%s.%s' % (a, c) for a in al for c in 'abcd'), s, ' AND '.join(cond() for _ in range(R.choice([1, 2, 3])))), False
+qs = [simple() if i % 2 else query(R.choice([1, 2])) for i in range(N)]
+def run(p, setup):
+    r = subprocess.run([p], input='\0'.join(setup + [q for q, _ in qs]).encode(), capture_output=True)
+    if r.returncode: print(p, r.stderr.decode()[-2000:])
+    out = r.stdout.decode().split('\n')
+    bad = [o for o in out[:len(setup)] if o[:1] == '!']
+    if bad: print('setup failed', bad[:3])
+    return out[len(setup):]
+c = collections.Counter()
+for (q, o), a, b in zip(qs, run(sys.argv[1], SETUP), run(sys.argv[2], SETUP + IX)):
+    if a == b: c['identical, rejected' if a[:1] == '!' else 'identical'] += 1; continue
+    if a[:1] == b[:1] == '#' and sorted(a[1:].split('\x01')) == sorted(b[1:].split('\x01')): c['same rows in another order'] += 1; continue
+    k = 'one rejects' if '!' in (a[:1], b[:1]) else 'DIFFERENT ROWS'
+    c[k] += 1
+    if c[k] < 5: print('--', k, '\n  ', q, '\n   first: ', a[:200], '\n   second:', b[:200])
+print(); [print(v, k) for k, v in c.most_common()]

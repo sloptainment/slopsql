@@ -183,3 +183,16 @@ fn old_versions_are_cleaned_up() {
     assert_eq!(dump(&mut t.open()), want);
     assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 1);
 }
+
+/// Files from the first release located rows by position.
+#[test]
+fn version_1_files_open() {
+    let t = Tmp::new("v1");
+    std::fs::copy("tests/data/v1.db", t.db()).unwrap();
+    let mut e = t.open();
+    assert_eq!(q(&mut e, "TABLE p;"), "4 40 7|5 5 1|6 9 7");
+    assert_eq!(q(&mut e, "UPDATE p SET z = 2 WHERE k = 5; INSERT INTO p (k) VALUES (8);"), "INSERT 0 1");
+    drop(e);
+    assert!(std::fs::read(t.db()).unwrap().starts_with(b"slopsql db v2"));
+    assert_eq!(q(&mut t.open(), "TABLE p;"), "4 40 7|5 5 2|6 9 7|7 8 7");
+}

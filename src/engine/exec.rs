@@ -3,10 +3,12 @@ use super::ast::{Exclude, JoinKind, Op, SetOp, Unit};
 use super::bind::*;
 use super::func::{self, Acc};
 use super::value::*;
-use super::Db;
+use super::{Db, Index, Table};
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasherDefault;
+type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Fast>>;
+type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Fast>>;
 use std::rc::Rc;
 
 pub type Row = Rc<[Value]>;
@@ -17,6 +19,23 @@ pub struct Env<'a> { pub up: Option<&'a Env<'a>>, pub row: &'a [Value], pub agg:
 impl<'a> Env<'a> {
     pub fn root() -> Env<'static> { Env { up: None, row: &[], agg: &[], win: &[] } }
     pub fn of(row: &'a [Value], up: Option<&'a Env<'a>>) -> Env<'a> { Env { up, row, agg: &[], win: &[] } }
+}
+
+/// A short multiply-and-rotate hash: join and grouping keys need speed, not resistance to attack.
+#[derive(Default)]
+pub struct Fast(u64);
+impl std::hash::Hasher for Fast {
+    fn finish(&self) -> u64 { self.0.rotate_left(26) }
+    fn write(&mut self, b: &[u8]) {
+        for c in b.chunks(8) { let mut w = [0; 8]; w[..c.len()].copy_from_slice(c); self.write_u64(u64::from_le_bytes(w)) }
+        self.write_u64(b.len() as u64);
+    }
+    fn write_u8(&mut self, i: u8) { self.write_u64(i as u64) }
+    fn write_u32(&mut self, i: u32) { self.write_u64(i as u64) }
+    fn write_i32(&mut self, i: i32) { self.write_u64(i as u64) }
+    fn write_usize(&mut self, i: usize) { self.write_u64(i as u64) }
+    fn write_i128(&mut self, i: i128) { self.write_u64(i as u64); self.write_u64((i >> 64) as u64) }
+    fn write_u64(&mut self, i: u64) { self.0 = (self.0 ^ i).wrapping_mul(0xF135_7AEA_2E62_A9C5).rotate_left(23) }
 }
 
 struct Cached { rows: Vec<Row>, set: Option<HashSet<Key>>, nulls: bool }
@@ -40,6 +59,38 @@ pub fn sort_cmp(a: &[Value], b: &[Value], how: &[(bool, bool)]) -> Ordering {
     }
     Ordering::Equal
 }
+
+fn peek<'x>(b: &'x B, env: &Env<'x>) -> Option<&'x Value> {
+    match &b.k { BK::Const(v) => Some(v), BK::Ref(0, Src::Row, i) => Some(&env.row[*i]), _ => None }
+}
+
+/// The column behind an expression whose value orders exactly like the column's.
+fn column(b: &B) -> Option<usize> {
+    match &b.k {
+        BK::Ref(0, Src::Row, i) => Some(*i),
+        BK::Cast(x, _) => {
+            let whole = |t| matches!(t, Type::SmallInt | Type::Int | Type::BigInt);
+            let widens = match (x.ty, b.ty) {
+                (Type::SmallInt, Type::Int | Type::BigInt) | (Type::Int, Type::BigInt) | (Type::Varchar(_), Type::Text) | (Type::Numeric(_), Type::Numeric(None)) => true,
+                (f, Type::Numeric(None)) => whole(f),
+                _ => false,
+            };
+            if widens { column(x) } else { None }
+        }
+        _ => None,
+    }
+}
+/// Does it keep one value for the whole scan?
+fn fixed(b: &B) -> bool { let mut ok = true; walk(b, &mut |x| match &x.k { BK::Ref(0, ..) => ok = false, BK::Sub(s) => ok &= s.cached && s.lhs.is_empty(), _ => {} }); ok }
+
+/// A bound on the column after an index's equal columns, and whether the value itself is allowed.
+type Edge = Option<(Value, bool)>;
+/// Part of an index: the positions of the matching entries.
+struct Path<'t> { index: &'t Index, spans: Vec<(usize, usize)> }
+impl Path<'_> { fn count(&self) -> usize { self.spans.iter().map(|s| s.1 - s.0).sum() } }
+
+/// An index that can be searched with a join's keys: for each leading column, which key to use.
+struct Probe<'t, 'p> { table: &'t Table, index: &'t Index, keys: Vec<usize>, ids: bool, tests: &'p [B] }
 
 impl<'a> Ctx<'a> {
     pub fn new(db: &'a Db, now: i64) -> Self { Ctx { db, ctes: Default::default(), cache: Default::default(), now } }
@@ -66,11 +117,13 @@ impl<'a> Ctx<'a> {
             BK::Not(x) => bool3(self.eval(x, env)?.truth().map(|b| !b)),
             BK::Neg(x) => match self.eval(x, env)? { Null => Null, Int(i) => check_int(i.checked_neg(), b.ty)?, Num(d) => Num(Dec { m: -d.m, s: d.s }), Dbl(f) => Dbl(-f), Iv(i) => Iv(i.neg()), v => v },
             BK::Cmp(op, x, y) => {
+                // plain columns and constants need no copy
+                if let (Some(x), Some(y)) = (peek(x, env), peek(y, env)) { return Ok(if x.is_null() || y.is_null() { Null } else { Bool(holds(*op, x.cmp(y))) }) }
                 let (x, y) = (self.eval(x, env)?, self.eval(y, env)?);
                 if x.is_null() || y.is_null() { Null } else { Bool(holds(*op, x.cmp(&y))) }
             }
             BK::Arith(op, x, y) => { let (x, y) = (self.eval(x, env)?, self.eval(y, env)?); if x.is_null() || y.is_null() { Null } else { arith(*op, x, y, b.ty)? } }
-            BK::IsNull(x) => Bool(self.eval(x, env)?.is_null()),
+            BK::IsNull(x) => Bool(match peek(x, env) { Some(v) => v.is_null(), None => self.eval(x, env)?.is_null() }),
             BK::IsTruth(x, t) => Bool(self.eval(x, env)?.truth() == *t),
             BK::Distinct(x, y) => { let (x, y) = (self.eval(x, env)?, self.eval(y, env)?); Bool(Key(vec![x]) != Key(vec![y])) }
             BK::In(x, l) => {
@@ -134,7 +187,7 @@ impl<'a> Ctx<'a> {
         for c in v {
             let mut rows = self.run(&c.plan, env)?;
             if let Some((step, all)) = &c.step {
-                let mut seen: HashSet<Key> = HashSet::new();
+                let mut seen: HashSet<Key> = HashSet::default();
                 if !all { rows.retain(|r| seen.insert(Key(r.to_vec()))) }
                 let mut work = rows.clone();
                 while !work.is_empty() {
@@ -161,13 +214,30 @@ impl<'a> Ctx<'a> {
         };
         let how: Vec<(bool, bool)> = p.sort.iter().map(|k| (k.1, k.2)).collect();
         let mut keys: Vec<Vec<Value>> = vec![];
+        let count = |b: &Option<B>, what: &str| -> Res<Option<usize>> {
+            Ok(match b.as_ref().map(|b| self.eval(b, env)).transpose()? { None | Some(Value::Null) => None, Some(v) if v.int() < 0 => return err("2201W", format!("{what} must not be negative")), Some(v) => Some(v.int() as usize) })
+        };
         if !p.sort.is_empty() {
             let mut v = rows.into_iter().map(|r| { let e = Env::of(&r, Some(env)); Ok((p.sort.iter().map(|k| self.eval(&k.0, &e)).collect::<Res<Vec<_>>>()?, r)) }).collect::<Res<Vec<_>>>()?;
+            if !p.ties && p.distinct_on.is_empty() {
+                if let (Ok(Some(n)), Ok(skip)) = (count(&p.limit, "LIMIT"), count(&p.offset, "OFFSET")) {
+                    let n = n.saturating_add(skip.unwrap_or(0));
+                    if n < v.len() / 4 {
+                        // move the rows that will be returned to the front; equal ones keep their order
+                        let mut w: Vec<_> = v.into_iter().enumerate().collect();
+                        let cmp = |a: &(usize, (Vec<Value>, Row)), b: &(usize, (Vec<Value>, Row))| sort_cmp(&a.1.0, &b.1.0, &how).then(a.0.cmp(&b.0));
+                        if n > 0 { w.select_nth_unstable_by(n - 1, cmp); }
+                        w.truncate(n);
+                        w.sort_by(cmp);
+                        v = w.into_iter().map(|x| x.1).collect();
+                    }
+                }
+            }
             v.sort_by(|a, b| sort_cmp(&a.0, &b.0, &how));
             (keys, rows) = v.into_iter().unzip();
         }
         if !p.distinct_on.is_empty() {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             let mut keep = vec![];
             for r in &rows { let e = Env::of(r, Some(env)); keep.push(seen.insert(Key(p.distinct_on.iter().map(|k| self.eval(k, &e)).collect::<Res<_>>()?))) }
             let mut it = keep.iter();
@@ -175,9 +245,6 @@ impl<'a> Ctx<'a> {
             let mut it = keep.iter();
             keys.retain(|_| *it.next().unwrap());
         }
-        let count = |b: &Option<B>, what: &str| -> Res<Option<usize>> {
-            Ok(match b.as_ref().map(|b| self.eval(b, env)).transpose()? { None | Some(Value::Null) => None, Some(v) if v.int() < 0 => return err("2201W", format!("{what} must not be negative")), Some(v) => Some(v.int() as usize) })
-        };
         let skip = count(&p.offset, "OFFSET")?.unwrap_or(0).min(rows.len());
         let mut end = count(&p.limit, "LIMIT")?.map_or(rows.len(), |n| n.saturating_add(skip).min(rows.len()));
         if p.ties && end > skip { while end < rows.len() && sort_cmp(&keys[end], &keys[end - 1], &how).is_eq() { end += 1 } }
@@ -189,6 +256,14 @@ impl<'a> Ctx<'a> {
     }
 
     fn select(&self, s: &SelectPlan, env: &Env) -> Res<Vec<Row>> {
+        // COUNT(*) of a whole table is already known
+        if let (FromPlan::Scan { table, tests, .. }, None, Some(g), None, true) = (&s.from, &s.filter, &s.group, &s.having, s.wins.is_empty()) {
+            if tests.is_empty() && g.keys.is_empty() && g.sets.len() == 1 && g.aggs.iter().all(|p| p.name == "COUNT" && p.args.is_empty() && p.filter.is_none()) {
+                let agg = vec![Value::Int(self.db.tables[table].rows.len() as i64); g.aggs.len()];
+                let e = Env { up: Some(env), row: &[], agg: &agg, win: &[] };
+                return Ok(vec![s.proj.iter().map(|b| self.eval(b, &e)).collect::<Res<_>>()?])
+            }
+        }
         let mut rows = self.from(&s.from, env)?;
         if let Some(f) = &s.filter { rows = self.keep(rows, f, env)? }
         let mut aggs: Vec<Row> = vec![];
@@ -206,7 +281,7 @@ impl<'a> Ctx<'a> {
         let mut wins: Vec<Vec<Value>> = vec![vec![]; base.len()];
         for w in &s.wins { for (o, v) in wins.iter_mut().zip(self.window(w, &base, env)?) { o.push(v) } }
         let mut out: Vec<Row> = Vec::with_capacity(base.len());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for ((r, a), w) in base.iter().zip(&wins) {
             let e = Env { up: Some(env), row: r, agg: a, win: w };
             let row: Row = s.proj.iter().map(|b| self.eval(b, &e)).collect::<Res<_>>()?;
@@ -222,9 +297,17 @@ impl<'a> Ctx<'a> {
 
     fn group(&self, g: &GroupPlan, rows: Vec<Row>, env: &Env) -> Res<(Vec<Row>, Vec<Row>)> {
         let (mut keys, mut out) = (vec![], vec![]);
+        if g.keys.is_empty() && g.sets.len() == 1 && g.sets[0].is_empty() {
+            let a = g.aggs.iter().map(|p| {
+                if p.name == "GROUPING" { return Ok(Value::Int(0)) }
+                if p.name == "COUNT" && p.args.is_empty() && p.filter.is_none() { return Ok(Value::Int(rows.len() as i64)) }
+                self.aggregate(p, rows.iter().map(|r| Env::of(r, Some(env))))
+            }).collect::<Res<Vec<_>>>()?;
+            return Ok((vec![Rc::from([])], vec![Row::from(a)]))
+        }
         let vals = rows.iter().map(|r| { let e = Env::of(r, Some(env)); g.keys.iter().map(|k| self.eval(k, &e)).collect::<Res<Vec<_>>>() }).collect::<Res<Vec<_>>>()?;
         for set in &g.sets {
-            let mut index: HashMap<Key, usize> = HashMap::new();
+            let mut index: HashMap<Key, usize> = HashMap::default();
             let mut groups: Vec<(Vec<Value>, Vec<usize>)> = vec![];
             // no keys: one group, even over no rows
             if set.is_empty() { index.insert(Key(vec![]), 0); groups.push((vec![Value::Null; g.keys.len()], vec![])) }
@@ -268,11 +351,105 @@ impl<'a> Ctx<'a> {
 
     // ---- FROM ----
 
+    /// The best index for some tests, unless reading the whole table looks cheaper.
+    fn path<'t>(&self, t: &'t Table, tests: &[B], env: &Env) -> Option<Path<'t>> {
+        if tests.is_empty() || (t.uniques.is_empty() && t.indexes.is_empty()) { return None }
+        // column, operator, values; an operator of `Eq` may have several values
+        let mut found: Vec<(usize, Op, Vec<&B>)> = vec![];
+        for b in tests {
+            match &b.k {
+                BK::Cmp(op, x, y) if *op != Op::Ne => {
+                    if let (Some(c), true) = (column(x), fixed(y)) { found.push((c, *op, vec![y])) }
+                    else if let (Some(c), true) = (column(y), fixed(x)) { found.push((c, match op { Op::Lt => Op::Gt, Op::Le => Op::Ge, Op::Gt => Op::Lt, Op::Ge => Op::Le, o => *o }, vec![x])) }
+                }
+                BK::In(x, l) => if let (Some(c), true) = (column(x), l.iter().all(fixed)) { found.push((c, Op::Eq, l.iter().collect())) },
+                _ => {}
+            }
+        }
+        if found.is_empty() { return None }
+        // an error here may be one the scan would never reach, so let the scan decide
+        let inner = Env::of(&[], Some(env));
+        let value = |b: &B| self.eval(b, &inner).ok();
+        let mut best: Option<Path> = None;
+        for index in t.uniques.iter().chain(&t.indexes) {
+            let mut keys: Vec<Vec<Value>> = vec![vec![]];
+            let (mut lo, mut hi): (Edge, Edge) = (None, None);
+            let mut used = 0;
+            for c in &index.cols {
+                if let Some((_, _, v)) = found.iter().filter(|f| f.0 == *c && f.1 == Op::Eq && f.2.len() * keys.len() <= 1000).min_by_key(|f| f.2.len()) {
+                    let mut v = v.iter().map(|b| value(b)).collect::<Option<Vec<_>>>()?;
+                    v.retain(|v| !v.is_null());
+                    v.sort_by(Value::cmp);
+                    v.dedup_by(|a, b| a.cmp(b).is_eq());
+                    keys = keys.iter().flat_map(|k| v.iter().map(move |v| k.iter().chain([v]).cloned().collect())).collect();
+                    used += 1;
+                    continue;
+                }
+                for (_, op, v) in found.iter().filter(|f| f.0 == *c && f.1 != Op::Eq) {
+                    let v = value(v[0])?;
+                    if v.is_null() { keys.clear(); used += 1; break }
+                    let (e, tighter) = match op { Op::Gt | Op::Ge => (&mut lo, Ordering::Greater), _ => (&mut hi, Ordering::Less) };
+                    let allowed = matches!(op, Op::Ge | Op::Le);
+                    if e.as_ref().is_none_or(|(w, a)| { let o = v.cmp(w); o == tighter || (o.is_eq() && *a && !allowed) }) { *e = Some((v, allowed)) }
+                    used += 1;
+                }
+                break;
+            }
+            if used == 0 { continue }
+            let p = Path { index, spans: keys.iter().map(|k| index.span(k, &lo, &hi)).filter(|s| s.0 < s.1).collect() };
+            if best.as_ref().is_none_or(|b| p.count() < b.count()) { best = Some(p) }
+        }
+        best.filter(|p| t.rows.len() < 64 || p.count() * 4 < t.rows.len())
+    }
+    fn scan(&self, t: &Table, ids: bool, tests: &[B], env: &Env) -> Res<Vec<Row>> {
+        let mut out = vec![];
+        let mut add = |(r, id): &(Row, u64)| -> Res<()> {
+            let e = Env::of(r, Some(env));
+            for b in tests { if !test(self.eval(b, &e)?) { return Ok(()) } }
+            out.push(if ids { with_id(r, *id) } else { r.clone() });
+            Ok(())
+        };
+        match self.path(t, tests, env) {
+            Some(p) => for (a, b) in &p.spans { p.index.tree.range(*a, *b).try_for_each(&mut add)? },
+            None => t.rows.iter().try_for_each(add)?,
+        }
+        Ok(out)
+    }
+    /// Roughly how many rows a source has.
+    fn guess(&self, f: &FromPlan, env: &Env) -> usize {
+        match f {
+            FromPlan::One => 1,
+            FromPlan::Scan { table, tests, .. } => { let t = &self.db.tables[table]; self.path(t, tests, env).map_or(t.rows.len(), |p| p.count()) }
+            FromPlan::Cte(id) => self.ctes.borrow()[id].len(),
+            FromPlan::Join { l, r, .. } => self.guess(l, env).max(self.guess(r, env)),
+            FromPlan::Map(f, _) => self.guess(f, env),
+            _ => usize::MAX,
+        }
+    }
+    fn probe<'t, 'p>(&'t self, f: &'p FromPlan, keys: &[&B]) -> Option<Probe<'t, 'p>> {
+        let FromPlan::Scan { table, ids, tests } = f else { return None };
+        let table: &Table = &self.db.tables[table];
+        let cols: Vec<Option<usize>> = keys.iter().map(|k| column(k)).collect();
+        table.uniques.iter().chain(&table.indexes).map(|index| Probe { table, index, keys: index.cols.iter().map_while(|c| cols.iter().position(|k| *k == Some(*c))).collect(), ids: *ids, tests })
+            .filter(|p| !p.keys.is_empty()).max_by_key(|p| p.keys.len())
+    }
+    /// Rows that match one set of join keys on the probe's columns and pass its tests.
+    fn seek(&self, p: &Probe, keys: &[Value], env: &Env, mut f: impl FnMut(Row) -> Res<()>) -> Res<()> {
+        let k: Vec<Value> = p.keys.iter().map(|i| keys[*i].clone()).collect();
+        if k.iter().any(Value::is_null) { return Ok(()) }
+        let (a, b) = p.index.span(&k, &None, &None);
+        'rows: for (r, id) in p.index.tree.range(a, b) {
+            let e = Env::of(r, Some(env));
+            for b in p.tests { if !test(self.eval(b, &e)?) { continue 'rows } }
+            f(if p.ids { with_id(r, *id) } else { r.clone() })?;
+        }
+        Ok(())
+    }
+
     pub fn from(&self, f: &FromPlan, env: &Env) -> Res<Vec<Row>> {
         Ok(match f {
             FromPlan::One => vec![Rc::from([])],
-            FromPlan::Table(n) => self.db.tables[n].rows.clone(),
-            FromPlan::Numbered(n) => self.db.tables[n].rows.iter().enumerate().map(|(i, r)| r.iter().cloned().chain([Value::Int(i as i64)]).collect()).collect(),
+            FromPlan::Scan { table, ids, tests } => self.scan(&self.db.tables[table], *ids, tests, env)?,
             FromPlan::Cte(id) => self.ctes.borrow()[id].to_vec(),
             FromPlan::Query(p) => self.run(p, env)?,
             FromPlan::Series(v) => self.series(v.iter().map(|b| self.eval(b, env)).collect::<Res<_>>()?)?,
@@ -281,6 +458,38 @@ impl<'a> Ctx<'a> {
                 Ok(r.iter().cloned().chain(x).collect())
             }).collect::<Res<_>>()?,
             FromPlan::Join { l, r, kind, lateral, eq, rest, lw, rw } => {
+                // a small side can look up its matches in the other side's index instead of reading all of it
+                let (xs, ys): (Vec<&B>, Vec<&B>) = eq.iter().map(|(x, y)| (x, y)).unzip();
+                let same = |ks: &[Value], row: &Row, side: &[&B]| -> Res<bool> {
+                    let e = Env::of(row, Some(env));
+                    for (k, b) in ks.iter().zip(side) { let v = self.eval(b, &e)?; if v.is_null() || k.cmp(&v).is_ne() { return Ok(false) } }
+                    Ok(true)
+                };
+                let keys = |row: &Row, side: &[&B]| -> Res<Vec<Value>> { let e = Env::of(row, Some(env)); side.iter().map(|b| self.eval(b, &e)).collect() };
+                let mut first = None;
+                if *kind == JoinKind::Inner && !*lateral && !eq.is_empty() {
+                    if let Some(p) = self.probe(l, &xs) {
+                        let n = self.guess(l, env);
+                        if self.guess(r, env) < n / 4 {
+                            let right = self.from(r, env)?;
+                            if right.len() < n / 4 {
+                                let mut out: Vec<Row> = vec![];
+                                for b in &right {
+                                    let k = keys(b, &ys)?;
+                                    if k.iter().any(Value::is_null) { continue }
+                                    self.seek(&p, &k, env, |a| {
+                                        if p.keys.len() < eq.len() && !same(&k, &a, &xs)? { return Ok(()) }
+                                        let row: Row = a.iter().chain(b.iter()).cloned().collect();
+                                        if rest.as_ref().map_or(Ok(true), |c| self.eval(c, &Env::of(&row, Some(env))).map(test))? { out.push(row) }
+                                        Ok(())
+                                    })?;
+                                }
+                                return Ok(out);
+                            }
+                            first = Some(right);
+                        }
+                    }
+                }
                 let left = self.from(l, env)?;
                 let mut out: Vec<Row> = vec![];
                 let glue = |a: &[Value], b: &[Value]| -> Row { a.iter().chain(b).cloned().collect() };
@@ -302,10 +511,28 @@ impl<'a> Ctx<'a> {
                     }
                     return Ok(out);
                 }
-                let right = self.from(r, env)?;
+                if first.is_none() && matches!(kind, JoinKind::Inner | JoinKind::Left) && !eq.is_empty() {
+                    if let Some(p) = self.probe(r, &ys).filter(|p| left.len() < p.table.rows.len() / 4 && left.len() < self.guess(r, env) / 4) {
+                        for a in &left {
+                            let k = keys(a, &xs)?;
+                            let mut hit = false;
+                            if !k.iter().any(Value::is_null) {
+                                self.seek(&p, &k, env, |b| {
+                                    if p.keys.len() < eq.len() && !same(&k, &b, &ys)? { return Ok(()) }
+                                    let row = glue(a, &b);
+                                    if ok(&row)? { hit = true; out.push(row); if out.len() > MAX_ROWS { return err("54000", format!("join passed {MAX_ROWS} rows")) } }
+                                    Ok(())
+                                })?;
+                            }
+                            if !hit && *kind == JoinKind::Left { out.push(glue(a, &rn)) }
+                        }
+                        return Ok(out);
+                    }
+                }
+                let right = match first { Some(r) => r, None => self.from(r, env)? };
                 let mut used = vec![false; right.len()];
                 let all: Vec<usize> = (0..right.len()).collect();
-                let mut index: HashMap<Key, Vec<usize>> = HashMap::new();
+                let mut index: HashMap<Key, Vec<usize>> = HashMap::default();
                 if !eq.is_empty() {
                     for (i, b) in right.iter().enumerate() {
                         let e = Env::of(b, Some(env));
@@ -352,7 +579,7 @@ impl<'a> Ctx<'a> {
         let env_of = |i: usize| Env { up: Some(env), row: &rows[i].0, agg: &rows[i].1, win: &[] };
         let how: Vec<_> = w.order.iter().map(|k| (k.1, k.2)).collect();
         let mut parts: Vec<Vec<(Vec<Value>, usize)>> = vec![];
-        let mut index: HashMap<Key, usize> = HashMap::new();
+        let mut index: HashMap<Key, usize> = HashMap::default();
         for i in 0..rows.len() {
             let e = env_of(i);
             let k = Key(w.partition.iter().map(|b| self.eval(b, &e)).collect::<Res<_>>()?);
@@ -474,19 +701,21 @@ impl<'a> Ctx<'a> {
     }
 }
 
+fn with_id(r: &Row, id: u64) -> Row { r.iter().cloned().chain([Value::Int(id as i64)]).collect() }
+
 fn set_op(op: SetOp, all: bool, l: Vec<Row>, r: Vec<Row>) -> Vec<Row> {
     let key = |r: &Row| Key(r.to_vec());
-    let mut n: HashMap<Key, i64> = HashMap::new();
+    let mut n: HashMap<Key, i64> = HashMap::default();
     match (op, all) {
         (SetOp::Union, true) => l.into_iter().chain(r).collect(),
-        (SetOp::Union, false) => { let mut s = HashSet::new(); l.into_iter().chain(r).filter(|r| s.insert(key(r))).collect() }
+        (SetOp::Union, false) => { let mut s = HashSet::default(); l.into_iter().chain(r).filter(|r| s.insert(key(r))).collect() }
         (_, true) => {
             for x in &r { *n.entry(key(x)).or_default() += 1 }
             l.into_iter().filter(|x| { let c = n.entry(key(x)).or_default(); *c -= 1; (*c >= 0) == (op == SetOp::Intersect) }).collect()
         }
         _ => {
             for x in &r { n.insert(key(x), 1); }
-            let mut s = HashSet::new();
+            let mut s = HashSet::default();
             l.into_iter().filter(|x| n.contains_key(&key(x)) == (op == SetOp::Intersect) && s.insert(key(x))).collect()
         }
     }

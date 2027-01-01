@@ -69,7 +69,10 @@ pub enum BoundPlan { Start, Preceding(B), Current, Following(B), End }
 pub struct WinPlan { pub func: &'static str, pub args: Vec<B>, pub agg: Option<AggPlan>, pub partition: Vec<B>, pub order: Vec<SortKey>, pub unit: Unit, pub from: BoundPlan, pub to: BoundPlan, pub exclude: Exclude }
 #[derive(Clone, Debug)]
 pub enum FromPlan {
-    One, Table(String), /** rows plus their position */ Numbered(String), Cte(usize), Query(Box<Plan>), Series(Vec<B>),
+    One,
+    /// a table, with its row ids as a last column if `ids`, keeping the rows that pass every test
+    Scan { table: String, ids: bool, tests: Vec<B> },
+    Cte(usize), Query(Box<Plan>), Series(Vec<B>),
     Join { l: Box<FromPlan>, r: Box<FromPlan>, kind: JoinKind, lateral: bool, eq: Vec<(B, B)>, rest: Option<B>, lw: usize, rw: usize },
     /// appends computed columns
     Map(Box<FromPlan>, Vec<B>),
@@ -146,20 +149,39 @@ fn span(b: &B) -> Option<(usize, usize)> {
 }
 
 impl FromPlan {
-    /// Moves a WHERE condition down to the innermost inner join that has all its columns.
+    /// Moves a WHERE condition down to the innermost place that has all its columns.
     fn push(&mut self, c: B) -> Option<B> {
-        let FromPlan::Join { l, r, kind: JoinKind::Inner, lateral, eq, rest, lw, rw } = self else { return Some(c) };
-        let Some((lo, hi)) = span(&c).filter(|s| s.0 != usize::MAX && s.1 < *lw + *rw) else { return Some(c) };
-        if hi < *lw && matches!(**l, FromPlan::Join { kind: JoinKind::Inner, .. }) { return l.push(c) }
-        if lo >= *lw && !*lateral && matches!(**r, FromPlan::Join { kind: JoinKind::Inner, .. }) {
-            let mut c = c;
-            remap(&mut c, &|i| i - *lw);
-            return r.push(c).map(|mut c| { remap(&mut c, &|i| i + *lw); c });
+        match self {
+            FromPlan::Scan { tests, .. } => if self_contained(&c) { tests.push(c); None } else { Some(c) },
+            FromPlan::Map(f, _) => {
+                let FromPlan::Join { lw, rw, .. } = &**f else { return Some(c) };
+                if span(&c).is_some_and(|s| s.0 != usize::MAX && s.1 < lw + rw) { f.push(c) } else { Some(c) }
+            }
+            FromPlan::Join { l, r, kind, lateral, eq, rest, lw, rw } => {
+                let Some((lo, hi)) = span(&c).filter(|s| s.0 != usize::MAX && s.1 < *lw + *rw) else { return Some(c) };
+                if hi < *lw && matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                    let c = l.push(c)?;
+                    if *kind == JoinKind::Left { return Some(c) }
+                    add_join_cond(c, *lw, eq, rest);
+                    return None;
+                }
+                if *kind != JoinKind::Inner { return Some(c) }
+                if let Some(c) = push_right(r, *lateral, *lw, lo, c) { add_join_cond(c, *lw, eq, rest) }
+                None
+            }
+            _ => Some(c),
         }
-        add_join_cond(c, *lw, eq, rest);
-        None
     }
 }
+fn push_right(r: &mut FromPlan, lateral: bool, lw: usize, lo: usize, mut c: B) -> Option<B> {
+    if lo < lw || lateral { return Some(c) }
+    remap(&mut c, &|i| i - lw);
+    let mut c = r.push(c)?;
+    remap(&mut c, &|i| i + lw);
+    Some(c)
+}
+/// Can this be evaluated knowing one table's row (and the enclosing queries')?
+fn self_contained(b: &B) -> bool { let mut ok = true; walk(b, &mut |x| if let BK::Sub(s) = &x.k { ok &= s.cached && s.lhs.is_empty() }); ok }
 fn add_join_cond(c: B, lw: usize, eq: &mut Vec<(B, B)>, rest: &mut Option<B>) {
     if let BK::Cmp(Op::Eq, a, b) = &c.k {
         if let (Some((al, ah)), Some((bl, bh))) = (span(a), span(b)) {
@@ -475,7 +497,7 @@ impl<'a> Binder<'a> {
             self.volatile |= c.volatile;
             (FromPlan::Cte(c.id), c.cols.clone(), false)
         } else if let Some(t) = self.db.tables.get(name) {
-            (FromPlan::Table(name.into()), t.cols.iter().map(|c| (c.name.clone(), c.ty)).collect(), true)
+            (FromPlan::Scan { table: name.into(), ids: false, tests: vec![] }, t.cols.iter().map(|c| (c.name.clone(), c.ty)).collect(), true)
         } else if let Some(v) = self.db.views.get(name) {
             // a view sees neither the caller's columns nor its WITH queries
             let mut b = Binder { db: self.db, frames: vec![], ctes: vec![], next: self.next, low: usize::MAX, volatile: false };
@@ -560,6 +582,18 @@ impl<'a> Binder<'a> {
             conjuncts(b?, &mut c);
             for c in c { add_join_cond(c, lw, &mut eq, &mut rest) }
         }
+        // conditions on one side only can be tested before joining, if that side is not padded with NULLs
+        let (mut lp, mut rp) = (lp, rp);
+        let mut c = vec![];
+        if let Some(r) = rest.take() { conjuncts(r, &mut c) }
+        for c in c {
+            let left = match span(&c) {
+                Some((lo, hi)) if lo != usize::MAX && hi < lw && kind == JoinKind::Inner => lp.push(c),
+                Some((lo, _)) if lo != usize::MAX && matches!(kind, JoinKind::Inner | JoinKind::Left) => push_right(&mut rp, lateral, lw, lo, c),
+                _ => Some(c),
+            };
+            rest = and_all(rest.into_iter().chain(left).collect());
+        }
         let mut plan = FromPlan::Join { l: Box::new(lp), r: Box::new(rp), kind, lateral, eq, rest, lw, rw };
         if !merged.is_empty() {
             let mut star = vec![];
@@ -585,7 +619,7 @@ impl<'a> Binder<'a> {
         let mut s = self.table_scope(name, alias)?;
         // the row number has no name a query could use
         s.cols.push(Col { table: None, name: String::new(), ty: Type::BigInt, merged: true, base: None });
-        Ok((FromPlan::Numbered(name.into()), s))
+        Ok((FromPlan::Scan { table: name.into(), ids: true, tests: vec![] }, s))
     }
     pub fn target(&mut self, name: &str, alias: Option<&str>, from: &[From]) -> Res<(FromPlan, Scope)> {
         let mut acc = self.numbered(name, alias)?;
