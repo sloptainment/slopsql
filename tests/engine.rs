@@ -369,3 +369,69 @@ fn prepared_statements() {
     // longer text than the column holds is simply different
     is(e, "SELECT COUNT(*) FROM t WHERE s = 'much longer';", "0");
 }
+
+/// A table with indexes of every kind against the same table without, through random changes:
+/// the ends of the integer range, NULLs, and bounds that are out of range or between two integers.
+#[test]
+fn indexes_agree_with_scans() {
+    let mut x = 88172645463325252u64;
+    let mut r = move |n: u64| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (x >> 9) % n };
+    let mut e = Engine::new();
+    for t in ["a", "b"] { e.execute(&format!("CREATE TABLE {t} (id INTEGER, i INTEGER, s SMALLINT, d DATE, n NUMERIC, v VARCHAR(20), b BIGINT)")).unwrap(); }
+    e.execute("CREATE UNIQUE INDEX u ON a (id); CREATE INDEX x1 ON a (i); CREATE INDEX x2 ON a (i, s); CREATE INDEX x3 ON a (s, v, i); CREATE INDEX x4 ON a (d, n); CREATE INDEX x5 ON a (n); CREATE INDEX x6 ON a (v, i); CREATE INDEX x7 ON a (b, d)").unwrap();
+    const INTS: [&str; 10] = ["-2147483648", "-2147483647", "2147483647", "2147483646", "0", "-1", "1", "NULL", "7", "8"];
+    const WORDS: [&str; 7] = ["''", "'a'", "'customer 1'", "'customer 10'", "'customer'", "NULL", "'zebra crossing'"];
+    fn value(c: &str, r: &mut impl FnMut(u64) -> u64) -> String {
+        match c {
+            "i" => if r(3) == 0 { INTS[r(10) as usize].into() } else { (r(300) as i64 - 150).to_string() },
+            "s" => ["-32768", "32767", "NULL", "3", "4", "5", "-3"][r(7) as usize].into(),
+            "d" => if r(8) == 0 { "NULL".into() } else { format!("DATE '20{:02}-0{}-1{}'", r(90) + 10, r(9) + 1, r(10)) },
+            "n" => ["NULL", "1.0", "1.00", "1.5", "-1.5", "99999999999999999999", "0", "-0.5", "12"][r(9) as usize].into(),
+            "b" => if r(4) == 0 { ["9223372036854775807", "-9223372036854775808", "NULL", "2147483648"][r(4) as usize].into() } else { r(50).to_string() },
+            _ => WORDS[r(7) as usize].into(),
+        }
+    }
+    const COLS: [&str; 6] = ["i", "s", "d", "n", "v", "b"];
+    let rows = |o: &Outcome| match o { Outcome::Rows { cols, rows } => rows.iter().map(|r| r.iter().zip(cols.iter()).map(|(v, c)| if v.is_null() { "-".into() } else { v.show(c.1) }).collect::<Vec<_>>()).collect::<Vec<_>>(), Outcome::Done(t) => vec![vec![t.clone()]] };
+    let mut id = 0;
+    let (mut open, mut full) = (false, 0);
+    for round in 0..2500 {
+        let (c, c2) = (COLS[r(6) as usize], COLS[r(6) as usize]);
+        // what a column may be compared with, more than it can hold
+        let test = |r: &mut dyn FnMut(u64) -> u64, c: &str| {
+            let op = ["=", "=", "<", "<=", ">", ">=", "<>"][r(7) as usize];
+            let v = match c { "i" | "s" | "b" if r(3) == 0 => ["1.5", "-0.5", "99999999999", "-99999999999", "2147483647.5", "-2147483648.5", "7.0"][r(7) as usize].into(), c => value(c, &mut |n| r(n)) };
+            format!("{c} {op} {v}")
+        };
+        let what = r(20);
+        let sql = match what {
+            0..4 => {
+                let n = [1, 1, 2, 20, 300][r(5) as usize];
+                let v: Vec<String> = (0..n).map(|_| { id += 1; format!("({}, {})", if r(40) == 0 { id / 2 } else { id }, COLS.map(|c| value(c, &mut r)).join(", ")) }).collect();
+                // the one without indexes does not know that ids are unique
+                let sql = format!("INSERT INTO # VALUES {}", v.join(", "));
+                if e.step(&sql.replace('#', "a"), 0).1.is_err() { assert!(e.consistent(), "{round}: {sql}"); continue }
+                e.step(&sql.replace('#', "b"), 0).1.unwrap();
+                continue;
+            }
+            4..8 => format!("UPDATE # SET {c} = {} WHERE id = {}", value(c, &mut r), r(id + 1)),
+            8 => format!("UPDATE # SET {c} = {} WHERE {}", value(c, &mut r), test(&mut r, c2)),
+            9 => "UPDATE # SET i = -i WHERE i BETWEEN -100 AND 100".into(),
+            10 => format!("DELETE FROM # WHERE id = {}", r(id + 1)),
+            11 if r(6) == 0 => format!("DELETE FROM # WHERE {}", test(&mut r, c)),
+            12 if r(4) == 0 => { let s = if open { ["COMMIT", "ROLLBACK"][r(2) as usize] } else { "BEGIN" }; open = !open; e.execute(s).unwrap(); continue }
+            13 => format!("SELECT MIN({c}), MAX({c}), COUNT(*) FROM #"),
+            14 => format!("SELECT {c}, COUNT(*), SUM(s), MIN(id) FROM # WHERE {} GROUP BY {c} ORDER BY 1, 4", test(&mut r, c)),
+            15 => format!("SELECT COUNT(*), SUM(x.id), MAX(y.id) FROM # x JOIN (SELECT * FROM # WHERE id % 500 = 3) y ON x.{c} = y.{c}"),
+            _ => { let (p, q) = (test(&mut r, c), test(&mut r, c2)); format!("SELECT * FROM # WHERE {p} AND {q} ORDER BY id") }
+        };
+        let (p, q) = (e.step(&sql.replace('#', "a"), 0).1, e.step(&sql.replace('#', "b"), 0).1);
+        match (p, q) {
+            (Ok(p), Ok(q)) => { let (p, q) = (rows(&p), rows(&q)); full += (p.len() > 1) as usize; assert_eq!(p, q, "{round}: {sql}") }
+            (Err(p), Err(q)) => assert_eq!(p.code, q.code, "{round}: {sql}"),
+            (p, q) => panic!("{round}: {sql}\n{p:?}\n{q:?}"),
+        }
+        if round % 50 == 0 { assert!(e.consistent(), "{round}: {sql}") }
+    }
+    assert!(full > 400, "only {full} queries found rows");
+}

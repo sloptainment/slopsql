@@ -185,8 +185,11 @@ impl Engine {
         if values.len() != s.params { return err("42601", format!("the statement takes {} values but got {}", s.params, values.len())) }
         if !matches!(s.stmt, Stmt::Query(_) | Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. }) { return self.logged(s.stmt.clone(), &s.sql) }
         let p = self.program(s)?;
-        let values = p.slots.iter().map(|x| given(x.src + 1, &values[x.src], &x.steps)).collect::<Res<Vec<_>>>()?;
-        self.perform(&p.work, &values)
+        let mut room = std::mem::take(&mut self.plans.values);
+        room.clear();
+        let r = p.slots.iter().try_for_each(|x| { room.push(given(x.src + 1, &values[x.src], &x.steps)?); Ok(()) }).and_then(|_| self.perform(&p.work, &room));
+        self.plans.values = room;
+        r
     }
     /// PREPARE, EXECUTE and DEALLOCATE, as PostgreSQL writes them.
     fn by_name(&mut self, sql: &str, p: usize) -> Option<(usize, Res<Outcome>)> {
@@ -697,8 +700,8 @@ impl Engine {
         match &plan.supply {
             Supply::Defaults => given.push(vec![]),
             Supply::Rows(rows) if *full => {
-                let mut v = Vec::with_capacity(t.cols.len());
-                for r in rows { for b in r.iter().flatten() { v.push(cx.eval(b, &root)?) } fresh.push(v.drain(..).collect()) }
+                fresh.reserve_exact(rows.len());
+                for r in rows { fresh.push(exec::make_row(r.len(), |i| cx.eval(r[i].as_ref().expect("a full row"), &root))?) }
             }
             Supply::Rows(rows) => given = rows.iter().map(|r| r.iter().map(|b| b.as_ref().map(|b| cx.eval(b, &root)).transpose()).collect()).collect::<Res<_>>()?,
             Supply::Query(p, all) => { let rows = cx.run(p, &root)?; if *all { fresh = rows } else { given = rows.into_iter().map(|r| r.iter().cloned().map(Some).collect()).collect() } }
@@ -732,6 +735,7 @@ impl Engine {
             let left = if fresh.len() >= 16 { m.push_all(fresh).err() } else { Some(fresh) };
             let mut clash = None;
             for r in left.into_iter().flatten() {
+                m.hurry(&r, m.next_id());
                 if let Some(u) = m.uniques.iter().find(|u| u.clash(&r).is_some()) { clash = Some(duplicate(&u.name)); break }
                 m.push(r);
             }
@@ -852,9 +856,11 @@ impl Engine {
     }
     fn change(&mut self, plan: &ChangePlan, values: &[Value]) -> Res<Outcome> {
         let ChangePlan { table: name, ctes, from, filter, set, cols, checks, ret } = plan;
-        let t = self.table(name)?.clone();
+        let t = self.table(name)?;
         let cx = Ctx::new(&self.db, values);
         let (mut ids, mut vals, mut shown) = (vec![], vec![], vec![]);
+        // the row, if there is one
+        let mut hold: Option<Row> = None;
         // the new values of one row, which `e` starts with
         let new = |e: &Env, s: &[(usize, B)], vals: &mut Vec<Value>, show: Option<&mut Vec<Value>>| -> Res<()> {
             if !checks && show.is_none() {
@@ -867,17 +873,18 @@ impl Engine {
             }
             let mut v = e.row[..t.cols.len()].to_vec();
             for (i, b) in s { v[*i] = cx.eval(b, e)? }
-            Self::generate(&cx, &t, &mut v)?;
-            Self::check_row(&cx, &t, &v)?;
+            Self::generate(&cx, t, &mut v)?;
+            Self::check_row(&cx, t, &v)?;
             vals.extend(cols.iter().map(|c| v[*c].clone()));
             if let Some(w) = show { *w = v }
             Ok(())
         };
         match from {
-            FromPlan::Scan { tests, .. } if ctes.is_empty() && ret.is_none() => cx.scan_each(&t, tests, &Env::root(), |r, id| {
+            FromPlan::Scan { tests, .. } if ctes.is_empty() && ret.is_none() => cx.scan_each(t, tests, &Env::root(), |r, id| {
                 let e = Env::of(r, None);
                 if let Some(f) = filter { if cx.eval(f, &e)?.truth() != Some(true) { return Ok(()) } }
                 if let Some(s) = set { new(&e, s, &mut vals, None)? }
+                if set.is_some() { hold = if ids.is_empty() { Some(r.clone()) } else { None } }
                 ids.push(id);
                 Ok(())
             })?,
@@ -898,8 +905,14 @@ impl Engine {
             }
         }
         drop(cx);
-        drop(t);
         let k = ids.len();
+        if let (Some(r), [id]) = (hold, &ids[..]) {
+            if let Some(old) = self.edit_table(name).poke_one(&r, *id, cols, &mut vals) {
+                if self.store.is_some() { self.log.push(Op::Edit(name.to_string(), vec![(*id, Some(r))])) }
+                self.undo.push(Undo::Set(name.clone(), cols.clone(), ids, old));
+                return self.finish(ret.as_ref(), shown, "UPDATE 1".into(), values);
+            }
+        }
         if k > 0 { if set.is_some() { self.edit(name, &[], cols, ids, vals)? } else { self.edit(name, &ids, cols, vec![], vec![])? } }
         self.finish(ret.as_ref(), shown, format!("{} {k}", if set.is_some() { "UPDATE" } else { "DELETE" }), values)
     }

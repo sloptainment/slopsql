@@ -85,7 +85,7 @@ fn find(s: &str, t: &str) -> Option<usize> {
     if s.len() > 200 { return s.find(t) }
     let (s, t) = (s.as_bytes(), t.as_bytes());
     let Some(first) = t.first() else { return Some(0) };
-    (0..(s.len() + 1).saturating_sub(t.len())).find(|i| s[*i] == *first && s[*i..*i + t.len()] == *t)
+    (0..(s.len() + 1).saturating_sub(t.len())).find(|i| s[*i] == *first && s[*i..].iter().zip(t).all(|(a, b)| a == b))
 }
 
 /// A LIKE pattern, cut at its `%`s. `_` is `None`; a piece without one is also kept as text.
@@ -108,7 +108,7 @@ impl Pattern {
     /// Where piece `i` ends if it matches at the start of `s`.
     fn here(&self, i: usize, s: &str) -> Option<usize> {
         let (p, text) = &self.0[i];
-        if let Some(t) = text { return s.starts_with(&t[..]).then_some(t.len()) }
+        if let Some(t) = text { return (t.is_empty() || s.starts_with(&t[..])).then_some(t.len()) }
         let mut it = s.chars();
         for c in p { let d = it.next()?; if c.is_some_and(|c| c != d) { return None } }
         Some(s.len() - it.as_str().len())
@@ -127,7 +127,7 @@ impl Pattern {
         }
         let rest = &s[at..];
         match &self.0[last] {
-            (_, Some(t)) => rest.ends_with(&t[..]),
+            (_, Some(t)) => t.is_empty() || rest.ends_with(&t[..]),
             (p, None) => rest.char_indices().rev().nth(p.len() - 1).is_some_and(|(j, _)| self.here(last, &rest[j..]).is_some()),
         }
     }
@@ -311,39 +311,49 @@ pub fn agg_type(name: &str, a: &[Type]) -> Option<(Vec<Type>, Type)> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Kind { Count, Sum, Avg, Min, Max, First, All, Some, Text, /** of one or two columns of numbers */ Stat }
+/// What only a few aggregates need.
+#[derive(Clone, Default)]
+struct More { seen: Option<HashSet<Key>>, text: Option<String>, m: [f64; 6] }
+/// An aggregate being computed.
 #[derive(Clone)]
-pub struct Acc { name: &'static str, ty: Type, n: i64, v: Value, seen: Option<HashSet<Key>>, text: Option<String>, m: [f64; 6] }
+pub struct Acc { kind: Kind, big: bool, n: i64, v: Value, name: &'static str, more: Option<Box<More>> }
 
 impl Acc {
-    pub fn new(name: &'static str, distinct: bool, ty: Type) -> Acc { Acc { name, ty, n: 0, v: Value::Null, seen: distinct.then(HashSet::new), text: None, m: [0.0; 6] } }
-    pub fn add(&mut self, a: &[Value]) -> Res<()> {
-        use Value::*;
-        let skip = if self.name == "STRING_AGG" { a[0].is_null() } else { a.iter().any(Value::is_null) };
-        if skip { return Ok(()) }
-        if let Some(s) = &mut self.seen { if !s.insert(Key(a.to_vec())) { return Ok(()) } }
+    pub fn new(name: &'static str, distinct: bool, ty: Type) -> Acc {
+        let kind = match name { "COUNT" => Kind::Count, "SUM" => Kind::Sum, "AVG" => Kind::Avg, "MIN" => Kind::Min, "MAX" => Kind::Max, "ANY_VALUE" => Kind::First, "EVERY" | "BOOL_AND" => Kind::All, "ANY" | "SOME" | "BOOL_OR" => Kind::Some, "STRING_AGG" => Kind::Text, _ => Kind::Stat };
+        let more = (distinct || matches!(kind, Kind::Text | Kind::Stat)).then(|| Box::new(More { seen: distinct.then(HashSet::new), ..More::default() }));
+        Acc { kind, big: ty == Type::BigInt, n: 0, v: Value::Null, name, more }
+    }
+    /// Adds one value; for aggregates of one argument.
+    #[inline]
+    pub fn one(&mut self, x: &Value) -> Res<()> {
+        if x.is_null() { return Ok(()) }
+        if self.more.is_some() { return self.add(std::slice::from_ref(x)) }
         self.n += 1;
-        if self.name == "COUNT" { return Ok(()) }
-        let x = &a[0];
-        match self.name {
-            "SUM" | "AVG" => self.v = match (&self.v, x) {
-                (Null, Int(_)) if self.ty != Type::BigInt => Value::num(x.dec()),
-                (Null, x) => x.clone(),
-                (Int(a), Int(b)) => check_int(a.checked_add(*b), Type::BigInt)?,
-                (Dbl(a), Dbl(b)) => Dbl(a + b),
-                (Iv(a), Iv(b)) => Value::iv(a.add(**b)),
-                (a, b) => Value::num(a.dec().add(b.dec())?),
-            },
-            "MIN" => if self.v.is_null() || x.cmp(&self.v).is_lt() { self.v = x.clone() },
-            "MAX" => if self.v.is_null() || x.cmp(&self.v).is_gt() { self.v = x.clone() },
-            "ANY_VALUE" => if self.v.is_null() { self.v = x.clone() },
-            "EVERY" | "BOOL_AND" => self.v = Bool(x.truth() == Some(true) && self.v.truth() != Some(false)),
-            "ANY" | "SOME" | "BOOL_OR" => self.v = Bool(x.truth() == Some(true) || self.v.truth() == Some(true)),
-            "STRING_AGG" => match &mut self.text { Some(t) => { t.push_str(a[1].text()); t.push_str(x.text()) } None => self.text = Some(x.text().into()) },
-            _ => {
+        match (self.kind, &self.v, x) {
+            (Kind::Count, ..) => {}
+            (Kind::Sum, Value::Int(a), Value::Int(b)) => self.v = Value::Int(a.checked_add(*b).map_or_else(|| check_int(None, Type::BigInt).map(|v| v.int()), Ok)?),
+            (Kind::Min, Value::Int(a), Value::Int(b)) => if b < a { self.v = Value::Int(*b) },
+            (Kind::Max, Value::Int(a), Value::Int(b)) => if b > a { self.v = Value::Int(*b) },
+            _ => self.fold(x)?,
+        }
+        Ok(())
+    }
+    pub fn add(&mut self, a: &[Value]) -> Res<()> {
+        let skip = if self.kind == Kind::Text { a[0].is_null() } else { a.iter().any(Value::is_null) };
+        if skip { return Ok(()) }
+        if let Some(s) = self.more.as_mut().and_then(|m| m.seen.as_mut()) { if !s.insert(Key(a.to_vec())) { return Ok(()) } }
+        self.n += 1;
+        match self.kind {
+            Kind::Count => {}
+            Kind::Text => match &mut self.more.as_mut().unwrap().text { Some(t) => { t.push_str(a[1].text()); t.push_str(a[0].text()) } t => *t = Some(a[0].text().into()) },
+            Kind::Stat => {
                 // Welford: count, means and co-moments of (y, x)
-                let (y, x) = (x.f64(), a.last().unwrap().f64());
+                let (y, x) = (a[0].f64(), a.last().unwrap().f64());
                 let n = self.n as f64;
-                let m = &mut self.m;
+                let m = &mut self.more.as_mut().unwrap().m;
                 let (dy, dx) = (y - m[0], x - m[1]);
                 m[0] += dy / n;
                 m[1] += dx / n;
@@ -351,18 +361,39 @@ impl Acc {
                 m[3] += dx * (x - m[1]);
                 m[4] += dx * (y - m[0]);
             }
+            _ => self.fold(&a[0])?,
+        }
+        Ok(())
+    }
+    fn fold(&mut self, x: &Value) -> Res<()> {
+        use Value::*;
+        match self.kind {
+            Kind::Sum | Kind::Avg => self.v = match (&self.v, x) {
+                (Null, Int(_)) if !self.big => Value::num(x.dec()),
+                (Null, x) => x.clone(),
+                (Int(a), Int(b)) => check_int(a.checked_add(*b), Type::BigInt)?,
+                (Dbl(a), Dbl(b)) => Dbl(a + b),
+                (Iv(a), Iv(b)) => Value::iv(a.add(**b)),
+                (a, b) => Value::num(a.dec().add(b.dec())?),
+            },
+            Kind::Min => if self.v.is_null() || x.cmp(&self.v).is_lt() { self.v = x.clone() },
+            Kind::Max => if self.v.is_null() || x.cmp(&self.v).is_gt() { self.v = x.clone() },
+            Kind::First => if self.v.is_null() { self.v = x.clone() },
+            Kind::All => self.v = Bool(x.truth() == Some(true) && self.v.truth() != Some(false)),
+            Kind::Some => self.v = Bool(x.truth() == Some(true) || self.v.truth() == Some(true)),
+            Kind::Count | Kind::Text | Kind::Stat => {}
         }
         Ok(())
     }
     pub fn finish(&self) -> Res<Value> {
         use Value::*;
         let n = self.n as f64;
-        let m = &self.m;
+        let m = self.more.as_ref().map_or([0.0; 6], |m| m.m);
         let some = |ok: bool, f: f64| if ok { Dbl(f) } else { Null };
         Ok(match self.name {
             "COUNT" | "REGR_COUNT" => Int(self.n),
             "AVG" => match &self.v { Null => Null, Dbl(f) => Dbl(f / n), Iv(i) => Value::iv(i.scale(1.0 / n)), v => Value::num(v.dec().div(Dec::int(self.n))?) },
-            "STRING_AGG" => self.text.as_ref().map_or(Null, Value::str),
+            "STRING_AGG" => self.more.as_ref().and_then(|m| m.text.as_ref()).map_or(Null, Value::str),
             "VAR_POP" => some(self.n > 0, m[2] / n),
             "STDDEV_POP" => some(self.n > 0, (m[2] / n).sqrt()),
             "VARIANCE" | "VAR_SAMP" => some(self.n > 1, m[2] / (n - 1.0)),

@@ -3,6 +3,8 @@ use super::ast::{Exclude, JoinKind, Op, SetOp, Unit};
 use super::bind::*;
 use super::func::{self, Acc};
 use super::value::*;
+use super::table::Keyed;
+use super::tree::ahead;
 use super::{Db, Index, Table};
 use std::cell::RefCell;
 use std::cmp::Ordering;
@@ -12,6 +14,13 @@ type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Fast>>;
 use std::rc::Rc;
 
 pub type Row = Rc<[Value]>;
+
+/// Fills a new row in place.
+pub fn make_row(n: usize, mut f: impl FnMut(usize) -> Res<Value>) -> Res<Row> {
+    let mut r: Row = (0..n).map(|_| Value::Null).collect();
+    for (i, v) in Rc::get_mut(&mut r).expect("just made").iter_mut().enumerate() { *v = f(i)? }
+    Ok(r)
+}
 
 /// The current row, its aggregates and window results, and the enclosing query's.
 #[derive(Clone, Copy)]
@@ -47,6 +56,9 @@ pub struct Ctx<'a> { pub db: &'a Db, ctes: RefCell<HashMap<usize, Rc<Vec<Row>>>>
     pub params: &'a [Value] }
 
 pub const MAX_ROWS: usize = 50_000_000;
+
+/// Runs of rows handed on one at a time.
+pub(super) type Sink<'s> = &'s mut dyn FnMut(&Row) -> Res<()>;
 
 fn test(v: Value) -> bool { v.truth() == Some(true) }
 fn bool3(b: Option<bool>) -> Value { b.map_or(Value::Null, Value::Bool) }
@@ -110,6 +122,16 @@ impl<'a> Ctx<'a> {
     }
 
     // ---- expressions ----
+
+    /// Is the condition true? The same as evaluating it, without making a value of the answer.
+    pub(super) fn holds(&self, b: &B, env: &Env) -> Res<bool> {
+        match &b.k {
+            BK::Cmp(op, x, y) => if let (Some(x), Some(y)) = (peek(x, env, self.params), peek(y, env, self.params)) { return Ok(!x.is_null() && !y.is_null() && holds(*op, x.cmp(y))) },
+            BK::IsNull(x) => if let Some(v) = peek(x, env, self.params) { return Ok(v.is_null()) },
+            _ => {}
+        }
+        self.eval(b, env).map(test)
+    }
 
     pub fn eval(&self, b: &B, env: &Env) -> Res<Value> {
         use Value::*;
@@ -175,7 +197,7 @@ impl<'a> Ctx<'a> {
         })
     }
     /// An integer expression, without going through a `Value` at every step.
-    fn whole(&self, b: &B, env: &Env) -> Res<Option<i64>> {
+    pub(super) fn whole(&self, b: &B, env: &Env) -> Res<Option<i64>> {
         if let Some(v) = peek(b, env, self.params) { if let Value::Int(i) = v { return Ok(Some(*i)) } }
         if let BK::Arith(op, x, y) = &b.k {
             if x.ty.is_whole() && y.ty.is_whole() {
@@ -306,7 +328,7 @@ impl<'a> Ctx<'a> {
                 let cmp = |a: &(Vec<Value>, usize, Row), b: &(Vec<Value>, usize, Row)| sort_cmp(&a.0, &b.0, &how).then(a.1.cmp(&b.1));
                 let mut worst: Option<Vec<Value>> = None;
                 let mut seq = 0;
-                self.each(&s.from, s.filter.as_ref(), env, &mut |r| {
+                self.each(&s.from, s.filter.as_ref(), &s.proj.iter().collect::<Vec<_>>(), env, &mut |r| {
                     seq += 1;
                     let e = Env::of(r, Some(env));
                     if let Some(w) = &worst {
@@ -361,14 +383,22 @@ impl<'a> Ctx<'a> {
         }
         Ok(Some(out))
     }
-    pub(super) fn passes(&self, tests: &[B], r: &Row, env: &Env) -> Res<bool> { let e = Env::of(r, Some(env)); for b in tests { if !test(self.eval(b, &e)?) { return Ok(false) } } Ok(true) }
-    /// Hands over the rows of a FROM and WHERE one at a time, without copying them when they come from a table.
-    fn each(&self, f: &FromPlan, filter: Option<&B>, env: &Env, g: &mut dyn FnMut(&Row) -> Res<()>) -> Res<()> {
-        let mut g = |r: &Row| if filter.map_or(Ok(true), |f| self.eval(f, &Env::of(r, Some(env))).map(test))? { g(r) } else { Ok(()) };
+    pub(super) fn passes(&self, tests: &[B], r: &Row, env: &Env) -> Res<bool> { let e = Env::of(r, Some(env)); for b in tests { if !self.holds(b, &e)? { return Ok(false) } } Ok(true) }
+    /// Hands over the rows of a FROM and WHERE one at a time, without copying them when they come
+    /// from a table. `used` lists the expressions that will look at the rows, so that a join can
+    /// leave out the other columns.
+    pub(super) fn each(&self, f: &FromPlan, filter: Option<&B>, used: &[&B], env: &Env, g: Sink) -> Res<()> {
+        let mut g = |r: &Row| if filter.map_or(Ok(true), |f| self.holds(f, &Env::of(r, Some(env))))? { g(r) } else { Ok(()) };
         match f {
-            FromPlan::Scan { table, ids: false, tests } => self.scan_each(&self.db.tables[table], tests, env, |r, _| g(r)),
-            f => self.from(f, env)?.iter().try_for_each(g),
+            FromPlan::Scan { table, ids: false, tests } => return self.scan_each(&self.db.tables[table], tests, env, |r, _| g(r)),
+            FromPlan::Join { kind: JoinKind::Inner, lateral: false, lw, rw, .. } => {
+                let (mut need, mut known) = (vec![false; lw + rw], true);
+                for b in used.iter().copied().chain(filter) { known &= walk(b, &mut |x| if let BK::Ref(0, Src::Row, i) = x.k { need[i] = true }) }
+                if let Some(rows) = self.inner(f, env, Some((known.then_some(&need[..]), &mut g)))? { return rows.iter().try_for_each(g) }
+            }
+            _ => {}
         }
+        self.from(f, env)?.iter().try_for_each(g)
     }
     /// MIN and MAX of indexed columns and COUNT(*), over a whole table.
     fn from_index(&self, s: &SelectPlan, g: &GroupPlan, env: &Env) -> Res<Option<Vec<Value>>> {
@@ -382,7 +412,7 @@ impl<'a> Ctx<'a> {
                 ("COUNT", []) => Value::Int(t.rows.len() as i64),
                 ("MIN" | "MAX", [x]) => {
                     let Some((ix, c)) = column(x).and_then(|c| Some((t.uniques.iter().chain(&t.indexes).find(|i| i.cols.first() == Some(&c))?, c))) else { return Ok(None) };
-                    let n = ix.tree.rank(|e| !e.0[c].is_null());
+                    let n = ix.known();
                     let Some(e) = (if n == 0 { None } else { ix.tree.range(if p.name == "MIN" { 0 } else { n - 1 }, n).next() }) else { out.push(Value::Null); continue };
                     // of equal values (1.0 and 1.00) take the same one a scan would
                     let (a, b) = ix.span(&[e.0[c].clone()], &None, &None);
@@ -398,25 +428,42 @@ impl<'a> Ctx<'a> {
     fn stream(&self, s: &SelectPlan, g: &GroupPlan, env: &Env) -> Res<(Vec<Row>, Vec<Row>)> {
         if let Some(a) = self.from_index(s, g, env)? { return Ok((vec![Rc::from([])], vec![a.into()])) }
         let mut index: HashMap<Key, usize> = HashMap::default();
+        // groups of a single whole-number key: by position if small, and otherwise hashed
+        let (mut near, mut far): (Vec<u32>, HashMap<i64, usize>) = (vec![], HashMap::default());
         let (mut keys, mut accs): (Vec<Row>, Vec<Acc>) = (vec![], vec![]);
         let fresh = |accs: &mut Vec<Acc>| accs.extend(g.aggs.iter().map(|p| Acc::new(p.name, p.distinct, p.ty)));
         // no keys: one group, even over no rows
         if g.keys.is_empty() { keys.push(Rc::from([])); fresh(&mut accs) }
         let mut k = Key(vec![]);
-        self.each(&s.from, s.filter.as_ref(), env, &mut |r| {
+        let used: Vec<&B> = g.keys.iter().chain(g.aggs.iter().flat_map(|p| p.args.iter().chain(&p.filter))).collect();
+        let lone = match &g.keys[..] { [k] if k.ty.is_whole() => Some(k), _ => None };
+        self.each(&s.from, s.filter.as_ref(), &used, env, &mut |r| {
             let e = Env::of(r, Some(env));
             let mut n = 0;
-            if !g.keys.is_empty() {
+            let lone = match lone { Some(k) => self.whole(k, &e)?, None => None };
+            if let Some(i) = lone {
+                let found = if (0..1 << 16).contains(&i) {
+                    if near.len() <= i as usize { near.resize((i as usize + 1).next_power_of_two(), u32::MAX) }
+                    near[i as usize]
+                } else { far.get(&i).map_or(u32::MAX, |n| *n as u32) };
+                n = found as usize;
+                if found == u32::MAX {
+                    n = keys.len();
+                    keys.push(Rc::from([Value::Int(i)]));
+                    fresh(&mut accs);
+                    if (0..1 << 16).contains(&i) { near[i as usize] = n as u32 } else { far.insert(i, n); }
+                }
+            } else if !g.keys.is_empty() {
                 k.0.clear();
                 for b in &g.keys { k.0.push(self.eval(b, &e)?) }
                 n = match index.get(&k) { Some(n) => *n, None => { let n = keys.len(); keys.push(k.0[..].into()); index.insert(Key(k.0.clone()), n); fresh(&mut accs); n } };
             }
             for (p, acc) in g.aggs.iter().zip(&mut accs[n * g.aggs.len()..]) {
                 if p.name == "GROUPING" { continue }
-                if let Some(f) = &p.filter { if !test(self.eval(f, &e)?) { continue } }
+                if let Some(f) = &p.filter { if !self.holds(f, &e)? { continue } }
                 match &p.args[..] {
                     [] => acc.add(&[])?,
-                    [x] => match peek(x, &e, self.params) { Some(v) => acc.add(std::slice::from_ref(v))?, None => acc.add(&[self.eval(x, &e)?])? },
+                    [x] => match peek(x, &e, self.params) { Some(v) => acc.one(v)?, None => acc.one(&self.eval(x, &e)?)? },
                     a => acc.add(&a.iter().map(|x| self.eval(x, &e)).collect::<Res<Vec<_>>>()?)?,
                 }
             }
@@ -429,11 +476,11 @@ impl<'a> Ctx<'a> {
 
     fn select(&self, s: &SelectPlan, env: &Env) -> Res<Vec<Row>> {
         if s.group.is_none() && s.having.is_none() && s.wins.is_empty() {
-            let (mut out, mut seen, mut row) = (vec![], HashSet::default(), Vec::with_capacity(s.proj.len()));
-            self.each(&s.from, s.filter.as_ref(), env, &mut |r| {
+            let (mut out, mut seen) = (vec![], HashSet::default());
+            self.each(&s.from, s.filter.as_ref(), &s.proj.iter().collect::<Vec<_>>(), env, &mut |r| {
                 let e = Env::of(r, Some(env));
-                for b in &s.proj { row.push(self.eval(b, &e)?) }
-                if !s.distinct || seen.insert(Key(row.clone())) { out.push(row.drain(..).collect()) } else { row.clear() }
+                let row = make_row(s.proj.len(), |i| self.eval(&s.proj[i], &e))?;
+                if !s.distinct || seen.insert(Key(row.to_vec())) { out.push(row) }
                 Ok(())
             })?;
             return Ok(out);
@@ -569,10 +616,28 @@ impl<'a> Ctx<'a> {
         }
         best.filter(|p| t.rows.len() < 64 || p.count() * 4 < t.rows.len())
     }
+    /// If the tests give a value for every column of a unique key: the one row they can find.
+    fn one<'t>(&self, t: &'t Table, tests: &[B], env: &Env) -> Option<Option<&'t Keyed>> {
+        if tests.is_empty() { return None }
+        let inner = Env::of(&[], Some(env));
+        let find = |c: usize| tests.iter().find_map(|b| {
+            let BK::Cmp(Op::Eq, x, y) = &b.k else { return None };
+            let other = if column(x) == Some(c) { y } else if column(y) == Some(c) { x } else { return None };
+            if matches!(other.k, BK::Const(_) | BK::Param(..)) { peek(other, &inner, self.params) } else { None }
+        });
+        'next: for u in &t.uniques {
+            let mut key = [&Value::Null; 4];
+            if u.cols.is_empty() || u.cols.len() > key.len() { continue }
+            for (k, c) in key.iter_mut().zip(&u.cols) { match find(*c) { Some(v) if !v.is_null() => *k = v, Some(_) => return Some(None), None => continue 'next } }
+            return Some(u.first(|i| key[i]));
+        }
+        None
+    }
     pub(super) fn scan_each(&self, t: &Table, tests: &[B], env: &Env, mut f: impl FnMut(&Row, u64) -> Res<()>) -> Res<()> {
+        if let Some(x) = self.one(t, tests, env) { return match x { Some(x) if self.passes(tests, &x.0, env)? => f(&x.0, x.1), _ => Ok(()) } }
         let mut g = |r: &Row, id: u64| if self.passes(tests, r, env)? { f(r, id) } else { Ok(()) };
         match self.path(t, tests, env) {
-            Some(p) => p.spans.iter().try_for_each(|(a, b)| p.index.tree.range(*a, *b).try_for_each(|x| g(&x.0, x.1))),
+            Some(p) => p.spans.iter().try_for_each(|(a, b)| ahead(p.index.tree.range(*a, *b), |x| &x.0, |x| g(&x.0, x.1))),
             None => t.rows.iter().try_for_each(|x| g(&x.0, x.1)),
         }
     }
@@ -603,13 +668,11 @@ impl<'a> Ctx<'a> {
     pub(super) fn seek(&self, p: &Probe, keys: &[Value], env: &Env, mut f: impl FnMut(Row) -> Res<()>) -> Res<()> {
         let k: Vec<Value> = p.keys.iter().map(|i| keys[*i].clone()).collect();
         if k.iter().any(Value::is_null) { return Ok(()) }
-        let (a, b) = p.index.span(&k, &None, &None);
-        'rows: for (r, id, _) in p.index.tree.range(a, b) {
+        ahead(p.index.with(&k), |x| &x.0, |(r, id, _)| {
             let e = Env::of(r, Some(env));
-            for b in p.tests { if !test(self.eval(b, &e)?) { continue 'rows } }
-            f(if p.ids { with_id(r, *id) } else { r.clone() })?;
-        }
-        Ok(())
+            for b in p.tests { if !self.holds(b, &e)? { return Ok(()) } }
+            f(if p.ids { with_id(r, *id) } else { r.clone() })
+        })
     }
 
     pub fn from(&self, f: &FromPlan, env: &Env) -> Res<Vec<Row>> {
@@ -624,7 +687,7 @@ impl<'a> Ctx<'a> {
                 Ok(r.iter().cloned().chain(x).collect())
             }).collect::<Res<_>>()?,
             FromPlan::Join { l, r, kind, lateral, eq, rest, lw, rw } => {
-                if *kind == JoinKind::Inner && !*lateral { if let Some(rows) = self.inner(f, env)? { return Ok(rows) } }
+                if *kind == JoinKind::Inner && !*lateral { if let Some(rows) = self.inner(f, env, None)? { return Ok(rows) } }
                 let (xs, ys): (Vec<&B>, Vec<&B>) = eq.iter().map(|(x, y)| (x, y)).unzip();
                 let same = |ks: &[Value], row: &Row, side: &[&B]| -> Res<bool> {
                     let e = Env::of(row, Some(env));

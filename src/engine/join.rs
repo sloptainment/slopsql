@@ -9,6 +9,7 @@ use super::bind::*;
 use super::exec::*;
 use super::value::*;
 use super::Table;
+use std::rc::Rc;
 
 /// An output column: a source's column as `pack(source, column)`, or computed from such columns.
 #[derive(Clone)]
@@ -120,8 +121,9 @@ impl Model<'_, '_> {
 fn distinct(n: f64, s: f64, d: f64, once: f64) -> f64 { if s >= n { d } else { (s * d / (s - once + once * s / n)).clamp(d, n) } }
 
 impl Ctx<'_> {
-    /// Runs a tree of inner joins. `None` if it has too many sources.
-    pub(super) fn inner(&self, f: &FromPlan, env: &Env) -> Res<Option<Vec<Row>>> {
+    /// Runs a tree of inner joins. `None` if it has too many sources. With a `sink`, rows may go
+    /// there instead of being returned, and then only with the columns it says it needs.
+    pub(super) fn inner(&self, f: &FromPlan, env: &Env, mut sink: Option<(Option<&[bool]>, Sink)>) -> Res<Option<Vec<Row>>> {
         let FromPlan::Join { lw, rw, .. } = f else { return Ok(None) };
         let mut flat = Flat::default();
         let cols = flatten(f, lw + rw, true, &mut flat);
@@ -187,18 +189,30 @@ impl Ctx<'_> {
             }
             // the last step writes the columns where they belong, unless something still needs the whole row
             let last: Option<Vec<usize>> = (k == n - 1 && straight && rest.is_empty()).then(|| cols.iter().map(|c| { let Out::Col(p) = c else { unreachable!() }; at[p >> 32] + (p & LOW) }).collect());
-            let glue = |a: &Row, b: &Row| -> Row {
-                match &last { Some(c) => c.iter().map(|i| if *i < width { a[*i].clone() } else { b[*i - width].clone() }).collect(), None => a.iter().chain(b.iter()).cloned().collect() }
+            let mut sink = if last.is_some() && flat.late.is_empty() { sink.take() } else { None };
+            // the columns to write: from where, and to where
+            let wide = width + flat.leaves[j].1;
+            let (wide, moves): (usize, Vec<(usize, usize)>) = match &last {
+                Some(c) => (c.len(), c.iter().enumerate().map(|(to, from)| (*from, to)).filter(|m| sink.as_ref().and_then(|s| s.0).is_none_or(|need| need[m.1])).collect()),
+                None => (wide, (0..wide).map(|i| (i, i)).collect()),
             };
+            let blank = || -> Row { (0..wide).map(|_| Value::Null).collect() };
             let mut out: Vec<Row> = vec![];
-            let mut add = |a: &Row, b: &Row| -> Res<()> {
-                let row = glue(a, b);
-                if !rest.is_empty() && !self.passes(&rest, &row, env)? { return Ok(()) }
-                out.push(row);
+            let mut spare: Row = blank();
+            let mut add = |a: &[Value], b: &[Value]| -> Res<()> {
+                // a row that nobody kept is written over
+                if Rc::get_mut(&mut spare).is_none() { spare = blank() }
+                let row = Rc::get_mut(&mut spare).expect("just made");
+                for (from, to) in &moves { row[*to] = if *from < width { a[*from].clone() } else { b[*from - width].clone() } }
+                if let Some((_, g)) = &mut sink { return g(&spare) }
+                if !rest.is_empty() && !self.passes(&rest, &spare, env)? { return Ok(()) }
+                out.push(spare.clone());
                 if out.len() > MAX_ROWS { return err("54000", format!("join passed {MAX_ROWS} rows")) }
                 Ok(())
             };
-            let keys = |r: &Row, side: &[B]| -> Res<Key> { let e = Env::of(r, Some(env)); side.iter().map(|b| self.eval(b, &e)).collect::<Res<_>>().map(Key) };
+            let keys = |r: &[Value], side: &[B]| -> Res<Key> { let e = Env::of(r, Some(env)); side.iter().map(|b| self.eval(b, &e)).collect::<Res<_>>().map(Key) };
+            // one whole-number key on both sides, the usual case
+            let lone = match (&xs[..], &ys[..]) { ([x], [y]) => x.ty.is_whole() && y.ty.is_whole(), _ => false };
             let probe = if seek < plain { self.probe(flat.leaves[j].0, &ys.iter().collect::<Vec<_>>()) } else { None };
             if let Some(p) = probe {
                 for a in &rows {
@@ -213,16 +227,38 @@ impl Ctx<'_> {
                     })?;
                 }
             } else {
-                let right = match leaves[j].made.take() { Some(r) => r, None => self.from(flat.leaves[j].0, env)? };
+                // the larger side, if it is a table, is read as it is used
+                let source = flat.leaves[j].0;
+                let flow = !ys.is_empty() && leaves[j].made.is_none() && leaves[j].rows > 2.0 * rows.len() as f64;
+                let right = if flow { vec![] } else { match leaves[j].made.take() { Some(r) => r, None => self.from(source, env)? } };
                 if ys.is_empty() {
                     for a in &rows { for b in &right { add(a, b)? } }
                 } else {
                     // hash the smaller side
-                    let flip = rows.len() < right.len();
+                    let flip = flow || rows.len() < right.len();
                     let (few, many, fk, mk) = if flip { (&rows, &right, &xs, &ys) } else { (&right, &rows, &ys, &xs) };
-                    let mut index: HashMap<Key, Vec<usize>> = HashMap::default();
-                    for (i, r) in few.iter().enumerate() { let k = keys(r, fk)?; if !k.0.iter().any(Value::is_null) { index.entry(k).or_default().push(i) } }
-                    for m in many { if let Some(v) = index.get(&keys(m, mk)?) { for i in v { if flip { add(&few[*i], m)? } else { add(m, &few[*i])? } } } }
+                    const END: u32 = u32::MAX;
+                    if few.len() >= END as usize { return err("54000", format!("join passed {MAX_ROWS} rows")) }
+                    // rows with one key are a list, in order: the first here, and after each the next
+                    let mut next = vec![END; few.len()];
+                    let mut small: HashMap<i64, u32> = HashMap::default();
+                    let mut index: HashMap<Key, u32> = HashMap::default();
+                    if lone { small.reserve(few.len()) } else { index.reserve(few.len()) }
+                    for (i, r) in few.iter().enumerate().rev() {
+                        if lone {
+                            if let Some(k) = self.whole(&fk[0], &Env::of(r, Some(env)))? { if let Some(was) = small.insert(k, i as u32) { next[i] = was } }
+                        } else {
+                            let k = keys(r, fk)?;
+                            if !k.0.iter().any(Value::is_null) { if let Some(was) = index.insert(k, i as u32) { next[i] = was } }
+                        }
+                    }
+                    let mut look = |m: &[Value]| -> Res<()> {
+                        let hit = if lone { self.whole(&mk[0], &Env::of(m, Some(env)))?.and_then(|k| small.get(&k)) } else { index.get(&keys(m, mk)?) };
+                        let mut i = hit.copied().unwrap_or(END);
+                        while i != END { let f = &few[i as usize]; if flip { add(f, m)? } else { add(m, f)? } i = next[i as usize] }
+                        Ok(())
+                    };
+                    if flow { self.each(source, None, &[], env, &mut |r| look(r))? } else { for m in many { look(m)? } }
                 }
             }
             rows = out;

@@ -197,7 +197,7 @@ impl Interval {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum Value {
     Null, Bool(bool), Int(i64), Dbl(f64),
     /// a decimal: digits and scale; `Big` if the digits need more than 64 bits. See `num`, `as_num`
@@ -213,6 +213,18 @@ pub enum Value {
     Iv(Rc<Interval>),
 }
 use Value::*;
+impl Clone for Value {
+    #[inline]
+    fn clone(&self) -> Value {
+        match self {
+            Big(d) => Big(d.clone()),
+            Long(s) => Long(s.clone()),
+            Iv(i) => Iv(i.clone()),
+            // SAFETY: the other kinds own nothing, so their bytes are all there is to copy
+            _ => unsafe { std::ptr::read(self) },
+        }
+    }
+}
 
 /// Up to 14 bytes of text.
 #[derive(Clone, Copy)]
@@ -363,7 +375,9 @@ impl Value {
     pub fn dec(&self) -> Dec { match self { Int(i) => Dec::int(*i), v => v.as_num().unwrap_or(Dec::int(0)) } }
 
     /// Order between non-null values of the same type.
-    pub fn cmp(&self, o: &Value) -> Ordering {
+    #[inline]
+    pub fn cmp(&self, o: &Value) -> Ordering { if let (Int(a), Int(b)) = (self, o) { a.cmp(b) } else { self.compare(o) } }
+    fn compare(&self, o: &Value) -> Ordering {
         match (self, o) {
             (Bool(a), Bool(b)) => a.cmp(b),
             (Int(a), Int(b)) | (Time(a), Time(b)) | (Ts(a), Ts(b)) => a.cmp(b),
