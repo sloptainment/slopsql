@@ -16,7 +16,10 @@ type Go<'s> = &'s mut dyn FnMut(&mut Run) -> Res<bool>;
 type Map<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<crate::earley::Fx>>;
 
 /// Everything one statement needs while it runs.
-pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, partners: HashMap<usize, HashSet<usize>>, pub lay: Vec<(u64, u32)>, open: Vec<u32>, /** new numbers for a record: where, and their bytes */ pub poke: Vec<(usize, [u8; 8], usize)>, /** buffers */ pub lay2: Vec<(u64, u32)>, pub rec: Vec<u8>, pub out: Vec<u8>, pub spare: (Vec<Cell>, Vec<Cell>) }
+pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, /** what the statement says to do about conflicts */ pub or: Option<Conflict>, /** rows changed so far */ pub counted: i64, partners: HashMap<usize, HashSet<usize>>, /** buffers */ pub b: Scraps }
+/// Buffers that go from one statement to the next, for their memory.
+#[derive(Default)]
+pub struct Scraps { regs: Vec<Cell>, pub lay: Vec<(u64, u32)>, pub open: Vec<u32>, /** new numbers for a record: where, and their bytes */ pub poke: Vec<(usize, [u8; 8], usize)>, /** buffers */ pub lay2: Vec<(u64, u32)>, pub rec: Vec<u8>, pub out: Vec<u8>, pub spare: (Vec<Cell>, Vec<Cell>), pub keys: Vec<Cell> }
 struct Hash { /** the table it is from */ table: Option<(usize, u32)>, rows: Vec<Row>, index: HashMap<Vec<u8>, Vec<u32>> }
 
 pub fn sort_cmp(a: &Cell, b: &Cell, desc: bool, first: bool, c: Collation) -> Ordering {
@@ -25,10 +28,16 @@ pub fn sort_cmp(a: &Cell, b: &Cell, desc: bool, first: bool, c: Collation) -> Or
 fn holds(op: Op, o: Ordering) -> bool { match op { Op::Eq | Op::Is => o.is_eq(), Op::Ne | Op::IsNot => o.is_ne(), Op::Lt => o.is_lt(), Op::Le => o.is_le(), Op::Gt => o.is_gt(), _ => o.is_ge() } }
 fn logic(b: Option<bool>) -> Cell { b.map_or(Null, int) }
 /// The row id a value stands for, if it is one.
-pub fn as_rowid(c: &Cell) -> Option<i64> { match soften(c.clone(), Some(Aff::Numeric)) { Int(i) => Some(i), Real(f) => whole(f), _ => None } }
+pub fn as_rowid(c: &Cell) -> Option<i64> { match soften(c.clone(), Some(Aff::Numeric)) { Int(i) => Some(i), Real(f) => if f == 0.0 { Some(0) } else { whole(f) }, _ => None } }
 
 impl<'c> Run<'c> {
-    pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { Run { c, regs: vec![Null; regs], binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, partners: HashMap::new(), lay: vec![], open: vec![], poke: vec![], lay2: vec![], rec: vec![], out: vec![], spare: Default::default() } }
+    pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { let mut b = c.scraps.take().unwrap_or_default();
+        let mut r = std::mem::take(&mut b.regs);
+        r.resize(regs, Null);
+        Run { c, regs: r, b, binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, or: None, counted: 0, partners: HashMap::new() }
+    }
+    /// Leaves the buffers for the next statement.
+    pub fn done(mut self) { self.regs.clear(); self.b.regs = self.regs; self.c.scraps = Some(self.b) }
 
     // ---- expressions ----
 
@@ -491,7 +500,7 @@ impl<'c> Run<'c> {
     pub fn fetch(&mut self, l: &Level, slots: &[(usize, bool)], t: &Table, id: i64, with: &[Cell]) -> Res<Option<bool>> { self.fetch_from(l, slots, t, id, with, None) }
     /// The same, if its place may be known already.
     fn fetch_from(&mut self, l: &Level, slots: &[(usize, bool)], t: &Table, id: i64, with: &[Cell], from: Option<&(Rc<crate::sqlite::Node>, usize)>) -> Res<Option<bool>> {
-        let (mut lay, mut open) = (std::mem::take(&mut self.lay), std::mem::take(&mut self.open));
+        let (mut lay, mut open) = (std::mem::take(&mut self.b.lay), std::mem::take(&mut self.b.open));
         open.clear();
         let case = self.c.world.case;
         let most = l.quick.iter().map(|q| q.at + 1).max().unwrap_or(0).max(slots.len());
@@ -500,11 +509,11 @@ impl<'c> Run<'c> {
         let look = |d: &[u8]| { let n = layout(d, &mut lay[..most])?; let lay = &lay[..n]; if !l.quick.is_empty() && !Self::passes(l, with, case, d, lay, &mut open) { return Ok(None) } Self::unpack(&mut regs[b..], slots, d, lay); Ok(Some(n)) };
         let file = &mut self.c.dbs[t.db].file;
         let r = match from { Some((n, i)) => file.see(n, *i, look).map(Some), None => file.look_up(t.root, id, look) };
-        self.lay = lay;
-        let n = match r? { None => { self.open = open; return Ok(None) } Some(None) => { self.open = open; return Ok(Some(false)) } Some(Some(n)) => n };
+        self.b.lay = lay;
+        let n = match r? { None => { self.b.open = open; return Ok(None) } Some(None) => { self.b.open = open; return Ok(Some(false)) } Some(Some(n)) => n };
         self.complete(l, slots, t, n.min(slots.len()), id)?;
         let ok = open.is_empty() || self.settle_open(l, &open)?;
-        self.open = open;
+        self.b.open = open;
         Ok(Some(ok))
     }
     fn scan(&mut self, l: &Level, slots: &[(usize, bool)], t: &Rc<Table>, f: Go) -> Res<bool> { self.walk(l, slots, t, None, None, false, f) }
@@ -870,6 +879,10 @@ fn last(b: &[u8]) -> crate::sqlite::Res<Option<i64>> {
     columns(b, |_, t, d| { at = whole_number(t, d); true })?;
     Ok(at)
 }
+
+/// Is a query about rows with certain keys, and nothing is read whole?
+pub fn few(c: &Core_) -> bool { c.values.is_none() && !c.levels.is_empty() && c.levels.iter().all(|l| match &l.access { Access::Rowid(_) => true, Access::Index { eq, .. } => !eq.is_empty(), _ => false }) }
+impl Sel { pub fn short(&self) -> bool { matches!(&self.body, Body::Core(c) if few(c)) } }
 
 /// An integer written out, without an allocation.
 fn digits<'b>(c: &Cell, b: &'b mut [u8; 20]) -> Option<&'b [u8]> {

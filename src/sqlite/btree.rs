@@ -148,6 +148,22 @@ impl Node {
         self.live -= w;
         Ok(())
     }
+    /// Puts another cell in place of one of a leaf.
+    fn put(&mut self, i: usize, key: u64, a: &[u8], b: &[u8]) -> Res<()> {
+        let (r, n) = (self.raw(i)?, a.len() + b.len());
+        let mut p = r.start;
+        if r.end - p != n {
+            self.live = self.live + n.max(4) as u32 + 2 - self.weigh(&r);
+            if self.data.len() + n > self.data.capacity() { self.tidy() }
+            p = self.data.len();
+            self.data.resize(p + n, 0);
+            self.at[i] = p as u32;
+        }
+        self.data[p..p + a.len()].copy_from_slice(a);
+        self.data[p + a.len()..p + n].copy_from_slice(b);
+        if let Some(k) = self.keys.get_mut() { k[i] = key }
+        Ok(())
+    }
     /// A cell of another node goes to the end of this one.
     fn take(&mut self, n: &Node, i: usize, left: u32) -> Res<()> {
         let r = n.raw(i)?;
@@ -193,6 +209,15 @@ impl Node {
     }
     /// Is a record this long too long to stay in one piece?
     pub fn too_long(&self, n: usize) -> bool { n > self.room as usize - 35 }
+}
+
+/// Asks for the places that a binary search looks at first, all at once.
+#[inline(always)]
+fn warm(k: &[u64]) {
+    #[cfg(target_arch = "x86_64")]
+    if k.len() > 32 { for i in 1..8 { unsafe { std::arch::x86_64::_mm_prefetch(k.as_ptr().add(k.len() * i / 8).cast(), std::arch::x86_64::_MM_HINT_T0) } } }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = k;
 }
 
 impl File {
@@ -289,6 +314,7 @@ impl File {
         let (mut a, mut b, mut hit) = (0, n.len(), false);
         if !key.is_empty() && (n.keys.get().is_some() || n.asked.replace(n.asked.get().saturating_add(1)) > 1) {
             let (k, (h, top, sure)) = (n.keys(parts)?, marks(key, parts));
+            warm(k);
             a = k.partition_point(|x| *x < h);
             if k.get(a).is_none_or(|x| *x > top) { return Ok((a, false)) }
             if sure && !past { return Ok((a, true)) }
@@ -428,12 +454,27 @@ impl File {
             if n.live as usize + k + record.len() + 2 <= n.space(p) as usize { n.add(n.len(), 0, order(rowid), &head[..k], record); return Ok(()) }
         } }
         let (path, hit) = self.descend(root, rowid)?;
+        self.put_row(root, &path, hit, rowid, &head[..k], record)
+    }
+    /// Adds a row, unless there is one with this id.
+    pub fn insert_new(&mut self, root: u32, rowid: i64, record: &[u8]) -> Res<bool> {
+        if self.tail_of(root)?.is_some_and(|l| l < rowid) { return self.insert(root, rowid, record).map(|_| true) }
+        let (path, hit) = self.descend(root, rowid)?;
+        if hit { return Ok(false) }
+        let mut head = [0u8; 18];
+        let k = put_varint(record.len() as u64, &mut head);
+        let k = k + put_varint(rowid as u64, &mut head[k..]);
+        self.put_row(root, &path, false, rowid, &head[..k], record).map(|_| true)
+    }
+    fn put_row(&mut self, root: u32, path: &Path, hit: bool, rowid: i64, head: &[u8], record: &[u8]) -> Res<()> {
+        let small = record.len() <= self.room - 35;
+        let k = head.len();
         let (p, i) = path.last();
         if hit {
             let n = self.known(p)?;
             let r = n.raw(i)?;
             if !r.spills() && small && r.end - r.start == k + record.len() {
-                n.data[r.start..r.start + k].copy_from_slice(&head[..k]);
+                n.data[r.start..r.start + k].copy_from_slice(head);
                 n.data[r.start + k..r.end].copy_from_slice(record);
                 return Ok(());
             }
@@ -441,27 +482,58 @@ impl File {
             self.free_chain(c)?;
             self.known(p)?.remove(i)?;
         }
-        if small { self.known(p)?.add(i, 0, order(rowid), &head[..k], record) } else {
+        if small { self.known(p)?.add(i, 0, order(rowid), head, record) } else {
             let (l, next) = self.spill(true, record)?;
-            let cell = [&head[..k], &record[..l]].concat();
+            let cell = [head, &record[..l]].concat();
             self.known(p)?.add(i, 0, order(rowid), &cell, &next);
         }
         let n = self.node(p)?;
-        if n.live > n.space(p) { return self.settle(&path) }
+        if n.live > n.space(p) { return self.settle(path) }
         // is it the last leaf?
         if !hit && i + 1 == n.len() && path.v[..path.len - 1].iter().all(|(p, i)| self.node(*p).is_ok_and(|n| *i as usize == n.len())) { self.tail = Some((root, p)) }
         Ok(())
     }
-    pub fn delete(&mut self, root: u32, rowid: i64) -> Res<bool> {
+    /// Looks for a row and copies its record to `rec`. The place is good until the table is written to.
+    pub fn find(&mut self, root: u32, rowid: i64, rec: &mut Vec<u8>) -> Res<Option<Found>> {
+        rec.clear();
+        if self.count == 0 { return Ok(None) }
         let (path, hit) = self.descend(root, rowid)?;
-        if !hit { return Ok(false) }
+        if !hit { return Ok(None) }
         let (p, i) = path.last();
+        let n = self.node(p)?;
+        let r = n.raw(i)?;
+        let whole = !r.spills();
+        if whole { rec.extend_from_slice(&n.data[r.body..r.end]) } else { let n = n.clone(); rec.extend_from_slice(&self.payload_of(&n, i)?) }
+        Ok(Some(Found { root, rowid, path, whole }))
+    }
+    /// Writes over parts of a record that was found.
+    pub fn poke_at<'b>(&mut self, f: &Found, parts: impl Iterator<Item = (usize, &'b [u8])>, rec: &mut [u8]) -> Res<()> {
+        if !f.whole { for (at, b) in parts { rec[at..at + b.len()].copy_from_slice(b) } return self.put_at(f, rec) }
+        let (p, i) = f.path.last();
+        let n = self.edit(p)?;
+        for (at, b) in parts { n.poke(i, at, b)? }
+        Ok(())
+    }
+    /// Gives a row that was found another record.
+    pub fn put_at(&mut self, f: &Found, record: &[u8]) -> Res<()> {
+        let mut head = [0u8; 18];
+        let k = put_varint(record.len() as u64, &mut head);
+        let k = k + put_varint(f.rowid as u64, &mut head[k..]);
+        self.put_row(f.root, &f.path, true, f.rowid, &head[..k], record)
+    }
+    /// Removes a row that was found.
+    pub fn drop_at(&mut self, f: &Found) -> Res<()> {
+        let (p, i) = f.path.last();
         let n = self.known(p)?;
-        let c = n.chain(i)?;
+        let c = if f.whole { 0 } else { n.chain(i)? };
         n.remove(i)?;
         if c > 0 { self.free_chain(c)? }
-        self.thin(p, &path)?;
-        Ok(true)
+        self.thin(p, &f.path)
+    }
+    pub fn delete(&mut self, root: u32, rowid: i64) -> Res<bool> {
+        let (path, hit) = self.descend(root, rowid)?;
+        if hit { self.drop_at(&Found { root, rowid, path, whole: false })? }
+        Ok(hit)
     }
     /// After something was taken out of a leaf.
     fn thin(&mut self, p: u32, path: &Path) -> Res<()> { let n = self.node(p)?; if n.live < n.space(p) / 3 || n.len() == 0 { return self.settle(path) } Ok(()) }
@@ -529,6 +601,29 @@ impl File {
         let (mut path, mut p) = (Path::new(), root);
         loop { let n = self.node(p)?; path.push(p, n.len())?; if n.leaf { break } p = n.right }
         self.settle(&path)
+    }
+    /// Puts a key in place of another, often in the same place.
+    pub fn change_key(&mut self, root: u32, old: &[Cell], new: &[Cell], parts: &[Part]) -> Res<()> {
+        let (path, hit) = self.seek(root, old, parts)?;
+        let (p, i) = path.last();
+        let h = mark(new, parts);
+        let n = self.node(p)?;
+        if hit && n.leaf && i > 0 && n.keys.get().is_some_and(|k| i + 1 < k.len() && k[i - 1] < h && h < k[i + 1]) && !n.raw(i)?.spills() {
+            let mut rec = std::mem::take(&mut self.scratch);
+            rec.clear();
+            encode_into(new.iter(), self.old_records(), &mut rec);
+            if rec.len() <= local(rec.len() as u64, self.room, false) {
+                let mut head = [0u8; 9];
+                let k = put_varint(rec.len() as u64, &mut head);
+                self.known(p)?.put(i, h, &head[..k], &rec)?;
+                self.scratch = rec;
+                let n = self.node(p)?;
+                return if n.live > n.space(p) { self.settle(&path) } else { self.thin(p, &path) };
+            }
+        }
+        if hit { self.delete_key(root, old, parts)?; }
+        self.insert_key(root, new, parts)?;
+        Ok(())
     }
     pub fn delete_key(&mut self, root: u32, key: &[Cell], parts: &[Part]) -> Res<bool> {
         let (mut path, hit) = self.seek(root, key, parts)?;
@@ -668,6 +763,9 @@ impl File {
 }
 
 /// The way down a tree: pages, and places in them.
+/// A row that was looked for and found.
+pub struct Found { root: u32, rowid: i64, path: Path, /** is no part of it elsewhere? */ whole: bool }
+
 struct Path { v: [(u32, u32); 24], len: usize }
 impl Path {
     fn new() -> Path { Path { v: [(0, 0); 24], len: 0 } }

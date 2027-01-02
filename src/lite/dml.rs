@@ -24,7 +24,7 @@ pub struct ChangePlan { to: Target, or: Option<Conflict>, source: Core_, order: 
 struct Lean { /** for each place in the record: the column, if its old value is needed */ need: Vec<(usize, bool)>, /** for each place: the column, if it is set */ put: Vec<Option<usize>>, /** the columns set */ cols: Vec<usize>, /** is there anything that they must obey? */ rules: bool, /** the indexes that this may change */ touch: Vec<usize>, /** while the table is being read */ stream: bool, /** foreign keys have no part in it */ free: bool }
 struct Ret { out: Vec<X>, names: Vec<String> }
 impl InsertPlan { pub fn ret_names(&self) -> Vec<String> { self.ret.as_ref().map_or(vec![], |r| r.names.clone()) } pub fn db(&self) -> usize { self.to.t.db } }
-impl ChangePlan { pub fn ret_names(&self) -> Vec<String> { self.ret.as_ref().map_or(vec![], |r| r.names.clone()) } pub fn db(&self) -> usize { self.to.t.db } }
+impl ChangePlan { /** is it about a few rows by key? */ pub fn short(&self) -> bool { super::exec::few(&self.source) } pub fn ret_names(&self) -> Vec<String> { self.ret.as_ref().map_or(vec![], |r| r.names.clone()) } pub fn db(&self) -> usize { self.to.t.db } }
 
 fn constraint(code: i32, m: String, how: Conflict) -> Err { Fault { code, message: m, how: Some(how) }.into() }
 
@@ -368,7 +368,7 @@ impl Run<'_> {
         }
         self.c.loose |= !self.c.careful;
         let keep = if victims.is_empty() && mine.is_none() { None } else { Some(self.regs[to.old..to.old + t.cols.len() + 1].to_vec()) };
-        for v in &victims { if self.load(to, v)? { let fire = self.c.recursive; if !self.delete_row(to, v, fire)? { return Ok(Added::Skipped) } } }
+        for v in &victims { if self.load(to, v)? { let (fire, or) = (self.c.recursive, self.or.replace(Conflict::Replace)); let ok = self.delete_row(to, v, fire)?; self.or = or; if !ok { return Ok(Added::Skipped) } } }
         if let (Some(k), false) = (&keep, victims.is_empty()) { self.regs[to.old..to.old + t.cols.len() + 1].clone_from_slice(k) }
         // for an UPDATE, only the index entries that differ are touched
         let mut kept = vec![false; keys.len()];
@@ -393,7 +393,7 @@ impl Run<'_> {
     // ---- statements ----
 
     fn give(&mut self, ret: &Option<Ret>, sink: Sink) -> Res<()> { if let Some(r) = ret { let v = r.out.iter().map(|x| self.eval(x)).collect::<Res<Vec<_>>>()?; sink(self, &v)?; } Ok(()) }
-    fn count(&mut self, n: &mut i64) { *n += 1; self.c.world.total += 1 }
+    fn count(&mut self, n: &mut i64) { *n += 1; self.counted = *n }
     fn next_rowid(&mut self, t: &Table) -> Res<i64> {
         let last = self.c.dbs[t.db].file.last_rowid(t.root)?;
         if t.auto {
@@ -412,13 +412,15 @@ impl Run<'_> {
         Ok(r)
     }
     pub fn insert(&mut self, p: &InsertPlan, sink: Sink) -> Res<i64> {
-        let mut st = Adding { done: 0, given: vec![], early: !self.c.careful, keys: vec![] };
+        self.or = p.or;
+        let mut st = Adding { done: 0, given: vec![], early: !self.c.careful, keys: std::mem::take(&mut self.b.keys) };
         match &p.from {
             Some(s) if p.stream => self.select(s, &mut |run, r| run.insert_row(p, r, &mut st).map(|_| true))?,
             // all rows first: the source may read the table that is being changed
             Some(s) => { let mut rows: Vec<super::Row> = vec![]; self.select(s, &mut |_, r| { rows.push(r.into()); Ok(true) })?; for r in rows { self.insert_row(p, &r, &mut st)? } }
             None => self.insert_row(p, &[], &mut st)?,
         }
+        self.b.keys = st.keys;
         for g in st.given { sink(self, &g)?; }
         Ok(st.done)
     }
@@ -450,17 +452,21 @@ impl Run<'_> {
         if !self.check(to, p.or, None)? { return Ok(()) }
         if st.early { self.orphan(to)? }
         // nothing but the row id can stand in its way
-        if let (true, Int(i)) = (to.open && p.upserts.is_empty(), &id) { if !known || !self.c.dbs[t.db].file.has(t.root, *i)? {
-            self.c.loose |= st.early;
+        if let (true, Int(i)) = (to.open && p.upserts.is_empty(), &id) {
             let f = &mut self.c.dbs[t.db].file;
-            let mut rec = std::mem::take(&mut self.rec);
+            let mut rec = std::mem::take(&mut self.b.rec);
             rec.clear();
             encode_into(t.stored.iter().map(|c| if Some(*c) == t.alias { &Null } else { &self.regs[to.new + c] }), f.old_records(), &mut rec);
-            f.insert(t.root, *i, &rec)?;
-            self.rec = rec;
+            let new = f.insert_new(t.root, *i, &rec);
+            self.b.rec = rec;
+            self.c.loose |= st.early && new.is_err();
+            let new = new?;
+            if new {
+            self.c.loose |= st.early;
             for (ix, k) in t.indexes.iter().zip(&to.new_keys) { if self.keys_into(k, &mut st.keys)? { self.c.dbs[t.db].file.insert_key(ix.root, &st.keys, &ix.parts)?; } }
             return self.inserted(p, id, fires, st);
-        } }
+            }
+        }
         let mut hit = None;
         match self.store(to, p.or, None, &p.upserts, p.excluded, &mut hit)? {
             Added::Yes => {}
@@ -470,7 +476,10 @@ impl Run<'_> {
                 for i in 0..=n { self.regs[p.excluded + i] = self.regs[to.new + i].clone() }
                 if !self.load(to, &twin)? { return Ok(()) }
                 if let Some(f) = filter { if !self.holds(f)? { return Ok(()) } }
-                if !self.update_row(to, &twin, set, None, None)? { return Ok(()) }
+                let or = self.or.replace(Conflict::Abort);
+                let ok = self.update_row(to, &twin, set, None, None)?;
+                self.or = or;
+                if !ok { return Ok(()) }
                 self.count(&mut st.done);
                 if let Some(r) = &p.ret { st.given.push(r.out.iter().map(|x| self.eval(x)).collect::<Res<_>>()?) }
                 return Ok(());
@@ -497,12 +506,18 @@ impl Run<'_> {
     /// Changes or removes one row as `Lean` says. `None`: this row needs the long way.
     fn lean_row(&mut self, p: &ChangePlan, l: &Lean, id: i64) -> Res<Option<bool>> {
         let t = &*p.to.t;
-        let (mut rec, mut out) = (std::mem::take(&mut self.rec), std::mem::take(&mut self.out));
-        rec.clear();
-        let found = self.c.dbs[t.db].file.look_up(t.root, id, |d| { rec.extend_from_slice(d); Ok(()) })?;
-        let r = if found.is_none() { Ok(Some(Act::Keep)) } else { self.work_out(p, l, id, &rec, &mut out) };
-        let r = r.and_then(|r| Ok(Some(match r { None => return Ok(None), Some(Act::Keep) => false, Some(Act::Put) => { self.c.dbs[t.db].file.insert(t.root, id, &out)?; true } Some(Act::Poke) => { for (at, b, n) in &self.poke { rec[*at..at + n].copy_from_slice(&b[..*n]) } self.c.dbs[t.db].file.insert(t.root, id, &rec)?; true } Some(Act::Drop) => { self.c.dbs[t.db].file.delete(t.root, id)?; true } })));
-        (self.rec, self.out) = (rec, out);
+        let (mut rec, mut out) = (std::mem::take(&mut self.b.rec), std::mem::take(&mut self.b.out));
+        let Some(at) = self.c.dbs[t.db].file.find(t.root, id, &mut rec)? else { self.b.rec = rec; self.b.out = out; return Ok(Some(false)) };
+        let r = self.work_out(p, l, id, &rec, &mut out);
+        let file = &mut self.c.dbs[t.db].file;
+        let r = r.and_then(|r| Ok(Some(match r {
+            None => return Ok(None),
+            Some(Act::Keep) => false,
+            Some(Act::Put) => { file.put_at(&at, &out)?; true }
+            Some(Act::Poke) => { file.poke_at(&at, self.b.poke.iter().map(|(at, b, n)| (*at, &b[..*n])), &mut rec)?; true }
+            Some(Act::Drop) => { file.drop_at(&at)?; true }
+        })));
+        (self.b.rec, self.b.out) = (rec, out);
         r
     }
     /// What becomes of a row's record. A new one is left in `out`. The indexes are changed here.
@@ -511,39 +526,42 @@ impl Run<'_> {
         let to = &p.to;
         let t = &*to.t;
         let n = t.stored.len();
-        if self.lay2.len() < n { self.lay2.resize(n, (0, 0)) }
-        if crate::sqlite::layout(rec, &mut self.lay2[..n])? < n { return Ok(None) }
-        Self::unpack(&mut self.regs[to.old..], &l.need, rec, &self.lay2[..n]);
+        if self.b.lay2.len() < n { self.b.lay2.resize(n, (0, 0)) }
+        if crate::sqlite::layout(rec, &mut self.b.lay2[..n])? < n { return Ok(None) }
+        Self::unpack(&mut self.regs[to.old..], &l.need, rec, &self.b.lay2[..n]);
         for r in std::iter::once(t.cols.len()).chain(t.alias) { self.regs[to.old + r] = Int(id); self.regs[to.new + r] = Int(id) }
-        self.c.loose |= !self.c.careful;
         let Some(set) = &p.set else {
+            self.c.loose |= !self.c.careful;
             if l.touch.is_empty() { return Ok(Some(Act::Drop)) }
-            let mut a = std::mem::take(&mut self.spare.0);
+            let mut a = std::mem::take(&mut self.b.spare.0);
             for i in &l.touch { if self.keys_into(&to.old_keys[*i], &mut a)? { let ix = &t.indexes[*i]; self.c.dbs[t.db].file.delete_key(ix.root, &a, &ix.parts)?; } }
-            self.spare.0 = a;
+            self.b.spare.0 = a;
             return Ok(Some(Act::Drop));
         };
         for (c, _) in &l.need { if *c != usize::MAX { self.regs[to.new + c] = self.regs[to.old + c].clone() } }
         for (c, x) in set { let v = self.eval(x)?; self.regs[to.new + c] = apply(v, t.cols[*c].aff) }
         if l.rules && !self.check(to, p.or, Some(&l.cols))? { return Ok(Some(Act::Keep)) }
+        // from here on nothing but a broken file can stop it
+        self.c.loose |= !self.c.careful;
         if !l.touch.is_empty() {
-            let (mut a, mut b) = std::mem::take(&mut self.spare);
+            let (mut a, mut b) = std::mem::take(&mut self.b.spare);
             for i in &l.touch {
                 let (x, y) = (self.keys_into(&to.old_keys[*i], &mut a)?, self.keys_into(&to.new_keys[*i], &mut b)?);
                 if x == y && a == b { continue }
                 let (ix, f) = (&t.indexes[*i], &mut self.c.dbs[t.db].file);
+                if x && y { f.change_key(ix.root, &a, &b, &ix.parts)?; continue }
                 if x { f.delete_key(ix.root, &a, &ix.parts)?; }
                 if y { f.insert_key(ix.root, &b, &ix.parts)?; }
             }
-            self.spare = (a, b);
+            self.b.spare = (a, b);
         }
         let (regs, old) = (&self.regs, self.c.dbs[t.db].file.old_records());
         // mostly the new values fit where the old ones are
-        self.poke.clear();
-        for (at, c) in l.put.iter().enumerate().filter_map(|(i, c)| c.map(|c| (self.lay2[i], c))) { match crate::sqlite::same_room(&regs[to.new + c], at.0, old) { Some((b, n)) => self.poke.push((at.1 as usize, b, n)), None => { self.poke.clear(); break } } }
-        if !self.poke.is_empty() { self.wrote(t); return Ok(Some(Act::Poke)) }
+        self.b.poke.clear();
+        for (at, c) in l.put.iter().enumerate().filter_map(|(i, c)| c.map(|c| (self.b.lay2[i], c))) { match crate::sqlite::same_room(&regs[to.new + c], at.0, old) { Some((b, n)) => self.b.poke.push((at.1 as usize, b, n)), None => { self.b.poke.clear(); break } } }
+        if !self.b.poke.is_empty() { self.wrote(t); return Ok(Some(Act::Poke)) }
         out.clear();
-        crate::sqlite::patch(rec, &self.lay2[..n], |i| l.put[i].map(|c| &regs[to.new + c]), old, out);
+        crate::sqlite::patch(rec, &self.b.lay2[..n], |i| l.put[i].map(|c| &regs[to.new + c]), old, out);
         self.wrote(t);
         Ok(Some(Act::Put))
     }
@@ -595,7 +613,7 @@ impl Run<'_> {
                 match act {
                     Some(Act::Keep) => continue,
                     Some(Act::Drop) => gone.push(i),
-                    Some(Act::Poke) => { let d = match &mut new { Some(d) => d, d => d.insert(n.draft()?) }; for (at, b, k) in &self.poke { d.poke(i, *at, &b[..*k])? } }
+                    Some(Act::Poke) => { let d = match &mut new { Some(d) => d, d => d.insert(n.draft()?) }; for (at, b, k) in &self.b.poke { d.poke(i, *at, &b[..*k])? } }
                     Some(Act::Put) if !n.too_long(out.len()) => match &mut new { Some(d) => d, d => d.insert(n.draft()?) }.swap(i, &out)?,
                     Some(Act::Put) => long.push((id, out.clone())),
                     None => long.push((id, vec![])),
@@ -622,7 +640,7 @@ impl Run<'_> {
         }
         Ok(())
     }
-    fn count_many(&mut self, n: &mut i64, by: i64) { *n += by; self.c.world.total += by }
+    fn count_many(&mut self, n: &mut i64, by: i64) { *n += by; self.counted = *n }
     fn bump(&mut self, t: &Table, i: i64) -> Res<()> {
         let Some(s) = self.c.dbs[t.db].schema.tables.get("sqlite_sequence").cloned() else { return Ok(()) };
         let old = self.sequence(t)?;
@@ -662,6 +680,7 @@ impl Run<'_> {
         Ok(true)
     }
     pub fn change(&mut self, p: &ChangePlan, sink: Sink) -> Res<i64> {
+        self.or = p.or;
         let to = &p.to;
         let t = to.t.clone();
         // which rows, and for some statements with what
@@ -674,14 +693,16 @@ impl Run<'_> {
             let f = &mut self.c.dbs[t.db].file;
             f.clear(t.root)?;
             for ix in &t.indexes { f.clear(ix.root)? }
-            self.c.world.total += n;
             return Ok(n);
         }
         let sel = Sel { names: vec![String::new(); c.out.len()], meta: vec![], body: Body::Values(vec![]), order: vec![], limit: None, offset: None };
         let _ = sel;
         if let Some(l) = p.lean.as_ref().filter(|l| l.free || !self.c.foreign_keys) {
             let mut done = 0;
-            if l.stream && !matches!(p.source.levels[0].access, Access::Rowid(_)) && !self.c.world.case { self.sweep(p, l, &mut done)? } else if l.stream { self.plain_core(&p.source, &mut |run, r| { run.lean_one(p, l, to_int(&r[0]), &mut done)?; Ok(true) })?; } else { self.gather(p, &mut rows)?; for r in &rows { self.lean_one(p, l, to_int(&r[0]), &mut done)? } }
+            if l.stream && !matches!(p.source.levels[0].access, Access::Rowid(_)) && !self.c.world.case { self.sweep(p, l, &mut done)? } else if let (true, Access::Rowid(x), true) = (l.stream, &p.source.levels[0].access, { let l = &p.source.levels[0]; p.source.pre.is_empty() && l.on.is_empty() && l.tests.is_empty() && l.quick.is_empty() }) {
+                let v = self.eval(x)?;
+                if let Some(id) = super::exec::as_rowid(&v) { self.lean_one(p, l, id, &mut done)? }
+            } else if l.stream { self.plain_core(&p.source, &mut |run, r| { run.lean_one(p, l, to_int(&r[0]), &mut done)?; Ok(true) })?; } else { self.gather(p, &mut rows)?; for r in &rows { self.lean_one(p, l, to_int(&r[0]), &mut done)? } }
             return Ok(done);
         }
         self.gather(p, &mut rows)?;
@@ -721,12 +742,12 @@ impl Run<'_> {
         if !t.triggers.iter().any(|g| wants(g)) { return Ok(true) }
         let n = t.cols.len() + 1;
         for g in t.triggers.iter().rev().filter(|g| wants(g)).cloned().collect::<Vec<_>>() {
-            let key = (Rc::as_ptr(&g) as usize, event);
+            let key = (Rc::as_ptr(&g) as usize, event, self.or.map_or(0, |o| o as u8 + 1));
             // a trigger does not set itself off again unless that was asked for
             if !self.c.recursive && self.c.firing.contains(&key.0) { continue }
             if self.c.depth >= 1000 { return fail("too many levels of trigger recursion") }
             let progs = match self.c.programs.get(&key) { Some(p) => p.clone(), None => {
-                let p = Rc::new(self.c.trigger(&g, t)?);
+                let p = Rc::new(self.c.trigger(&g, t, self.or)?);
                 self.c.programs.insert(key, p.clone());
                 p
             } };
@@ -812,17 +833,22 @@ impl Run<'_> {
 
 impl Conn {
     /// WHEN and the statements of a trigger, which see OLD and NEW as sources further out.
-    pub(super) fn trigger(&mut self, g: &Trigger, t: &Rc<Table>) -> Res<Vec<Prog>> {
+    pub(super) fn trigger(&mut self, g: &Trigger, t: &Rc<Table>, or: Option<Conflict>) -> Res<Vec<Prog>> {
         let n = t.cols.len() + 1;
         let old = (g.event != Event::Insert).then(|| table_src(t, 0, "old".into(), None));
         let new = (g.event != Event::Delete).then(|| table_src(t, n, "new".into(), None));
         let s = Scope { srcs: old.into_iter().chain(new).collect(), ..Scope::default() };
         let yes = Expr { k: Ex::Lit(Int(1)), at: (0, 0) };
         let when = Stmt::Select(Rc::new(Select { first: Core::Values(vec![vec![g.when.clone().unwrap_or(yes)]]), ..Select::default() }));
-        std::iter::once(&when).chain(&g.body).map(|b| self.compile(b, "", Some(&s), 2 * n, true, Some(t.db))).collect()
+        // what to do about conflicts in the statement that set it off goes for those in the trigger, whatever they say
+        let body = g.body.iter().cloned().map(|mut b| { if or.is_some() { match &mut b { Stmt::Insert(i) => i.or = or, Stmt::Update(u) => u.or = or, _ => {} } } b });
+        std::iter::once(when).chain(body).map(|b| self.compile(&b, "", Some(&s), 2 * n, true, Some(t.db))).collect()
     }
     /// Does a write to this table stop at once if it stops, and do nothing but change the row?
-    fn plain(&self, t: &Table, or: Option<Conflict>) -> bool { t.triggers.is_empty() && t.view.is_none() && !t.auto && or != Some(Conflict::Replace) && (or.is_some() || t.pk_conflict != Conflict::Replace && t.indexes.iter().chain(&t.clustered).all(|i| i.unique != Some(Conflict::Replace)) && t.cols.iter().all(|c| c.not_null != Some(Conflict::Replace))) }
+    fn plain(&self, t: &Table, or: Option<Conflict>) -> bool {
+        // an expression in an index may turn out to have no value
+        if t.indexes.iter().any(|i| i.filter.is_some() || i.cols.iter().any(|(k, _)| matches!(k, Key::Expr(_)))) { return false }
+        t.triggers.is_empty() && t.view.is_none() && !t.auto && or != Some(Conflict::Replace) && (or.is_some() || t.pk_conflict != Conflict::Replace && t.indexes.iter().chain(&t.clustered).all(|i| i.unique != Some(Conflict::Replace)) && t.cols.iter().all(|c| c.not_null != Some(Conflict::Replace))) }
     /// Could it fail with something written?
     pub(super) fn insert_careful(&self, p: &InsertPlan) -> bool {
         let t = &p.to.t;

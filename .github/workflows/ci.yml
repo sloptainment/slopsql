@@ -31,3 +31,5 @@ jobs:
           ./target/release/interop crash 200
           ./target/release/interop share 100
           ./target/release/interop damage 2000
+          ./target/release/shapes 1500 3
+          ./target/release/duel 300 1 file

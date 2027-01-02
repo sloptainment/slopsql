@@ -144,12 +144,12 @@ impl Conn {
     }
     pub(super) fn pragma(&mut self, db: Option<String>, n: &str, v: Option<String>) -> Res<Outcome> {
         let on = |v: &str| match &v.to_ascii_lowercase()[..] { "on" | "yes" | "true" | "full" | "extra" => true, v => v.parse::<i64>().is_ok_and(|i| i != 0) };
-        let one = |c: Cell| Ok(Outcome { names: vec![n.to_string()], rows: vec![Row::from([c])], is_query: true });
+        let one = |c: Cell| Ok(Outcome { names: [n.to_string()].into(), rows: vec![Row::from([c])], is_query: true });
         let none = || Ok(Outcome::default());
         let full = format!("pragma_{n}");
         if let Some(t) = TABLES.iter().find(|t| t.0 == full) {
             let names = t.1.iter().filter(|c| !c.1).map(|c| c.0.to_string()).collect::<Vec<_>>();
-            return self.turn(|c| { let mut rows = c.facts(n, db.as_deref(), v.as_deref())?; for r in &mut rows { r.truncate(names.len()) } Ok(Outcome { names, rows: rows.into_iter().map(Row::from).collect(), is_query: true }) });
+            return self.turn(|c| { let mut rows = c.facts(n, db.as_deref(), v.as_deref())?; for r in &mut rows { r.truncate(names.len()) } Ok(Outcome { names: names.into(), rows: rows.into_iter().map(Row::from).collect(), is_query: true }) });
         }
         let i = db.as_ref().map_or(Ok(0), |d| self.db(d))?;
         match n {
@@ -166,7 +166,7 @@ impl Conn {
             "ignore_check_constraints" => { if let Some(v) = v { self.no_check = on(&v); return none() } one(int(self.no_check)) }
             "query_only" => { if let Some(v) = v { self.read_only = on(&v); return none() } one(int(self.read_only)) }
             "case_sensitive_like" => { if let Some(v) = v { self.world.case = on(&v) } none() }
-            "busy_timeout" => { if let Some(v) = v { self.set_patience(std::time::Duration::from_millis(to_int(&text(&v)).max(0) as u64)) } Ok(Outcome { names: vec!["timeout".into()], rows: vec![Row::from([Int(self.dbs[0].file.patience.as_millis() as i64)])], is_query: true }) }
+            "busy_timeout" => { if let Some(v) = v { self.set_patience(std::time::Duration::from_millis(to_int(&text(&v)).max(0) as u64)) } Ok(Outcome { names: ["timeout".into()].into(), rows: vec![Row::from([Int(self.dbs[0].file.patience.as_millis() as i64)])], is_query: true }) }
             "encoding" => { if v.is_some() { return none() } one(text("UTF-8")) }
             "page_size" => { if let Some(v) = v { self.dbs[i].file.set_page_size(to_int(&text(&v)).max(0) as usize); return none() } self.turn(|c| one(Int(c.dbs[i].file.page_size() as i64))) }
             "page_count" => self.turn(|c| one(Int(c.dbs[i].file.page_count() as i64))),
@@ -179,7 +179,7 @@ impl Conn {
                 one(text(if self.dbs[i].file.in_memory() { "memory" } else if wal { "wal" } else { "delete" }))
             }
             "synchronous" => { if v.is_some() { return none() } one(Int(2)) }
-            "wal_checkpoint" => Ok(Outcome { names: ["busy", "log", "checkpointed"].map(String::from).to_vec(), rows: vec![Row::from([Int(0), Int(-1), Int(-1)])], is_query: true }),
+            "wal_checkpoint" => Ok(Outcome { names: ["busy", "log", "checkpointed"].map(String::from).into(), rows: vec![Row::from([Int(0), Int(-1), Int(-1)])], is_query: true }),
             "optimize" | "shrink_memory" | "incremental_vacuum" | "analysis_limit" => none(),
             "max_page_count" => one(Int(4294967294)),
             // settings that change nothing here, but are remembered
@@ -194,7 +194,7 @@ impl Conn {
         }
     }
     /// Does a trigger still compile?
-    pub(super) fn trigger_ok(&mut self, g: &super::Trigger, t: &Rc<Table>) -> Res<()> { self.trigger(g, t).map(|_| ()) }
+    pub(super) fn trigger_ok(&mut self, g: &super::Trigger, t: &Rc<Table>) -> Res<()> { self.trigger(g, t, None).map(|_| ()) }
 }
 trait Pipe: Sized { fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T { f(self) } }
 impl Pipe for Cell {}

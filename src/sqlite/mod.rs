@@ -10,7 +10,7 @@ mod btree;
 mod lock;
 mod pager;
 mod record;
-pub use btree::{Cursor, Node};
+pub use btree::{Cursor, Found, Node};
 pub use pager::File;
 pub use record::{From as Piece, body, columns, compare, compare_keys, compare_start, compose, decode, encode, encode_into, exact, hint, layout, record_mark, patch, same_room, value, whole_number, Cell, Collation, Part};
 

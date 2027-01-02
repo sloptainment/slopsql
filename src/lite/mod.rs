@@ -11,6 +11,7 @@ pub mod parse;
 mod plan;
 mod pragma;
 mod schema;
+mod shape;
 pub mod value;
 
 use crate::sqlite::{self, Cell, File};
@@ -45,10 +46,13 @@ pub fn without_rowid(sql: &str) -> bool { matches!(parse::statement(sql, 0), Ok(
 struct Db { name: String, file: File, schema: Rc<Schema>, /** the cookie and the file's epoch that `schema` is for */ seen: Option<(u32, u64)> }
 /// What a statement did.
 #[derive(Debug, Default)]
-pub struct Outcome { pub names: Vec<String>, pub rows: Vec<Row>, /** does it return rows, even if none? */ pub is_query: bool }
+pub struct Outcome { pub names: Rc<[String]>, pub rows: Vec<Row>, /** does it return rows, even if none? */ pub is_query: bool }
+
+/// A statement that is ready to run.
+pub struct Statement { sql: Rc<str>, prog: Option<Rc<Prog>> }
 
 enum Kind { Select(Sel), Insert(Box<dml::InsertPlan>), Change(Box<dml::ChangePlan>) }
-struct Prog { /** does it look at the schema table? */ schema: bool, /** could it fail halfway, with something written? */ careful: bool, kind: Kind, regs: usize, plans: Vec<Rc<CtePlan>>, names: Vec<String>, writes: Option<usize>, gen: u64 }
+struct Prog { /** does it look at the schema table? */ schema: bool, /** could it fail halfway, with something written? */ careful: bool, kind: Kind, regs: usize, plans: Vec<Rc<CtePlan>>, names: Rc<[String]>, writes: Option<usize>, gen: u64 }
 
 /// A savepoint: its name, how many marks each database had if it was being written, how much was put off, and whether it began the transaction.
 struct Save { name: String, marks: Vec<Option<usize>>, later: usize, began: bool }
@@ -64,7 +68,7 @@ pub struct Conn {
     due: Vec<dml::Due>, later: Vec<dml::Due>,
     pub foreign_keys: bool, recursive: bool, defer: bool, read_only: bool, no_check: bool,
     cache: HashMap<Rc<str>, Rc<Prog>>, /** changes with any schema */ gen: u64,
-    programs: HashMap<(usize, u8), Rc<Vec<Prog>>>, depth: usize, /** triggers that are running */ firing: Vec<usize>, settings: HashMap<String, String>,
+    programs: HashMap<(usize, u8, u8), Rc<Vec<Prog>>>, depth: usize, /** triggers that are running */ firing: Vec<usize>, scraps: Option<exec::Scraps>, shapes: shape::Shapes, /** is there an index on some rows only? then plans depend on values */ partial: bool, settings: HashMap<String, String>,
 }
 
 impl Conn {
@@ -73,7 +77,7 @@ impl Conn {
     fn with(main: File) -> Conn {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         let db = |name: &str, file| Db { name: name.into(), file, schema: Rc::default(), seen: None };
-        Conn { dbs: vec![db("main", main), db("temp", File::memory())], world: func::World { changes: 0, total: 0, last: 0, now: 0, seed: t | 1, case: false }, tx: false, saves: vec![], careful: true, marked: vec![], loose: false, due: vec![], later: vec![], foreign_keys: false, recursive: false, defer: false, read_only: false, no_check: false, cache: HashMap::new(), gen: 0, programs: HashMap::new(), depth: 0, firing: vec![], settings: HashMap::new() }
+        Conn { dbs: vec![db("main", main), db("temp", File::memory())], world: func::World { changes: 0, total: 0, last: 0, now: 0, seed: t | 1, case: false }, tx: false, saves: vec![], careful: true, marked: vec![], loose: false, due: vec![], later: vec![], foreign_keys: false, recursive: false, defer: false, read_only: false, no_check: false, cache: HashMap::new(), gen: 0, programs: HashMap::new(), depth: 0, firing: vec![], scraps: None, shapes: shape::Shapes::default(), partial: false, settings: HashMap::new() }
     }
     pub fn changes(&self) -> i64 { self.world.changes }
     pub fn total_changes(&self) -> i64 { self.world.total }
@@ -90,6 +94,26 @@ impl Conn {
     }
     /// Runs one statement with values for its parameters.
     pub fn query(&mut self, sql: &str, binds: &[Cell]) -> Res<Outcome> { self.step(sql, 0, binds).1.unwrap_or_else(|| Ok(Outcome::default())) }
+    /// Gets a statement ready to run many times.
+    pub fn prepare(&mut self, sql: &str) -> Res<Statement> {
+        let s = parse::statement(sql, 0).map_err(|e| -> Err { Fault { code: 1, message: e.message, how: None }.into() })?;
+        let prog = match &s.stmt { Some(s @ (Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_))) => Some(Rc::new(self.turn(|c| c.compile(s, sql, None, 0, false, None))?)), _ => None };
+        Ok(Statement { sql: sql.into(), prog })
+    }
+    /// Runs a prepared statement with values for its parameters.
+    pub fn run_prepared(&mut self, s: &mut Statement, binds: &[Cell]) -> Res<Outcome> {
+        let Some(p) = s.prog.clone() else { return self.query(&s.sql, binds) };
+        self.turn(|c| {
+            if p.gen == c.gen { c.ready(&p)?; if p.gen == c.gen { return c.run(&p, binds) } }
+            // the schema is another one now
+            let parse::Parsed { stmt: Some(x), .. } = parse::statement(&s.sql, 0).map_err(|e| -> Err { Fault { code: 1, message: e.message, how: None }.into() })? else { return fail("the statement is gone") };
+            let p = Rc::new(c.compile(&x, &s.sql, None, 0, false, None)?);
+            c.ready(&p)?;
+            if p.gen != c.gen { return c.data(&x, &s.sql, &s.sql, binds) }
+            s.prog = Some(p.clone());
+            c.run(&p, binds)
+        })
+    }
     /// Runs the statement at `at`. Returns where it ends, and `None` if there was none left.
     pub fn step(&mut self, sql: &str, at: usize, binds: &[Cell]) -> (usize, Option<Res<Outcome>>) {
         if at == 0 {
@@ -100,6 +124,7 @@ impl Conn {
                     c.fresh(sql, sql, 0, binds).1.unwrap_or_else(|| fail("the statement is gone"))
                 })))
             }
+            if binds.is_empty() { if let Some(r) = self.shared(sql) { return (sql.len(), Some(r)) } }
         }
         match parse::statement(sql, at) {
             Err(e) => (sql.len(), Some(fail(e.message))),
@@ -149,7 +174,7 @@ impl Conn {
         self.world.now = 0;
         self.careful = true;
         let later = self.later.len();
-        let r = self.refresh().and_then(|_| f(self)).and_then(|x| { if !self.due.is_empty() { self.settle_due()? } Ok(x) });
+        let r = self.refresh().and_then(|_| f(self)).and_then(|x| { if !self.due.is_empty() { if let Err(e) = self.settle_due() { self.world.total -= self.world.changes; return Err(e) } } Ok(x) });
         match r {
             Ok(x) => { for d in std::mem::take(&mut self.marked) { self.dbs[d].file.unmark() } self.loose = false; if !self.tx { self.commit()? } Ok(x) }
             Err(e) => {
@@ -187,6 +212,7 @@ impl Conn {
         d.schema = Rc::new(load(&e, i, d.file.old_records())?);
         d.seen = Some((d.file.cookie(), d.file.epoch));
         self.gen += 1;
+        self.partial = self.dbs.iter().any(|d| d.schema.tables.values().any(|t| t.indexes.iter().any(|i| i.filter.is_some())));
         self.programs.clear();
         if self.cache.len() > 500 { self.cache.clear() }
         Ok(())
@@ -236,11 +262,11 @@ impl Conn {
         };
         let careful = match &kind { Kind::Select(_) => false, Kind::Insert(i) => p.c.insert_careful(i), Kind::Change(c) => p.c.change_careful(c) };
         let schema = p.looked_at.iter().any(|t| t.1 == 1);
-        Ok(Prog { schema, careful, kind, regs: p.regs, plans: std::mem::take(&mut p.cte_log), names, writes, gen })
+        Ok(Prog { schema, careful, kind, regs: p.regs, plans: std::mem::take(&mut p.cte_log), names: names.into(), writes, gen })
     }
     fn data(&mut self, s: &Stmt, sql: &str, text: &str, binds: &[Cell]) -> Res<Outcome> {
         let p = Rc::new(self.compile(s, sql, None, 0, false, None)?);
-        if text.len() == sql.len() && sql.len() < 10_000 { self.cache.insert(sql.into(), p.clone()); }
+        if text.len() == sql.len() && sql.len() < 10_000 { if self.cache.len() > 1000 { self.cache.clear() } self.cache.insert(sql.into(), p.clone()); }
         self.ready(&p)?;
         // another connection may have changed the schema just before this one could write
         if p.gen != self.gen { let p = self.compile(s, sql, None, 0, false, None)?; return self.run(&p, binds) }
@@ -258,7 +284,15 @@ impl Conn {
         let mut run = Run::new(self, p.regs, binds, p.plans.clone());
         run.changing = !matches!(p.kind, Kind::Select(_));
         for (r, v) in run.regs.iter_mut().zip(frame) { *r = v }
-        match &p.kind { Kind::Select(s) => { run.select(s, sink)?; Ok(0) } Kind::Insert(i) => run.insert(i, sink), Kind::Change(c) => run.change(c, sink) }
+        let n = match &p.kind { Kind::Select(s) => run.select(s, sink).map(|_| 0), Kind::Insert(i) => run.insert(i, sink), Kind::Change(c) => run.change(c, sink) };
+        let n = match n { Ok(n) => n, Err(e) => {
+            // OR FAIL keeps what was done before
+            if e.how == Some(Conflict::Fail) && run.c.depth == 0 { let n = run.counted; run.c.world.total += n; run.c.world.changes = n }
+            return Err(e)
+        } };
+        run.c.world.total += n;
+        run.done();
+        Ok(n)
     }
     /// A query of slopsql's own, such as looking for the parent of a row.
     fn inner(&mut self, sql: &str, db: usize, binds: &[Cell]) -> Res<Vec<Row>> {

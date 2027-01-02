@@ -5,18 +5,23 @@ use crate::sqlite::Cell;
 #[derive(Clone, Debug, PartialEq)]
 pub enum J { Null, Bool(bool), /** as written */ Num(String), Str(String), Arr(Vec<J>), Obj(Vec<(String, J)>) }
 
-pub fn parse(s: &str) -> Option<J> {
-    let mut p = P { b: s.as_bytes(), s, i: 0 };
-    let v = p.value(0)?;
-    p.space();
-    (p.i == s.len()).then_some(v)
+pub fn parse(s: &str) -> Option<J> { read(s).ok().map(|x| x.0) }
+/// Reads JSON, with JSON5's additions; says whether it had any of those, or else where it went wrong.
+fn read(s: &str) -> Result<(J, bool), usize> {
+    let mut p = P { b: s.as_bytes(), s, i: 0, five: false, bad: None };
+    match p.value(0) {
+        Some(v) => { p.space(); if p.i == s.len() { Ok((v, p.five)) } else { Err(p.i) } }
+        None => Err(if s.trim_start().is_empty() { 0 } else { p.bad.unwrap_or(p.i) }),
+    }
 }
-struct P<'a> { b: &'a [u8], s: &'a str, i: usize }
+struct P<'a> { b: &'a [u8], s: &'a str, i: usize, /** was there something that only JSON5 has? */ five: bool, bad: Option<usize> }
 impl P<'_> {
     /// Space, and JSON5's comments.
     fn space(&mut self) {
         loop {
-            while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r' | 11 | 12)) { self.i += 1 }
+            while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r' | 11 | 12)) { self.five |= matches!(self.b[self.i], 11 | 12); self.i += 1 }
+            if !matches!(self.b.get(self.i), Some(b'/')) { return }
+            self.five = true;
             if self.s[self.i..].starts_with("/*") { let Some(e) = self.s[self.i + 2..].find("*/") else { return }; self.i += e + 4 } else if self.s[self.i..].starts_with("//") { self.i += self.s[self.i..].find('\n').unwrap_or(self.b.len() - self.i) } else { return }
         }
     }
@@ -29,60 +34,71 @@ impl P<'_> {
                 self.i += 1;
                 let mut v = vec![];
                 loop {
-                    if self.eat(b'}') { return Some(J::Obj(v)) }
-                    let k = if matches!(self.b.get(self.i), Some(b'"' | b'\'')) { self.string()? } else { self.word()? };
+                    if self.eat(b'}') { self.five |= !v.is_empty(); return Some(J::Obj(v)) }
+                    let k = if matches!(self.b.get(self.i), Some(b'"' | b'\'')) { self.string()? } else { self.five = true; self.word()? };
                     if !self.eat(b':') { return None }
                     v.push((k, self.value(depth + 1)?));
                     if !self.eat(b',') { return self.eat(b'}').then_some(J::Obj(v)) }
                 }
             }
-            b'[' => { self.i += 1; let mut v = vec![]; loop { if self.eat(b']') { return Some(J::Arr(v)) } v.push(self.value(depth + 1)?); if !self.eat(b',') { return self.eat(b']').then_some(J::Arr(v)) } } }
+            b'[' => { self.i += 1; let mut v = vec![]; loop { if self.eat(b']') { self.five |= !v.is_empty(); return Some(J::Arr(v)) } v.push(self.value(depth + 1)?); if !self.eat(b',') { return self.eat(b']').then_some(J::Arr(v)) } } }
             b'"' | b'\'' => self.string().map(J::Str),
             b'-' | b'+' | b'0'..=b'9' | b'.' => self.number(),
-            _ => Some(match &self.word()?[..] { "true" => J::Bool(true), "false" => J::Bool(false), "null" | "NaN" => J::Null, "Infinity" => J::Num("9e999".into()), _ => return None }),
+            _ => {
+                let a = self.i;
+                let w = self.word()?;
+                Some(match &w[..] { "true" => J::Bool(true), "false" => J::Bool(false), "null" => J::Null, _ => {
+                    self.five = true;
+                    match &w.to_ascii_lowercase()[..] { "nan" | "qnan" | "snan" => J::Null, "infinity" | "inf" => J::Num("9e999".into()), _ => { self.bad = Some(a); return None } }
+                } })
+            }
         }
     }
     fn word(&mut self) -> Option<String> { let a = self.i; while self.s[self.i..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$') { self.i += self.s[self.i..].chars().next()?.len_utf8() } (self.i > a && !self.b[a].is_ascii_digit()).then(|| self.s[a..self.i].into()) }
     fn number(&mut self) -> Option<J> {
         let a = self.i;
         let neg = self.b[a] == b'-';
-        if matches!(self.b[a], b'-' | b'+') { self.i += 1 }
+        if matches!(self.b[a], b'-' | b'+') { self.i += 1; self.five |= !neg }
         let sign = if neg { "-" } else { "" };
-        if self.s[self.i..].starts_with("Infinity") { self.i += 8; return Some(J::Num(format!("{sign}9e999"))) }
-        if matches!(self.s.get(self.i..self.i + 2), Some("0x" | "0X")) { let b = self.i + 2; self.i = b; while self.b.get(self.i).is_some_and(u8::is_ascii_hexdigit) { self.i += 1 } return i64::from_str_radix(&self.s[b..self.i], 16).ok().map(|n| J::Num(format!("{sign}{n}"))) }
+        for w in ["infinity", "inf"] { if self.b[self.i..].get(..w.len()).is_some_and(|b| b.eq_ignore_ascii_case(w.as_bytes())) { self.i += w.len(); self.five = true; return Some(J::Num(format!("{sign}9e999"))) } }
+        if matches!(self.s.get(self.i..self.i + 2), Some("0x" | "0X")) { self.five = true; let b = self.i + 2; self.i = b; while self.b.get(self.i).is_some_and(u8::is_ascii_hexdigit) { self.i += 1 } return i64::from_str_radix(&self.s[b..self.i], 16).ok().map(|n| J::Num(format!("{sign}{n}"))) }
         let digits = |p: &mut Self| { let a = p.i; while p.b.get(p.i).is_some_and(u8::is_ascii_digit) { p.i += 1 } p.i - a };
         let b = self.i;
         let n = digits(self);
-        if n > 1 && self.b[b] == b'0' { return None }
+        if n > 1 && self.b[b] == b'0' { self.bad = Some(b + 1); return None }
         let mut t = format!("{sign}{}", if n == 0 { "0" } else { &self.s[b..self.i] });
         let mut m = 0;
         if self.b.get(self.i) == Some(&b'.') { self.i += 1; let c = self.i; m = digits(self); t += "."; t += if m == 0 { "0" } else { &self.s[c..self.i] } }
-        if n + m == 0 { return None }
-        if matches!(self.b.get(self.i), Some(b'e' | b'E')) { let c = self.i; self.i += 1; if matches!(self.b.get(self.i), Some(b'-' | b'+')) { self.i += 1 } if digits(self) == 0 { return None } t += &self.s[c..self.i] }
+        if n + m == 0 { self.bad = Some(a); return None }
+        self.five |= n == 0 || (m == 0 && self.b[self.i - 1] == b'.');
+        if matches!(self.b.get(self.i), Some(b'e' | b'E')) { let c = self.i; self.i += 1; if matches!(self.b.get(self.i), Some(b'-' | b'+')) { self.i += 1 } if digits(self) == 0 { self.bad = Some(c); return None } t += &self.s[c..self.i] }
         Some(J::Num(t))
     }
     fn string(&mut self) -> Option<String> {
         let q = self.b[self.i] as char;
+        self.five |= q == '\'';
         self.i += 1;
         let mut o = String::new();
         loop {
             let c = self.s[self.i..].chars().next()?;
             self.i += c.len_utf8();
             if c == q { return Some(o) }
-            if c != '\\' { if (c as u32) < 32 { return None } o.push(c); continue }
+            if c != '\\' { if c == '\0' { return None } self.five |= (c as u32) < 32; o.push(c); continue }
             let e = self.s[self.i..].chars().next()?;
             self.i += e.len_utf8();
             let hex = |p: &mut Self, n: usize| -> Option<u32> { let h = p.s.get(p.i..p.i + n)?; p.i += n; if h.bytes().all(|c| c.is_ascii_hexdigit()) { u32::from_str_radix(h, 16).ok() } else { None } };
+            self.five |= matches!(e, 'v' | '0' | '\'' | 'x' | '\n' | '\r');
             o.push(match e {
                 'n' => '\n', 't' => '\t', 'r' => '\r', 'b' => '\u{8}', 'f' => '\u{c}', 'v' => '\u{b}', '0' => '\0',
                 '"' | '\\' | '/' | '\'' => e,
                 'x' => char::from_u32(hex(self, 2)?)?,
                 '\n' => continue,
+                '\r' => { if self.b.get(self.i) == Some(&b'\n') { self.i += 1 } continue }
                 'u' => {
                     let a = hex(self, 4)?;
                     if (0xd800..0xdc00).contains(&a) && self.s[self.i..].starts_with("\\u") { let at = self.i; self.i += 2; let b = hex(self, 4)?; if (0xdc00..0xe000).contains(&b) { char::from_u32(0x10000 + ((a - 0xd800) << 10) + (b - 0xdc00))? } else { self.i = at; '\u{fffd}' } } else { char::from_u32(a).unwrap_or('\u{fffd}') }
                 }
-                _ => return None,
+                _ => { self.bad = Some(self.i - e.len_utf8()); return None }
             });
         }
     }
@@ -178,8 +194,12 @@ pub fn call(name: &str, a: &[Cell], json: &[bool]) -> Option<Result<Cell, String
     Some((|| Ok(match name {
         "json" => doc(&a[0])?.map_or(Null, |j| text(j.show())),
         "json_pretty" => doc(&a[0])?.map_or(Null, |j| text(j.pretty(&a.get(1).map_or("    ".into(), string)))),
-        "json_valid" => match &a[0] { Null => Null, c => int(parse(&string(c)).is_some()) },
-        "json_error_position" => match &a[0] { Null => Null, c => int(parse(&string(c)).is_none()) },
+        "json_valid" => {
+            let how = match a.get(1) { None => 1, Some(c) => to_int(c) };
+            if !(1..=15).contains(&how) { return Err("FLAGS parameter to json_valid() must be between 1 and 15".into()) }
+            match &a[0] { Null => Null, Blob(_) if how & 12 > 0 => int(true), c => int(match read(&string(c)) { Ok((_, five)) => how & 2 > 0 || (how & 1 > 0 && !five), Err(_) => false }) }
+        }
+        "json_error_position" => match &a[0] { Null => Null, c => { let s = string(c); Int(match read(&s) { Ok(_) => 0, Err(i) => s[..i.min(s.len())].chars().count() as i64 + 1 }) } },
         "json_quote" => text(arg(0)?.show()),
         "json_array" => text(J::Arr((0..a.len()).map(arg).collect::<Result<_, _>>()?).show()),
         "json_object" => {

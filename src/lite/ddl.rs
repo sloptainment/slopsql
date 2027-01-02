@@ -419,6 +419,6 @@ impl Conn {
             let p = self.compile(s, sql, None, 0, false, None)?;
             if let super::Kind::Select(s) = &p.kind { match &s.body { Body::Values(_) => say("SCAN CONSTANT ROW".into()), Body::Core(c) => core(c, &mut say), Body::Compound(c, r) => { core(c, &mut say); for (_, c) in r { core(c, &mut say) } } } if !s.order.is_empty() { say("USE TEMP B-TREE FOR ORDER BY".into()) } }
         }
-        Ok(Outcome { names: ["id", "parent", "notused", "detail"].map(String::from).to_vec(), rows, is_query: true })
+        Ok(Outcome { names: ["id", "parent", "notused", "detail"].map(String::from).into(), rows, is_query: true })
     }
 }

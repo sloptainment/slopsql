@@ -86,7 +86,8 @@ fn run() {
     let mut ready = |name: &str, n: i64, sql: &str, f: &dyn Fn(i64) -> Vec<i64>, tx: bool| {
         let args: Vec<Vec<i64>> = (0..n).map(|i| f(i * 7919 % n)).collect();
         if tx { ours(&mut e, "BEGIN"); theirs(&c, "BEGIN"); }
-        let (a, x) = time(1, || { let mut out = vec![]; for v in &args { let v: Vec<Cell> = v.iter().map(|i| Cell::Int(*i)).collect(); out.extend(e.query(sql, &v).unwrap_or_else(|e| panic!("{}", e.message)).rows) } out });
+        let mut p = e.prepare(sql).unwrap_or_else(|e| panic!("{}", e.message));
+        let (a, x) = time(1, || { let mut out = vec![]; for v in &args { let v: Vec<Cell> = v.iter().map(|i| Cell::Int(*i)).collect(); out.extend(e.run_prepared(&mut p, &v).unwrap_or_else(|e| panic!("{}", e.message)).rows) } out });
         let mut q = c.prepare(sql).unwrap();
         let (b, y) = time(1, || { let mut out = vec![]; for v in &args { out.extend(fetch(&mut q, rusqlite::params_from_iter(v))) } out });
         drop(q);
