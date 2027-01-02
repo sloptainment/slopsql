@@ -5,7 +5,7 @@
 //! are; it is laid out as a page again on commit. Beside them is a number for each cell that
 //! sorts like its key, so that most searches look at no cell at all.
 use super::pager::{be, put, File};
-use super::record::{compare_start, encode_into, first_hint, hint, put_varint, varint, Cell, Part};
+use super::record::{compare_start, encode_into, mark, marks, record_mark, put_varint, varint, Cell, Part};
 use super::{corrupt, Error, Res};
 use std::cell::{Cell as Flag, OnceCell};
 use std::rc::Rc;
@@ -46,6 +46,7 @@ impl Node {
         Ok(Node { table, leaf, right, room: room as u32, data, at: list, live: UNKNOWN, keys: OnceCell::new(), asked: Flag::new(0) })
     }
     pub fn len(&self) -> usize { self.at.len() }
+    pub fn is_leaf(&self) -> bool { self.leaf }
     #[inline(always)]
     fn raw(&self, i: usize) -> Res<Raw> {
         let start = self.at[i] as usize + if self.leaf { 0 } else { 4 };
@@ -101,10 +102,10 @@ impl Node {
     fn chain(&self, i: usize) -> Res<u32> { let r = self.raw(i)?; Ok(if r.spills() && !(self.table && !self.leaf) { be(&self.data, r.end - 4) } else { 0 }) }
     /// The row ids, or a number for each key that sorts like it: smaller ones are for smaller keys,
     /// while equal ones say nothing.
-    fn keys(&self, part: Part) -> Res<&[u64]> {
+    fn keys(&self, parts: &[Part]) -> Res<&[u64]> {
         if let Some(k) = self.keys.get() { return Ok(k) }
         let mut v = Vec::with_capacity(self.len() + 8);
-        for i in 0..self.len() { let r = self.raw(i)?; v.push(if self.table { order(r.key) } else { first_hint(&self.data[r.body..r.end - if r.spills() { 4 } else { 0 }], r.spills(), part)? }) }
+        for i in 0..self.len() { let r = self.raw(i)?; v.push(if self.table { order(r.key) } else { record_mark(&self.data[r.body..r.end - if r.spills() { 4 } else { 0 }], r.spills(), parts)? }) }
         Ok(self.keys.get_or_init(|| v))
     }
     /// The place of the first row with this id or a higher one.
@@ -115,7 +116,7 @@ impl Node {
             while a < b { let m = (a + b) / 2; if self.raw(m)?.key < id { a = m + 1 } else { b = m } }
             return Ok((a, a < self.len() && self.raw(a)?.key == id));
         }
-        let (k, id) = (self.keys(Part::default())?, order(id));
+        let (k, id) = (self.keys(&[])?, order(id));
         // mostly there is no gap between them
         let i = match (k.first(), k.last()) { (Some(a), Some(b)) if *a <= id && id <= *b && b - a == k.len() as u64 - 1 => (id - a) as usize, (_, Some(b)) if *b < id => k.len(), _ => k.partition_point(|x| *x < id) };
         Ok((i, k.get(i) == Some(&id)))
@@ -287,9 +288,12 @@ impl File {
     fn place(&self, n: &Node, key: &[Cell], parts: &[Part], past: bool) -> Res<(usize, bool)> {
         let (mut a, mut b, mut hit) = (0, n.len(), false);
         if !key.is_empty() && (n.keys.get().is_some() || n.asked.replace(n.asked.get().saturating_add(1)) > 1) {
-            let (k, h) = { let p = parts.first().copied().unwrap_or_default(); (n.keys(p)?, hint(&key[0], p)) };
+            let (k, (h, top, sure)) = (n.keys(parts)?, marks(key, parts));
             a = k.partition_point(|x| *x < h);
-            b = a + if k.get(a) != Some(&h) { 0 } else if k.get(a + 1) != Some(&h) { 1 } else { k[a..].partition_point(|x| *x == h) };
+            if k.get(a).is_none_or(|x| *x > top) { return Ok((a, false)) }
+            if sure && !past { return Ok((a, true)) }
+            b = a + if k.get(a + 1).is_none_or(|x| *x > top) { 1 } else { k[a..].partition_point(|x| *x <= top) };
+            if sure { return Ok((b, true)) }
         }
         while a < b {
             let m = (a + b) / 2;
@@ -312,6 +316,29 @@ impl File {
             p = n.child(i);
         }
     }
+    /// The leaves and places of rows, looked up together so that waiting for memory overlaps.
+    pub fn look_up_all(&mut self, root: u32, ids: &[i64], out: &mut Vec<Option<(Rc<Node>, usize)>>) -> Res<()> {
+        out.clear();
+        for id in ids {
+            let mut p = root;
+            let mut n = self.node(p)?;
+            for _ in 0..40 {
+                if !n.table { return corrupt(format!("page {p} belongs to an index")) }
+                if n.leaf { break }
+                p = n.child(n.row(*id)?.0);
+                n = self.node(p)?;
+            }
+            out.push(Some((n.clone(), 0)));
+        }
+        for (o, id) in out.iter_mut().zip(ids) { if let Some((n, i)) = o { let (k, hit) = n.row(*id)?; if hit { *i = k } else { *o = None } } }
+        let mut warm = 0u8;
+        for (n, i) in out.iter().flatten() { warm ^= n.data[n.at[*i] as usize] }
+        std::hint::black_box(warm);
+        Ok(())
+    }
+    /// Shows the record of a cell to `f`.
+    #[inline]
+    pub fn see<T>(&self, n: &Node, i: usize, f: impl FnOnce(&[u8]) -> Res<T>) -> Res<T> { self.show(n, i, f) }
     /// Shows the record of a row to `f`, if it is there.
     #[inline]
     pub fn look_up<T>(&mut self, root: u32, rowid: i64, f: impl FnOnce(&[u8]) -> Res<T>) -> Res<Option<T>> {
@@ -446,7 +473,7 @@ impl File {
         rec.clear();
         encode_into(key.iter(), self.old_records(), &mut rec);
         let (p, i) = path.last();
-        let h = key.first().map_or(0, |k| hint(k, parts.first().copied().unwrap_or_default()));
+        let h = mark(key, parts);
         self.add_key(p, i, h, &rec)?;
         self.scratch = rec;
         let n = self.node(p)?;
@@ -747,6 +774,21 @@ impl Cursor {
     }
     /// The leaf of a table that this is in, and the place there.
     pub fn leaf(&self) -> Option<(Rc<Node>, usize)> { self.at.last().map(|(n, i)| (n.clone(), *i)) }
+    /// The node of an index that this is in, the place there, and the end of the keys there that
+    /// start with `stop` or come before it. `None`: that takes looking at the keys.
+    pub fn stretch(&self, stop: &[Cell], parts: &[Part]) -> Res<Option<(Rc<Node>, usize, usize)>> {
+        let Some((n, i)) = self.at.last() else { return Ok(None) };
+        let most = if n.leaf { n.len() } else { i + 1 };
+        if stop.is_empty() { return Ok(Some((n.clone(), *i, most))) }
+        let (_, top, sure) = marks(stop, parts);
+        if !sure { return Ok(None) }
+        let k = &n.keys(parts)?[..most];
+        // often all of them
+        let end = if k[most - 1] <= top { most } else { k.partition_point(|x| *x <= top) };
+        Ok(Some((n.clone(), *i, end)))
+    }
+    /// Skips to a place in this node.
+    pub fn skip_to(&mut self, i: usize) { if let Some(x) = self.at.last_mut() { x.1 = i } }
     /// On to the next leaf.
     pub fn next_leaf(&mut self, f: &mut File) -> Res<()> { if let Some((n, i)) = self.at.last_mut() { *i = n.len(); } self.settle(f) }
     pub fn rowid(&self) -> i64 { self.at.last().map_or(0, |(n, i)| n.raw(*i).map_or(0, |r| r.key)) }

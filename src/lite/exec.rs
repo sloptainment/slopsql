@@ -488,14 +488,18 @@ impl<'c> Run<'c> {
         Ok(())
     }
     /// Brings in the row with this id, if it passes the quick tests.
-    pub fn fetch(&mut self, l: &Level, slots: &[(usize, bool)], t: &Table, id: i64, with: &[Cell]) -> Res<Option<bool>> {
+    pub fn fetch(&mut self, l: &Level, slots: &[(usize, bool)], t: &Table, id: i64, with: &[Cell]) -> Res<Option<bool>> { self.fetch_from(l, slots, t, id, with, None) }
+    /// The same, if its place may be known already.
+    fn fetch_from(&mut self, l: &Level, slots: &[(usize, bool)], t: &Table, id: i64, with: &[Cell], from: Option<&(Rc<crate::sqlite::Node>, usize)>) -> Res<Option<bool>> {
         let (mut lay, mut open) = (std::mem::take(&mut self.lay), std::mem::take(&mut self.open));
         open.clear();
         let case = self.c.world.case;
         let most = l.quick.iter().map(|q| q.at + 1).max().unwrap_or(0).max(slots.len());
         if lay.len() < most { lay.resize(most, (0, 0)) }
         let (b, regs) = (l.base, &mut self.regs);
-        let r = self.c.dbs[t.db].file.look_up(t.root, id, |d| { let n = layout(d, &mut lay[..most])?; let lay = &lay[..n]; if !l.quick.is_empty() && !Self::passes(l, with, case, d, lay, &mut open) { return Ok(None) } Self::unpack(&mut regs[b..], slots, d, lay); Ok(Some(n)) });
+        let look = |d: &[u8]| { let n = layout(d, &mut lay[..most])?; let lay = &lay[..n]; if !l.quick.is_empty() && !Self::passes(l, with, case, d, lay, &mut open) { return Ok(None) } Self::unpack(&mut regs[b..], slots, d, lay); Ok(Some(n)) };
+        let file = &mut self.c.dbs[t.db].file;
+        let r = match from { Some((n, i)) => file.see(n, *i, look).map(Some), None => file.look_up(t.root, id, look) };
         self.lay = lay;
         let n = match r? { None => { self.open = open; return Ok(None) } Some(None) => { self.open = open; return Ok(Some(false)) } Some(Some(n)) => n };
         self.complete(l, slots, t, n.min(slots.len()), id)?;
@@ -690,6 +694,53 @@ impl<'c> Run<'c> {
         let with = self.quick(l)?;
         let (mut open, case) = (vec![], self.c.world.case);
         let mut lay = vec![(0, 0); l.quick.iter().map(|q| q.at + 1).max().unwrap_or(0).max(l.slots.len())];
+        // mostly the numbers beside the keys tell where to stop, and nothing changes meanwhile
+        if !rev && !null_end && !self.changing && t.clustered.is_none() && stop_in.as_ref().is_none_or(|x| x.1) {
+            let all = ix.cols.len();
+            if lay.len() < all { lay.resize(all, (0, 0)) }
+            let (mut ids, mut places): (Vec<i64>, Vec<Option<(Rc<crate::sqlite::Node>, usize)>>) = (vec![], vec![]);
+            let mut ahead = 4;
+            while cur.valid() {
+                let Some((node, mut i, end)) = cur.stretch(stop, &parts)? else { break };
+                let more = end == node.len() || !node.is_leaf() && end > i;
+                while i < end {
+                    if covers {
+                        let mut rowid = 0;
+                        open.clear();
+                        let regs = &mut self.regs;
+                        let n = self.c.dbs[t.db].file.see(&node, i, |d| {
+                            let n = layout(d, &mut lay)?;
+                            if n > 0 { rowid = whole_number(lay[n - 1].0, body(d, lay[n - 1])).unwrap_or(0) }
+                            if !Self::passes(l, &with, case, d, &lay[..n], &mut open) { return Ok(false) }
+                            Self::unpack(&mut regs[l.base..], &l.slots, d, &lay[..n]);
+                            Ok(true)
+                        })?;
+                        i += 1;
+                        if !n { continue }
+                        self.regs[l.base + l.width] = Int(rowid);
+                        if let Some(a) = t.alias { self.regs[l.base + a] = Int(rowid) }
+                        if (open.is_empty() || self.settle_open(l, &open)?) && !f(self)? { return Ok(false) }
+                        continue;
+                    }
+                    // some rows at a time; the first few alone, as they may be all that is wanted
+                    let to = end.min(i + ahead);
+                    ahead = (ahead * 2).min(32);
+                    ids.clear();
+                    let file = &mut self.c.dbs[t.db].file;
+                    for k in i..to { ids.push(file.see(&node, k, last)?.unwrap_or(0)) }
+                    i = to;
+                    file.look_up_all(t.root, &ids, &mut places)?;
+                    for (id, p) in ids.iter().zip(&places) {
+                        if p.is_none() { return Err(Fault { code: 11, message: format!("database disk image is malformed: index {} has a row that is not in the table", ix.name), how: None }.into()) }
+                        if self.fetch_from(l, &l.slots, t, *id, &with, p.as_ref())? == Some(true) && !f(self)? { return Ok(false) }
+                    }
+                }
+                if !more { return Ok(true) }
+                cur.skip_to(end - 1);
+                cur.next(&mut self.c.dbs[t.db].file)?;
+            }
+            if !cur.valid() { return Ok(true) }
+        }
         while cur.valid() {
             let (base, regs, w) = (l.base, &mut self.regs, l.width);
             let cmp = |d: &[u8], k: &[Cell]| crate::sqlite::compare_start(d, k, &parts);
@@ -698,8 +749,8 @@ impl<'c> Run<'c> {
             let got = cur.with(&self.c.dbs[t.db].file, |d| {
                 if !stop.is_empty() { let o = cmp(d, stop)?; let past = if rev { o.is_lt() || (o.is_eq() && stop_in.as_ref().is_some_and(|x| !x.1)) } else { o.is_gt() || (o.is_eq() && stop_in.as_ref().is_some_and(|x| !x.1)) }; if past { return Ok(None) } }
                 if (null && rev) || (null_end && !rev) { let mut nk = key.clone(); nk.push(Null); if cmp(d, &nk)?.is_eq() { return Ok(None) } }
-                if covers { let n = layout(d, &mut lay)?; open.clear(); if !Self::passes(l, &with, case, d, &lay[..n], &mut open) { return Ok(Some(usize::MAX)) } Self::unpack(&mut regs[base..], &l.slots, d, &lay[..n]); let n = n.min(l.slots.len()); if !cluster && t.clustered.is_none() { if let Some(Int(i)) = last(d)? { rowid = i } } return Ok(Some(n)) }
-                if t.clustered.is_none() { if let Some(Int(i)) = last(d)? { rowid = i } } else { let all = crate::sqlite::decode(d)?; let c = t.clustered.as_ref().expect("checked"); for (k, _) in &c.cols { let at = ix.cols.iter().position(|(q, _)| matches!((k, q), (super::schema::Key::Col(x), super::schema::Key::Col(y)) if x == y)); pk.push(at.and_then(|i| all.get(i).cloned()).unwrap_or(Null)) } }
+                if covers { let n = layout(d, &mut lay)?; open.clear(); if !Self::passes(l, &with, case, d, &lay[..n], &mut open) { return Ok(Some(usize::MAX)) } Self::unpack(&mut regs[base..], &l.slots, d, &lay[..n]); let n = n.min(l.slots.len()); if !cluster && t.clustered.is_none() { if let Some(i) = last(d)? { rowid = i } } return Ok(Some(n)) }
+                if t.clustered.is_none() { if let Some(i) = last(d)? { rowid = i } } else { let all = crate::sqlite::decode(d)?; let c = t.clustered.as_ref().expect("checked"); for (k, _) in &c.cols { let at = ix.cols.iter().position(|(q, _)| matches!((k, q), (super::schema::Key::Col(x), super::schema::Key::Col(y)) if x == y)); pk.push(at.and_then(|i| all.get(i).cloned()).unwrap_or(Null)) } }
                 Ok(Some(0))
             })?;
             let Some(seen) = got else { break };
@@ -809,7 +860,16 @@ impl<'c> Run<'c> {
     }
 }
 /// The last value of a key, which is the row id.
-fn last(b: &[u8]) -> crate::sqlite::Res<Option<Cell>> { let mut v = None; let mut at = (0, 0usize, 0usize); columns(b, |_, t, d| { at = (t, d.as_ptr() as usize - b.as_ptr() as usize, d.len()); v = Some(()); true })?; Ok(v.map(|_| value(at.0, &b[at.1..at.1 + at.2]))) }
+#[inline]
+fn last(b: &[u8]) -> crate::sqlite::Res<Option<i64>> {
+    let Some(&h) = b.first() else { return Ok(None) };
+    let h = h as usize;
+    // it ends both the header and the record
+    if h < 128 && h <= b.len() && h > 1 && (b[h - 1] < 128 && (h == 2 || b[h - 2] < 128)) { let t = b[h - 1] as u64; if matches!(t, 1..=6 | 8 | 9) { let k = [0, 1, 2, 3, 4, 6, 8, 0, 0, 0][t as usize]; if h + k <= b.len() { return Ok(whole_number(t, &b[b.len() - k..])) } } }
+    let mut at = None;
+    columns(b, |_, t, d| { at = whole_number(t, d); true })?;
+    Ok(at)
+}
 
 /// An integer written out, without an allocation.
 fn digits<'b>(c: &Cell, b: &'b mut [u8; 20]) -> Option<&'b [u8]> {

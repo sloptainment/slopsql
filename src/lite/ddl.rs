@@ -268,7 +268,7 @@ impl Conn {
 // with two whole numbers in front, and the second the row id, nothing else needs a look
         if keys.iter().all(|k| k.4) && ix.cols.len() == 2 && matches!(ix.cols[1].0, Key::Rowid) && { keys.sort_unstable_by_key(|k| (k.0 as u128) << 64 | k.1 as u128); keys.is_sorted_by(|a, b| (a.0, a.1) < (b.0, b.1)) } {} else { keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| if a.4 && b.4 && a.1 != b.1 { a.1.cmp(&b.1) } else { full(a, b, usize::MAX) })) }
         if ix.unique.is_some() { if let Some(_w) = keys.windows(2).find(|w| w[0].0 == w[1].0 && full(&w[0], &w[1], ix.own).is_eq() && !decode(&all[w[0].2..w[0].3]).unwrap_or_default()[..ix.own].iter().any(|c| matches!(c, Null))) { let c: Vec<String> = ix.cols[..ix.own].iter().filter_map(|k| if let Key::Col(i) = k.0 { Some(format!("{}.{}", t.name, t.cols[i].name)) } else { None }).collect(); return Err(super::Fault { code: 2067, message: format!("UNIQUE constraint failed: {}", if c.len() < ix.own { format!("index '{}'", ix.name) } else { c.join(", ") }), how: None }.into()) } }
-        self.dbs[db].file.fill_index(ix.root, keys.iter().map(|k| (k.0, &all[k.2..k.3])))?;
+        self.dbs[db].file.fill_index(ix.root, keys.iter().map(|k| (crate::sqlite::record_mark(&all[k.2..k.3], false, &ix.parts).unwrap_or(0), &all[k.2..k.3])))?;
         Ok(())
     }
     /// The whole database again, without gaps.

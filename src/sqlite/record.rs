@@ -242,19 +242,71 @@ fn word(t: &[u8], class: u64, c: Collation) -> u64 {
     if c == Collation::NoCase { w.make_ascii_lowercase() }
     u64::from_be_bytes(w) >> 2 | class << 62
 }
-/// The same for the first column of a record. `cut`: the record goes on elsewhere.
-pub fn first_hint(b: &[u8], cut: bool, p: Part) -> Res<u64> {
+const LOW: u32 = 29;
+const MOST: u64 = (1 << LOW) - 1;
+const HALF: f64 = (1u64 << 31) as f64;
+/// What a second column adds to the number for a key: up to `MOST - 1`.
+#[inline]
+fn second(c: &Cell, p: Part) -> u64 {
+    let num = |n: i64| (n.clamp(-(1 << 26), 1 << 28) + (1 << 26) + 1) as u64;
+    let text = |t: &[u8], class: u64, c| (((3 + class) << 27 >> 1) + (word(t, 0, c) >> 36)).min(MOST - 1);
+    let n = match c { Null => 0, Int(i) => num(*i), Real(f) => num(f.floor() as i64), Text(t) => text(t, 3, p.collation), Blob(b) => text(b, 4, Collation::Binary) };
+    if p.desc { MOST - 1 - n } else { n }
+}
+/// A number for an index key that sorts like it, from its first column and, if that is a whole number
+/// that is not too big or NULL, from its second: with `low` from `second`.
+#[inline]
+fn join(first: &Cell, desc: bool, low: u64) -> Option<u64> {
+    let whole = match first { Null => 0, Int(i) if i.unsigned_abs() < 1 << 31 => (((i + (1 << 31)) as u64) << LOW) + (5 << 60), Real(f) if f.abs() < HALF && f.fract() == 0.0 => (((*f as i64 + (1 << 31)) as u64) << LOW) + (5 << 60), _ => return None };
+    // the region for small numbers is in the middle; 2^60 + 2^61 begins the one above
+    Some(if desc { !(whole + (MOST - 1 - low)) } else { whole + low })
+}
+#[inline]
+fn alone(first: &Cell, p: Part) -> u64 {
+    let n = match first {
+        Int(_) | Real(_) => {
+            let f = if let Real(f) = first { *f } else if let Int(i) = first { *i as f64 } else { 0.0 };
+            (if f >= HALF { ((number(f) & !(1 << 62)) >> 2) + (3 << 60) } else if f <= -HALF { (number(f) & !(1 << 62)) >> 2 } else { (((f.floor() as i64 + (1 << 31)) as u64) << LOW | MOST) + (1 << 60) }) | 1 << 62
+        }
+        c => hint(c, Part { desc: false, ..p }),
+    };
+    if p.desc { !n } else { n }
+}
+fn two(parts: &[Part]) -> (Part, Part, bool) { (parts.first().copied().unwrap_or_default(), parts.get(1).copied().unwrap_or_default(), parts.len() <= 32) }
+/// The number for a key.
+#[inline]
+pub fn mark(key: &[Cell], parts: &[Part]) -> u64 {
+    let (p, q, near) = two(parts);
+    let Some(a) = key.first() else { return 0 };
+    join(a, p.desc, match key.get(1) { Some(b) if near => second(b, q), _ => 0 }).unwrap_or_else(|| alone(a, p))
+}
+/// The lowest and highest number of keys that start with `key`, and whether no others have such numbers.
+#[inline]
+pub fn marks(key: &[Cell], parts: &[Part]) -> (u64, u64, bool) {
+    let (p, _, near) = two(parts);
+    if let [a] = key { if let (Some(x), Some(y)) = (join(a, p.desc, 0), join(a, p.desc, MOST - 1)) { return (x, y, near) } }
+    let m = mark(key, parts);
+    (m, m, false)
+}
+/// The number for a key as a record. `cut`: the record goes on elsewhere.
+pub fn record_mark(b: &[u8], cut: bool, parts: &[Part]) -> Res<u64> {
+    let (p, q, near) = two(parts);
     let (head, k) = varint(b)?;
-    if head as usize <= k { return Ok(hint(&Null, p)) }
-    let (t, _) = varint(&b[k.min(b.len())..])?;
+    let none = |p: Part| join(&Null, p.desc, 0).unwrap_or(0);
+    if head as usize <= k { return Ok(none(p)) }
+    let (t, k2) = varint(&b[k.min(b.len())..])?;
     let n = size(t) as usize;
     let Some(d) = b.get(head as usize..) else { return corrupt("a record's header is longer than the record") };
     if n > d.len() && !(cut && t >= 12) { return corrupt("a value runs past its record") }
-    let d = &d[..n.min(d.len())];
-    Ok(match t {
-        t if t >= 12 => { let n = if t % 2 == 0 { word(d, 3, Collation::Binary) } else { word(d, 2, p.collation) }; if p.desc { !n } else { n } }
-        t => hint(&value(t, d), p),
-    })
+    if t >= 12 { let d = &d[..n.min(d.len())]; let n = if t % 2 == 0 { word(d, 3, Collation::Binary) } else { word(d, 2, p.collation) }; return Ok(if p.desc { !n } else { n }) }
+    let first = value(t, &d[..n]);
+    let (at, d) = (k + k2, &d[n..]);
+    if !near || at >= head as usize { return Ok(join(&first, p.desc, 0).unwrap_or_else(|| alone(&first, p))) }
+    let (t, _) = varint(&b[at..])?;
+    let n = size(t) as usize;
+    if n > d.len() && !(cut && t >= 12) { return corrupt("a value runs past its record") }
+    let x = match t { t if t >= 12 => { let d = &d[..n.min(d.len()).min(16)]; if t % 2 == 0 { Blob(d.into()) } else { Text(d.into()) } } t => value(t, &d[..n]) };
+    Ok(join(&first, p.desc, second(&x, q)).unwrap_or_else(|| alone(&first, p)))
 }
 
 /// Compares an integer with a float exactly.
@@ -316,8 +368,25 @@ mod tests {
         for collation in [Collation::Binary, Collation::NoCase, Collation::Rtrim] { for desc in [false, true] {
             let p = Part { collation, desc };
             for a in &v {
-                assert_eq!(first_hint(&encode(&[a.clone(), Int(7)], false), false, p).unwrap(), hint(a, p), "{a:?}");
                 for b in &v { let (x, y) = (hint(a, p), hint(b, p)); let o = compare_keys(std::slice::from_ref(a), std::slice::from_ref(b), &[p]); assert!(if x == y { !(exact(a) && exact(b)) || o.is_eq() } else { x.cmp(&y) == o }, "{a:?} {b:?} {p:?}") }
+            }
+        } }
+    }
+    #[test]
+    fn marks_sort_like_keys() {
+        let t = |s: &str| Text(s.as_bytes().into());
+        let mut v = vec![Null, t(""), t("a"), t("A "), t("a  "), t("abcdefghi"), Blob(vec![].into()), Blob(vec![255; 9].into()), Real(-0.0), Real(0.5), Real(-0.5), Real(f64::INFINITY), Real(f64::NEG_INFINITY)];
+        for s in [0, 1, 7, 26, 28, 30, 31, 32, 52, 62, 63] { for d in [-1i64, 0, 1] { let i = (1i64 << s).wrapping_add(d); v.extend([Int(i), Int(i.wrapping_neg()), Real(i as f64), Real(i as f64 + 0.5), Real(-i as f64 - 0.5)]) } }
+        let keys: Vec<Vec<Cell>> = v.iter().flat_map(|a| v.iter().map(|b| vec![a.clone(), b.clone()])).collect();
+        for collation in [Collation::Binary, Collation::NoCase, Collation::Rtrim] { for desc in 0..4 {
+            let parts = [Part { collation, desc: desc & 1 > 0 }, Part { collation, desc: desc & 2 > 0 }];
+            let mut k: Vec<(&Vec<Cell>, u64)> = keys.iter().map(|k| (k, mark(k, &parts))).collect();
+            for (k, m) in &k { assert_eq!(record_mark(&encode(k, false), false, &parts).unwrap(), *m, "{k:?}") }
+            k.sort_by(|a, b| compare_keys(a.0, b.0, &parts));
+            for w in k.windows(2) { assert!(w[0].1 <= w[1].1 || compare_keys(w[0].0, w[1].0, &parts).is_eq(), "{w:?} {parts:?}") }
+            for a in &v {
+                let (x, y, sure) = marks(std::slice::from_ref(a), &parts);
+                for (k, m) in &k { let eq = compare(&k[0], a, collation).is_eq(); assert!(if eq { (x..=y).contains(m) } else { !sure || !(x..=y).contains(m) }, "{a:?} {k:?} {parts:?}") }
             }
         } }
     }

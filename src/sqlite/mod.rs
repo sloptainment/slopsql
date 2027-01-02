@@ -12,7 +12,7 @@ mod pager;
 mod record;
 pub use btree::{Cursor, Node};
 pub use pager::File;
-pub use record::{From as Piece, body, columns, compare, compare_keys, compare_start, compose, decode, encode, encode_into, exact, hint, layout, patch, same_room, value, whole_number, Cell, Collation, Part};
+pub use record::{From as Piece, body, columns, compare, compare_keys, compare_start, compose, decode, encode, encode_into, exact, hint, layout, record_mark, patch, same_room, value, whole_number, Cell, Collation, Part};
 
 pub type Res<T> = Result<T, Error>;
 #[derive(Debug)]
