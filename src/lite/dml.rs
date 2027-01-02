@@ -884,7 +884,7 @@ impl Run<'_> {
             let key = (Rc::as_ptr(&g) as usize, event, self.or.map_or(0, |o| o as u8 + 1));
             // a trigger does not set itself off again unless that was asked for
             if !self.c.recursive && self.c.firing.contains(&key.0) { continue }
-            if self.c.depth >= 1000 { return fail("too many levels of trigger recursion") }
+            if self.c.depth >= 1000 { return fail("triggers nested too deep") }
             let progs = match self.c.programs.get(&key) { Some(p) => p.clone(), None => {
                 let p = Rc::new(self.c.trigger(&g, t, self.or)?);
                 self.c.programs.insert(key, p.clone());
@@ -954,7 +954,7 @@ impl Run<'_> {
             let wher = |from: usize| (0..old.len()).map(|k| format!("{} = ?{}", col(k), from + k + 1)).collect::<Vec<_>>().join(" AND ");
             let name = q(&child.name);
             let d = Due { child: child.clone(), fk: i, vals: old.clone() };
-            if self.c.depth > 1000 { return fail("too many levels of trigger recursion") }
+            if self.c.depth > 1000 { return fail("triggers nested too deep") }
             self.c.depth += 1;
             let r = match act {
                 Action::None => { if self.c.has_child(&d)? && !self.c.has_parent(&d)? { self.c.owe(d) } Ok(vec![]) }

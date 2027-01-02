@@ -4,6 +4,7 @@ use super::func::{self, Agg};
 use super::schema::*;
 use super::value::*;
 use super::{fail, Conn, Res};
+use crate::stack;
 use crate::sqlite::{Cell, Collation};
 use std::cell::{Cell as Flag, RefCell};
 use std::collections::{BTreeSet, HashMap};
@@ -99,7 +100,7 @@ pub struct Scope<'u> {
     pub(super) aggs: RefCell<Vec<AggPlan>>, pub(super) agg_ok: Flag<bool>, pub(super) wins: RefCell<Vec<Win>>, pub(super) win_ok: Flag<bool>, pub(super) windows: Vec<(String, Window)>,
 }
 
-pub struct Planner<'c> { pub c: &'c mut Conn, pub regs: usize, pub ids: usize, ctes: Vec<CteName>, views: usize, /** the database whose names a view or trigger means */ pub home: Option<usize>, pub sql: Rc<str>, /** is the next query the one that finds rows to change? */ pub finds: bool, /** INDEXED BY names an index that cannot be used */ stuck: bool, /** is this the body of a trigger? */ pub in_trigger: bool, /** in views and triggers: no parameters */ pub pure: bool, /** WITH queries that were used */ pub cte_log: Vec<Rc<CtePlan>>, cte_hits: std::collections::HashSet<usize>, joins: Vec<(X, Option<usize>, usize)>, fixed: bool, /** aggregates of an outer query, used in an inner one: where the registers of the outer one start */ lifted: HashMap<usize, usize>, /** the outputs of the query do not matter */ exists: bool, /** the tables that are read */ pub looked_at: Vec<(usize, u32)> }
+pub struct Planner<'c> { pub c: &'c mut Conn, pub regs: usize, pub ids: usize, ctes: Vec<CteName>, views: usize, /** how many queries in each other are being planned */ nest: usize, /** the database whose names a view or trigger means */ pub home: Option<usize>, pub sql: Rc<str>, /** did it need a large stack? */ pub far: bool, /** is the next query the one that finds rows to change? */ pub finds: bool, /** INDEXED BY names an index that cannot be used */ stuck: bool, /** is this the body of a trigger? */ pub in_trigger: bool, /** in views and triggers: no parameters */ pub pure: bool, /** WITH queries that were used */ pub cte_log: Vec<Rc<CtePlan>>, cte_hits: std::collections::HashSet<usize>, joins: Vec<(X, Option<usize>, usize)>, fixed: bool, /** aggregates of an outer query, used in an inner one: where the registers of the outer one start */ lifted: HashMap<usize, usize>, /** the outputs of the query do not matter */ exists: bool, /** the tables that are read */ pub looked_at: Vec<(usize, u32)> }
 struct CteName { name: String, state: CteState }
 #[derive(Clone)]
 enum CteState { Ready(Rc<CtePlan>, Vec<Meta>), /** being made; its columns */ Open(usize, Vec<String>), Todo(Cte, usize) }
@@ -172,7 +173,7 @@ const INNER: usize = 1 << 20;
 const WAIT: usize = 1 << 30;
 
 impl<'c> Planner<'c> {
-    pub fn new(c: &'c mut Conn, sql: Rc<str>) -> Planner<'c> { Planner { c, regs: 0, ids: 0, ctes: vec![], views: 0, home: None, sql, finds: false, stuck: false, in_trigger: false, pure: false, cte_log: vec![], cte_hits: Default::default(), joins: vec![], fixed: false, lifted: HashMap::new(), exists: false, looked_at: vec![] } }
+    pub fn new(c: &'c mut Conn, sql: Rc<str>) -> Planner<'c> { Planner { c, regs: 0, ids: 0, ctes: vec![], views: 0, nest: 0, home: None, sql, far: false, finds: false, stuck: false, in_trigger: false, pure: false, cte_log: vec![], cte_hits: Default::default(), joins: vec![], fixed: false, lifted: HashMap::new(), exists: false, looked_at: vec![] } }
     pub fn take(&mut self, n: usize) -> usize { self.regs += n; self.regs - n }
     fn id(&mut self) -> usize { self.ids += 1; self.ids }
 
@@ -287,10 +288,18 @@ impl<'c> Planner<'c> {
                 (if *not { X::Un(Un::Not, b(x)) } else { x }, PLAIN)
             }
             Ex::Between(not, a, lo, hi) => {
-                let (v, l, h) = (self.row_of(a, s)?, self.row_of(lo, s)?, self.row_of(hi, s)?);
+                let (mut v, l, h) = (self.row_of(a, s)?, self.row_of(lo, s)?, self.row_of(hi, s)?);
                 if v.len() != l.len() || v.len() != h.len() { return err("row value misused") }
                 let cmp = |op, v: &[(X, Meta)], w: Vec<(X, Meta)>| { let how: Vec<_> = v.iter().zip(&w).map(|(x, y)| Self::joint(x.1, y.1)).collect(); if v.len() == 1 { X::Cmp(op, b(v[0].0.clone()), b(w.into_iter().next().expect("one").0), how[0].0, how[0].1) } else { X::CmpRow(op, v.iter().map(|x| x.0.clone()).collect(), w.into_iter().map(|x| x.0).collect(), how) } };
+                // anything long, or that could change, is worked out once
+                let mut held = None;
+                if let [(x, _)] = &mut v[..] {
+                    let mut n = 0;
+                    walk(x, &mut |_| n += 1);
+                    if n > 8 || shaky(x) { let r = self.take(1); held = Some(Box::new((std::mem::replace(x, X::Reg(r)), r))) }
+                }
                 let x = X::And(b(cmp(Op::Ge, &v, l)), b(cmp(Op::Le, &v, h)));
+                let x = if held.is_some() { X::Case(held, vec![], Some(b(x))) } else { x };
                 (if *not { X::Un(Un::Not, b(x)) } else { x }, PLAIN)
             }
             Ex::In(not, a, set) => {
@@ -447,7 +456,7 @@ impl<'c> Planner<'c> {
             "coalesce" | "ifnull" => (X::Coalesce(v), m),
             "iif" | "if" => { let other = if v.len() % 2 > 0 { v.pop().map(Box::new) } else { None }; let mut it = v.into_iter(); let mut arms = vec![]; while let (Some(c), Some(r)) = (it.next(), it.next()) { arms.push((c, r)) } (X::Case(None, arms, other), m) }
             "likely" | "unlikely" | "likelihood" => (v.swap_remove(0), first.unwrap_or(PLAIN)),
-            n => { if matches!(n, "json_array" | "json_object" | "json_quote" | "json_set" | "json_insert" | "json_replace") { v.iter_mut().enumerate().filter(|(i, _)| match n { "json_array" | "json_quote" => true, "json_object" => i % 2 > 0, _ => *i > 0 && i % 2 == 0 }).for_each(|(_, x)| as_json(x)) } let n = FNS.with(|f| *f.borrow_mut().entry(n.to_string()).or_insert_with(|| Box::leak(n.to_string().into_boxed_str()))); (X::Fn(n, v, json, coll), m) }
+            n => { if matches!(n, "json_array" | "json_object" | "json_quote" | "json_set" | "json_insert" | "json_replace") { v.iter_mut().enumerate().filter(|(i, _)| match n { "json_array" | "json_quote" => true, "json_object" => i % 2 > 0, _ => *i > 0 && i % 2 == 0 }).for_each(|(_, x)| as_json(x)) } let n = *FNS.lock().expect("no panic while it is held").entry(n.to_string()).or_insert_with(|| Box::leak(n.to_string().into_boxed_str())); (X::Fn(n, v, json, coll), m) }
         })
     }
 
@@ -468,7 +477,9 @@ impl<'c> Planner<'c> {
     pub fn select(&mut self, q: &Select, up: Option<&Scope>) -> Res<Sel> {
         let ctes = self.ctes.len();
         for c in &q.with { if q.with.iter().filter(|d| same(&d.name, &c.name)).count() > 1 { return err(format!("duplicate WITH table name: {}", c.name)) } self.ctes.push(CteName { name: c.name.clone(), state: CteState::Todo(c.clone(), ctes) }) }
-        let r = self.select_in(q, up);
+        self.nest += 1;
+        let r = if self.nest > 1000 { err("VIEWs and/or subqueries nested too deep") } else if self.nest > 8 && !stack::is_big() { self.far = true; stack::big(|| self.select_in(q, up)) } else { self.select_in(q, up) };
+        self.nest -= 1;
         self.ctes.truncate(ctes);
         r
     }
@@ -718,8 +729,14 @@ impl<'c> Planner<'c> {
         let mut s = Scope { up, windows: q.windows.clone(), ..Scope::default() };
         let (mut levels, mut conds) = (vec![], vec![]);
         let (joins, fixed) = (std::mem::take(&mut self.joins), std::mem::replace(&mut self.fixed, false));
+        let mut sources = 1;
+        let mut f = q.from.as_ref();
+        while let Some(From::Join(l, ..)) = f { sources += 1; f = Some(l) }
+        if sources > 200 { return err("too many FROM clause terms, max: 200") }
+        if sources > 64 { return err("at most 64 tables in a join") }
         if let Some(f) = &q.from { self.from(f, &mut s, &mut levels, &mut conds)? }
         let (using, fixed) = (std::mem::replace(&mut self.joins, joins), std::mem::replace(&mut self.fixed, fixed));
+        if levels.len() > 64 { return err("at most 64 tables in a join") }
         // what is selected
         let mut outs: Vec<(Expr, String, Option<(X, Meta)>)> = vec![];
         let blank = Expr { k: Ex::Lit(Null), at: (0, 0) };
@@ -831,6 +848,7 @@ impl<'c> Planner<'c> {
     // ---- the order of a join, and how to read each source ----
 
     fn size(&mut self, l: &Level) -> f64 { match &l.src { Source::Table(t) => self.c.estimate(t), Source::Func(..) => 20.0, _ => 1000.0 } }
+    /// How the sources of a query are read, and in which order.
     fn arrange(&mut self, core: &mut Core_, tests: Vec<(X, Option<usize>)>, sorts: &[Sort], limited: bool, fixed: bool, mine: bool) -> Res<()> {
         let n = core.levels.len();
         let range = |l: &Level| l.base..l.base + l.width + 1;
@@ -1077,7 +1095,7 @@ impl<'c> Planner<'c> {
         best
     }
 }
-thread_local! { static FNS: RefCell<std::collections::HashMap<String, &'static str>> = RefCell::default() }
+static FNS: std::sync::Mutex<std::collections::BTreeMap<String, &'static str>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// What json_extract gives other JSON is not always text that is JSON.
 fn as_json(x: &mut X) { if let X::Fn(n @ "json_extract", ..) = x { *n = "\0json_extract" } }
 fn func_json(n: &str) -> bool { super::json::makes(n) }

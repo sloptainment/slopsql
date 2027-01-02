@@ -1,6 +1,7 @@
 //! JSON as SQLite's functions see it. Numbers keep their text.
 use super::value::*;
 use crate::sqlite::Cell;
+use crate::stack;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum J { Null, Bool(bool), /** as written */ Num(String), Str(Txt), Arr(Vec<J>), Obj(Vec<(Txt, J)>) }
@@ -200,8 +201,17 @@ fn patch(a: J, b: &J) -> J {
 pub fn makes(name: &str) -> bool { matches!(name, "json" | "json_array" | "json_object" | "json_set" | "json_insert" | "json_replace" | "json_remove" | "json_patch" | "json_group_array" | "json_group_object" | "json_extract" | "->" | "json_quote") }
 fn arrow(p: &Cell) -> Result<Vec<Step>, String> { if matches!(p, Text(t) | Blob(t) if t.is_empty()) { return Err("bad JSON path: ''".into()) } match p { Int(i) => Ok(vec![if *i < 0 { Step::Back(i.unsigned_abs() as usize) } else { Step::At(*i as usize) }]), p => { let s = string(p); if s.starts_with('$') { path(&s) } else if let Some(n) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).and_then(|s| s.parse().ok()) { Ok(vec![Step::At(n)]) } else { Ok(vec![Step::Key(s)]) } } } }
 
+/// Is it JSON in which one thing is in another many times, or a path as long as that?
+fn steep(c: &Cell) -> bool { matches!(c, Text(t) | Blob(t) if t.len() > 50 && (stack::deep_json(t) || t[0] == b'$' && t.iter().filter(|c| matches!(c, b'.' | b'[')).count() > 50)) }
+/// An array or object of what an aggregate saw.
+pub fn gathered(items: &[Cell], json: &[bool], object: bool) -> Result<Cell, String> {
+    if !stack::is_big() && items.iter().any(steep) { return stack::big(|| gathered(items, json, object)) }
+    Ok(text(if object { J::Obj(items.chunks(2).filter(|c| !matches!(c[0], Null)).map(|c| Ok((string(&c[0]).into(), J::of(&c[1], json.get(1) == Some(&true))?))).collect::<Result<_, String>>()?) } else { J::Arr(items.iter().map(|c| J::of(c, json.first() == Some(&true))).collect::<Result<_, _>>()?) }.show()))
+}
+
 /// `json[i]` tells whether argument `i` is JSON already. `None`: not one of these functions.
 pub fn call(name: &str, a: &[Cell], json: &[bool]) -> Option<Result<Cell, String>> {
+    if !stack::is_big() && name.as_bytes().iter().any(|c| matches!(c, b'j' | b'>')) && a.iter().any(steep) { return stack::big(|| call(name, a, json)) }
     let doc = |c: &Cell| -> Result<Option<J>, String> { match c { Null => Ok(None), c => parse(&string(c)).map(Some).ok_or("malformed JSON".into()) } };
     let arg = |i: usize| J::of(&a[i], json.get(i) == Some(&true));
     Some((|| Ok(match name {
@@ -261,6 +271,7 @@ pub fn call(name: &str, a: &[Cell], json: &[bool]) -> Option<Result<Cell, String
 
 /// The rows of json_each or json_tree: key, value, type, atom, id, parent, fullkey, path.
 pub fn rows(a: &[Cell], tree: bool) -> Result<Vec<Vec<Cell>>, String> {
+    if !stack::is_big() && a.iter().any(steep) { return stack::big(|| rows(a, tree)) }
     let (Some(d), p) = (a.first(), a.get(1)) else { return Ok(vec![]) };
     if matches!(d, Null) || matches!(p, Some(Null)) { return Ok(vec![]) }
     let j = parse(&string(d)).ok_or("malformed JSON")?;

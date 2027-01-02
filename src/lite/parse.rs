@@ -1,10 +1,46 @@
 //! Reads SQLite's dialect.
+use crate::stack;
 use super::ast::*;
 use crate::sqlite::Cell;
 use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bad { pub message: String, pub at: usize }
+impl Bad {
+    /// It should be read where there is more room, with `stack::big`.
+    fn steep() -> Bad { Bad { message: String::new(), at: usize::MAX } }
+    pub fn is_steep(&self) -> bool { self.at == usize::MAX }
+}
+/// Could it take a lot of recursion? That is, many brackets in each other, or much without a comma.
+fn steep(v: &[Tok]) -> bool {
+    let (mut nest, mut run, mut of) = (0u32, 0u32, 0u32);
+    v.iter().any(|t| {
+        match &t.t { T::Sym("(") => { nest += 1; run += 1 } T::Sym(")") => nest = nest.saturating_sub(1), T::Sym(",") => { run = 0; of += (of > 0) as u32 } T::Word(w) => { run += 1; if of > 0 && w.eq_ignore_ascii_case("JOIN") { of += 1 } if w.eq_ignore_ascii_case("FROM") { of = 1 } if w.len() == 4 && w.eq_ignore_ascii_case("CASE") { nest += 1 } else if w.len() == 3 && w.eq_ignore_ascii_case("END") { nest = nest.saturating_sub(1) } } _ => run += 1 }
+        // or many tables in one FROM
+        nest > 24 || run > 200 || of > 64
+    })
+}
+/// How high an expression is.
+fn height(e: &Expr) -> usize {
+    let sel = |q: &Select| -> usize {
+        let core = |c: &Core| match c { Core::Values(v) => v.iter().flatten().map(height).max().unwrap_or(0), Core::Query(q) => q.cols.iter().filter_map(|o| if let Out::Expr(e, _) = o { Some(height(e)) } else { None }).chain(q.filter.iter().chain(&q.having).chain(&q.group).map(height)).max().unwrap_or(0) };
+        core(&q.first).max(q.rest.iter().map(|c| core(&c.1)).max().unwrap_or(0))
+    };
+    let all = |v: &[Expr]| v.iter().map(height).max().unwrap_or(0);
+    1 + match &e.k {
+        Ex::Lit(_) | Ex::Id(..) | Ex::Bind(_) => 0,
+        Ex::Un(_, a) | Ex::Collate(a, _) | Ex::Cast(a, _) | Ex::Null(_, a) => height(a),
+        Ex::Bin(_, a, b) => height(a).max(height(b)),
+        Ex::Like(_, _, a, b, c) => height(a).max(height(b)).max(c.as_ref().map_or(0, |c| height(c))),
+        Ex::Between(_, a, b, c) => height(a).max(height(b)).max(height(c)),
+        Ex::In(_, a, s) => height(a).max(match s { Set::List(v) => all(v), Set::Query(q) => sel(q), Set::Table(..) => 0 }),
+        Ex::Case(a, v, b) => a.iter().chain(b).map(|e| height(e)).chain(v.iter().map(|(a, b)| height(a).max(height(b)))).max().unwrap_or(0),
+        Ex::Call(c) => all(&c.args),
+        Ex::Sub(q) | Ex::Exists(q) => sel(q),
+        Ex::Row(v) => all(v),
+        Ex::Raise(_, a) => a.as_ref().map_or(0, |a| height(a)),
+    }
+}
 type Res<T> = Result<T, Bad>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,7 +139,8 @@ pub struct Parsed { pub stmt: Option<Stmt>, pub end: usize, pub names: Names }
 /// Reads the statement at `start`; there is none if only space and comments are left.
 pub fn statement(s: &str, start: usize) -> Res<Parsed> {
     let v = lex(s, start)?;
-    let mut p = P { s, v, i: 0, names: vec![], depth: 0 };
+    if !stack::is_big() && steep(&v) { return Err(Bad::steep()) }
+    let mut p = P { s, v, i: 0, names: vec![], depth: 0, inside: false };
     if p.eat(";") { return Ok(Parsed { stmt: None, end: p.v[0].b, names: vec![] }) }
     if p.v[0].t == T::End { return Ok(Parsed { stmt: None, end: s.len(), names: vec![] }) }
     let stmt = p.stmt()?;
@@ -112,9 +149,9 @@ pub fn statement(s: &str, start: usize) -> Res<Parsed> {
     Ok(Parsed { stmt: Some(stmt), end, names: p.names })
 }
 /// Reads one expression, such as a DEFAULT or a CHECK on its own.
-pub fn expression(s: &str) -> Res<Expr> { let mut p = P { s, v: lex(s, 0)?, i: 0, names: vec![], depth: 0 }; let e = p.expr()?; if p.v[p.i].t != T::End { return Err(p.unexpected()) } Ok(e) }
+pub fn expression(s: &str) -> Res<Expr> { let v = lex(s, 0)?; if !stack::is_big() && steep(&v) { return Err(Bad::steep()) } let mut p = P { s, v, i: 0, names: vec![], depth: 0, inside: false }; let e = p.expr()?; if p.v[p.i].t != T::End { return Err(p.unexpected()) } Ok(e) }
 
-struct P<'a> { s: &'a str, v: Vec<Tok>, i: usize, names: Names, depth: usize }
+struct P<'a> { s: &'a str, v: Vec<Tok>, i: usize, names: Names, depth: usize, inside: bool }
 impl P<'_> {
     fn unexpected(&self) -> Bad {
         let t = &self.v[self.i];
@@ -407,12 +444,13 @@ impl P<'_> {
         loop {
             let c = if self.eat("UNION") { if self.eat("ALL") { Compound::UnionAll } else { Compound::Union } } else if self.eat("EXCEPT") { Compound::Except } else if self.eat("INTERSECT") { Compound::Intersect } else { break };
             rest.push((c, self.core()?));
+            if rest.len() >= 500 { return Err(Bad { message: "too many terms in compound SELECT".into(), at: self.v[self.i].a }) }
         }
         let (order, limit, offset) = self.tail()?;
         self.depth -= 1;
         Ok(Select { with, recursive, first, rest, order, limit, offset })
     }
-    fn deeper(&mut self) -> Res<()> { self.depth += 1; if self.depth > 1000 { return Err(Bad { message: "Expression tree is too large (maximum depth 1000)".into(), at: self.v[self.i].a }) } Ok(()) }
+    fn deeper(&mut self) -> Res<()> { self.depth += 1; if self.depth > 2500 { return Err(Bad { message: "Recursion limit".into(), at: self.v[self.i].a }) } Ok(()) }
     fn tail(&mut self) -> Res<(Vec<Term>, Option<Expr>, Option<Expr>)> {
         let order = if self.eats("ORDER BY") { self.list(Self::term)? } else { vec![] };
         if !self.eat("LIMIT") { return Ok((order, None, None)) }
@@ -525,7 +563,15 @@ impl P<'_> {
 
     // ---- expressions ----
 
-    pub fn expr(&mut self) -> Res<Expr> { self.deeper()?; let e = self.level(0)?; self.depth -= 1; Ok(e) }
+    pub fn expr(&mut self) -> Res<Expr> {
+        self.deeper()?;
+        // the outermost one knows how high it is
+        let outer = stack::is_big() && !std::mem::replace(&mut self.inside, true);
+        let e = self.level(0)?;
+        if outer { self.inside = false; if height(&e) > 1000 { return Err(Bad { message: "Expression tree is too large (maximum depth 1000)".into(), at: e.at.0 }) } }
+        self.depth -= 1;
+        Ok(e)
+    }
     fn level(&mut self, min: u8) -> Res<Expr> {
         let a = self.v[self.i].a;
         let mut l = if min <= 3 && self.is("NOT") && !(self.word(1, "EXISTS") && false) {

@@ -267,8 +267,7 @@ impl Acc {
             Agg::Avg => if self.n == 0 { Null } else { Real(if self.is_real { self.sum() } else { self.int as f64 } / self.n as f64) },
             Agg::Min | Agg::Max => self.best.clone(),
             Agg::Concat => more.text.as_ref().map_or(Null, |t| Text(t[..].into())),
-            Agg::JsonArray => text(json::J::Arr(more.items.iter().map(|c| json::J::of(c, more.json.first() == Some(&true))).collect::<Result<_, _>>()?).show()),
-            Agg::JsonObject => text(json::J::Obj(more.items.chunks(2).filter(|c| !matches!(c[0], Null)).map(|c| Ok((string(&c[0]).into(), json::J::of(&c[1], more.json.get(1) == Some(&true))?))).collect::<Result<_, String>>()?).show()),
+            Agg::JsonArray | Agg::JsonObject => json::gathered(&more.items, &more.json, self.kind == Agg::JsonObject)?,
             Agg::Median => { let mut v: Vec<f64> = more.items.iter().map(to_real).collect(); v.sort_by(f64::total_cmp); if v.is_empty() { Null } else { Real((v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0) } }
         })
     }

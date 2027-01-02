@@ -13,6 +13,7 @@ pub mod lite;
 pub mod rules;
 pub mod pg;
 pub mod sqlite;
+mod stack;
 mod unicode;
 
 use earley::{Ctx, Kind, Stop, Tree};

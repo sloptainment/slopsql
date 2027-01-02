@@ -87,7 +87,7 @@ pub type Heads = Rc<[(String, Type)]>;
 pub struct InsertPlan { pub table: Rc<str>, /** every column gets a value, in order */ pub full: bool, pub ix: Vec<usize>, pub supply: Supply, pub target: Option<Vec<usize>>, pub update: Option<(Vec<(usize, B)>, Option<B>)>, pub ret: Option<(Heads, Plan)> }
 pub struct ChangePlan { pub table: Rc<str>, pub ctes: Vec<CtePlan>, pub from: FromPlan, pub filter: Option<B>, /** by column */ pub set: Option<Vec<(usize, B)>>, /** the columns written, generated ones included */ pub cols: Rc<[usize]>, /** there are CHECKs or generated columns */ pub checks: bool, pub ret: Option<(Heads, Plan)> }
 
-pub struct Program { pub work: Work, pub slots: Vec<Slot> }
+pub struct Program { /** does it take a large stack? */ pub deep: bool, pub work: Work, pub slots: Vec<Slot> }
 
 /// A plan for a shape, and when it applies.
 struct Known { version: u64, kinds: Vec<Kind>, /** literals that must read exactly like this */ fixed: Vec<(usize, Box<str>)>, /** `None`: this shape has no reusable plan */ program: Option<Rc<Program>> }
@@ -125,7 +125,7 @@ impl Plans {
 }
 
 /// A statement ready to run with values for its `?`s. See `Engine::prepare`.
-pub struct Prepared {
+pub struct Prepared { pub(super) deep: bool,
     pub(super) sql: String,
     pub(super) stmt: Stmt,
     /// how many values it takes

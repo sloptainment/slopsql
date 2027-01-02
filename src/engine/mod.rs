@@ -15,6 +15,7 @@ mod tree;
 pub mod value;
 
 use ast::*;
+use crate::stack;
 use bind::*;
 pub use exec::Row;
 use exec::{Ctx, Env};
@@ -29,9 +30,9 @@ use value::*;
 pub use value::{Error, Type, Value};
 
 #[derive(Debug)]
-pub struct View { pub cols: Vec<String>, pub query: Query }
+pub struct View { /** how many views are in each other here */ level: usize, pub cols: Vec<String>, pub query: Query }
 #[derive(Clone, Debug, Default)]
-pub struct Db { pub tables: BTreeMap<String, Rc<Table>>, pub views: BTreeMap<String, Rc<View>>, /** changes with every change to the schema, and goes back with it */ version: u64 }
+pub struct Db { /** does something in it take a large stack? */ deep: bool, pub tables: BTreeMap<String, Rc<Table>>, pub views: BTreeMap<String, Rc<View>>, /** changes with every change to the schema, and goes back with it */ version: u64 }
 
 #[derive(Debug)]
 pub enum Outcome {
@@ -79,7 +80,7 @@ impl Engine {
     pub fn new() -> Self { Self::default() }
     /// Opens a database file, creating it if needed. Every commit is on disk before its result is returned.
     pub fn open(path: impl AsRef<std::path::Path>) -> Res<Self> {
-        let (store, db, dropped) = Store::open(path.as_ref())?;
+        let (store, db, dropped) = stack::big(|| Store::open(path.as_ref()))?;
         Ok(Engine { db, store: Some(store), dropped, ..Self::default() })
     }
     /// Does every index hold exactly the rows of its table, in order? For tests.
@@ -98,12 +99,19 @@ impl Engine {
 
     /// Runs the statement starting at `p`. Returns the offset just past it and what happened.
     pub fn step(&mut self, sql: &str, p: usize) -> (usize, Res<Outcome>) {
+        if self.db.deep && !stack::is_big() { return stack::big(|| self.step(sql, p)) }
         let known = if self.check_only { None } else { self.plans.find(sql, p, self.db.version) };
         if let Some(Some(program)) = &known {
+            if program.deep && !stack::is_big() { return stack::big(|| self.step(sql, p)) }
             let values = std::mem::take(&mut self.plans.values);
             let r = self.ready().and_then(|_| self.perform(&program.work, &values)).map_err(|e| e.at(p));
             self.plans.values = values;
             return (self.plans.shape.end, r);
+        }
+        if !stack::is_big() {
+            if stack::deep(sql, p) { return stack::big(|| self.step(sql, p)) }
+        } else if stack::past(sql, p, 3000, 20_000) {
+            return (crate::next_statement(sql, p, &Default::default()), Err(Error::new("54001", "stack depth limit exceeded", Some(p))));
         }
         if let Some(w) = sql[p..].get(..3) { if ["PRE", "EXE", "DEA"].iter().any(|x| w.eq_ignore_ascii_case(x)) { if let Some(r) = self.by_name(sql, p) { return r } } }
         let tree = match crate::mixed(sql, p) {
@@ -121,7 +129,11 @@ impl Engine {
         if let Err(e) = self.ready() { return (tree.end, Err(e)) }
         let r = lower::Lower { sql, t: &tree, args: &[] }.stmt().and_then(|s| {
             if known.is_none() && !self.check_only { self.learn(sql, p, tree.end, &s) }
-            self.logged(s, &sql[p..tree.end])
+            // what is made now may be read on a small stack later
+            let stays = stack::is_big() && !matches!(s, Stmt::Query(_) | Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. });
+            let r = self.logged(s, &sql[p..tree.end]);
+            self.db.deep |= stays && r.is_ok() && stack::deep(sql, p);
+            r
         }).map_err(|e| e.at(p));
         (tree.end, r)
     }
@@ -133,7 +145,7 @@ impl Engine {
         if plans.shape.read(sql, p) && end <= plans.shape.end {
             if let Some(content) = crate::cache::content_used(&plans.shape) {
                 let slots = Rc::new(Slots::of(sql, &plans.shape.lits));
-                let program = self.compile(s, Some(slots.clone())).ok().map(|work| Rc::new(Program { work, slots: slots.take() }));
+                let program = self.compile(s, Some(slots.clone())).ok().map(|work| Rc::new(Program { deep: stack::is_big(), work, slots: slots.take() }));
                 plans.keep(sql, self.db.version, &slots, program, &content);
             }
         }
@@ -141,6 +153,8 @@ impl Engine {
     }
     /// Prepares one statement, which may have `?` or `$1`, `$2` and so on for values to give later.
     pub fn prepare(&mut self, sql: &str) -> Res<Prepared> {
+        if !stack::is_big() && (self.db.deep || stack::deep(sql, 0)) { return stack::big(|| self.prepare(sql)) }
+        if stack::past(sql, 0, 3000, 20_000) { return err("54001", "stack depth limit exceeded") }
         // `$n` is read as `?`, in the same place
         let (mut text, mut args, mut b) = (sql.as_bytes().to_vec(), vec![], 0);
         while let Some(&c) = text.get(b) {
@@ -166,7 +180,7 @@ impl Engine {
         if crate::lex::skip(&text, tree.end, &Default::default()).0 < text.len() { return err("42601", "only one statement can be prepared").map_err(|e| e.at(tree.end)) }
         let stmt = lower::Lower { sql: &text, t: &tree, args: &args }.stmt()?;
         if !matches!(stmt, Stmt::Query(_) | Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. }) && params > 0 { return unsupported("a parameter in this statement") }
-        let s = Prepared { sql: sql[..tree.end].into(), stmt, params, plan: Default::default() };
+        let s = Prepared { deep: stack::is_big(), sql: sql[..tree.end].into(), stmt, params, plan: Default::default() };
         // report mistakes now rather than on the first run
         if matches!(s.stmt, Stmt::Query(_) | Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. }) { self.program(&s)?; }
         Ok(s)
@@ -175,7 +189,7 @@ impl Engine {
         let mut plan = s.plan.borrow_mut();
         if let Some((v, p)) = &*plan { if *v == self.db.version { return Ok(p.clone()) } }
         let slots = Rc::new(Slots::default());
-        let p = Rc::new(Program { work: self.compile(&s.stmt, Some(slots.clone()))?, slots: slots.take() });
+        let p = Rc::new(Program { deep: stack::is_big(), work: self.compile(&s.stmt, Some(slots.clone()))?, slots: slots.take() });
         *plan = Some((self.db.version, p.clone()));
         Ok(p)
     }
@@ -184,6 +198,7 @@ impl Engine {
         self.ready()?;
         if values.len() != s.params { return err("42601", format!("the statement takes {} values but got {}", s.params, values.len())) }
         if !matches!(s.stmt, Stmt::Query(_) | Stmt::Insert { .. } | Stmt::Update { .. } | Stmt::Delete { .. }) { return self.logged(s.stmt.clone(), &s.sql) }
+        if !stack::is_big() && (self.db.deep || s.deep) { return stack::big(|| self.run_prepared(s, values)) }
         let p = self.program(s)?;
         let mut room = std::mem::take(&mut self.plans.values);
         room.clear();
@@ -457,7 +472,11 @@ impl Engine {
         let old = self.db.views.remove(&name);
         let r = Binder::new(&self.db).query(&query).and_then(|p| if cols.len() > p.cols.len() { err("42601", "more column names than columns") } else { Ok(()) });
         if let Err(e) = r { if let Some(o) = old { self.db.views.insert(name, o); } return Err(e) }
-        self.db.views.insert(name, Rc::new(View { cols, query }));
+        // a name that only looks like that of a view does no harm
+        let text = format!("{query:?}");
+        let level = 1 + self.db.views.iter().filter(|(n, _)| text.contains(&format!("{n:?}"))).map(|(_, v)| v.level).max().unwrap_or(0);
+        self.db.deep |= level > 8;
+        self.db.views.insert(name, Rc::new(View { level, cols, query }));
         Ok(Outcome::Done("CREATE VIEW".into()))
     }
     fn create_index(&mut self, unique: bool, name: String, table: String, cols: Option<Vec<String>>, quiet: bool) -> Res<Outcome> {
