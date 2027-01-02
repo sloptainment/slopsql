@@ -10,8 +10,9 @@ mod btree;
 mod lock;
 mod pager;
 mod record;
-pub use pager::File;
-pub use record::{compare, compare_keys, decode, encode, Cell, Collation, Part};
+pub use btree::Cursor;
+pub use pager::{File, Snapshot};
+pub use record::{columns, compare, compare_keys, compare_start, decode, encode, value, Cell, Collation, Part};
 
 pub type Res<T> = Result<T, Error>;
 #[derive(Debug)]
@@ -52,14 +53,16 @@ impl File {
     }
     /// Adds a table or index with a new, empty b-tree, and returns its root page.
     pub fn create(&mut self, kind: &str, name: &str, table: &str, sql: Option<&str>) -> Res<u32> {
-        let root = self.new_tree(kind == "table")?;
-        let t = |s: &str| Cell::Text(s.as_bytes().to_vec());
+        let root = match kind { "table" | "index" => self.new_tree(kind == "table" && !sql.is_some_and(|s| super::lite::without_rowid(s)))?, _ => 0 };
+        let t = |s: &str| Cell::Text(s.as_bytes().into());
         let r = encode(&[t(kind), t(name), t(table), Cell::Int(root as i64), sql.map_or(Cell::Null, t)], self.old_records());
         let id = self.last_rowid(1)?.map_or(1, |i| i + 1);
         self.insert(1, id, &r)?;
         self.schema_changed()?;
         Ok(root)
     }
+    /// Removes one row of the schema and its b-tree.
+    pub fn drop_entry(&mut self, e: &Entry) -> Res<()> { if e.root > 0 { self.drop_tree(e.root)? } self.delete(1, e.rowid).map(|_| ()) }
     /// Removes a table with its indexes, or one index.
     pub fn drop(&mut self, name: &str) -> Res<bool> {
         let mut hit = false;

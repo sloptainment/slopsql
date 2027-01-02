@@ -32,8 +32,8 @@ fn value(r: &mut Rng, big: u64) -> Cell {
         _ => Cell::Text((0..n).map(|_| b"aAbB \xc3"[r.n(5) as usize]).collect()),
     }
 }
-fn to_lite(c: &Cell) -> Value { match c { Cell::Null => Value::Null, Cell::Int(i) => Value::Integer(*i), Cell::Real(f) => Value::Real(*f), Cell::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()), Cell::Blob(b) => Value::Blob(b.clone()) } }
-fn from_lite(v: ValueRef) -> Cell { match v { ValueRef::Null => Cell::Null, ValueRef::Integer(i) => Cell::Int(i), ValueRef::Real(f) => Cell::Real(f), ValueRef::Text(t) => Cell::Text(t.to_vec()), ValueRef::Blob(b) => Cell::Blob(b.to_vec()) } }
+fn to_lite(c: &Cell) -> Value { match c { Cell::Null => Value::Null, Cell::Int(i) => Value::Integer(*i), Cell::Real(f) => Value::Real(*f), Cell::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()), Cell::Blob(b) => Value::Blob(b.to_vec()) } }
+fn from_lite(v: ValueRef) -> Cell { match v { ValueRef::Null => Cell::Null, ValueRef::Integer(i) => Cell::Int(i), ValueRef::Real(f) => Cell::Real(f), ValueRef::Text(t) => Cell::Text(t.into()), ValueRef::Blob(b) => Cell::Blob(b.into()) } }
 
 fn check_lite(c: &Connection, want: &Rows, at: &str) {
     let ok: Vec<String> = c.prepare("PRAGMA integrity_check").unwrap().query_map([], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect();
@@ -158,7 +158,7 @@ fn writer(kind: &str, path: &str, seed: u64) {
             let (t, i) = (s[0].root, s[1].root);
             let n = f.last_rowid(t).unwrap().unwrap() / 1000 + 1;
             for k in 0..[2, 200, 1000][r.n(3) as usize] {
-                let v = vec![Cell::Null, Cell::Int(if k % 2 == 0 { k + 1 } else { -k }), Cell::Text(vec![b'x'; r.n(60) as usize * r.n(20) as usize])];
+                let v = vec![Cell::Null, Cell::Int(if k % 2 == 0 { k + 1 } else { -k }), Cell::Text(vec![b'x'; r.n(60) as usize * r.n(20) as usize].into())];
                 f.insert(t, n * 1000 + k, &encode(&v, false)).unwrap();
                 f.insert_key(i, &[v[1].clone(), Cell::Int(n * 1000 + k)], &[Part::default()]).unwrap();
             }

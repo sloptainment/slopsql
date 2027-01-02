@@ -1,9 +1,10 @@
 //! SQLite's varints and records, and the order of values in its indexes.
 use super::{corrupt, Res};
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Cell { Null, Int(i64), Real(f64), /** not checked to be UTF-8, just as SQLite does not */ Text(Vec<u8>), Blob(Vec<u8>) }
+pub enum Cell { Null, Int(i64), Real(f64), /** not checked to be UTF-8, just as SQLite does not */ Text(Rc<[u8]>), Blob(Rc<[u8]>) }
 use Cell::*;
 
 /// How text is compared in an index column.
@@ -54,11 +55,58 @@ pub fn decode(b: &[u8]) -> Res<Vec<Cell>> {
             7 => { let f = f64::from_be_bytes(d.try_into().expect("8 bytes")); if f.is_nan() { Null } else { Real(f) } }
             8 | 9 => Int(t as i64 - 8),
             10 | 11 => return corrupt("a value has a reserved type"),
-            t if t % 2 == 0 => Blob(d.to_vec()),
-            _ => Text(d.to_vec()),
+            t if t % 2 == 0 => Blob(d.into()),
+            _ => Text(d.into()),
         });
     }
     Ok(out)
+}
+/// Reads one value.
+#[inline]
+pub fn value(t: u64, d: &[u8]) -> Cell {
+    match t {
+        0 | 10 | 11 => Null,
+        1..=6 => Int(d.iter().skip(1).fold(d[0] as i8 as i64, |v, c| v << 8 | *c as i64)),
+        7 => { let f = f64::from_be_bytes(d.try_into().expect("8 bytes")); if f.is_nan() { Null } else { Real(f) } }
+        8 | 9 => Int(t as i64 - 8),
+        t if t % 2 == 0 => Blob(d.into()),
+        _ => Text(d.into()),
+    }
+}
+/// Hands over the type and bytes of each column until `f` says `false`.
+#[inline]
+pub fn columns(b: &[u8], mut f: impl FnMut(usize, u64, &[u8]) -> bool) -> Res<()> {
+    let small = |b: &[u8]| -> Res<(u64, usize)> { match b.first() { Some(c) if *c < 128 => Ok((*c as u64, 1)), _ => varint(b) } };
+    let (head, mut i) = small(b)?;
+    let head = head as usize;
+    if head > b.len() || head < i { return corrupt("a record's header is longer than the record") }
+    let (mut at, mut n) = (head, 0);
+    while i < head {
+        let (t, k) = small(&b[i..head])?;
+        i += k;
+        let Some(d) = (at as u64).checked_add(size(t)).filter(|e| *e <= b.len() as u64).map(|e| &b[at..e as usize]) else { return corrupt("a value runs past its record") };
+        at += d.len();
+        if !f(n, t, d) { return Ok(()) }
+        n += 1;
+    }
+    Ok(())
+}
+/// Compares the first columns of a record with a key.
+pub fn compare_start(b: &[u8], key: &[Cell], parts: &[Part]) -> Res<Ordering> {
+    let (mut o, mut n) = (Ordering::Equal, 0);
+    if key.is_empty() { return Ok(o) }
+    columns(b, |i, t, d| {
+        let p = parts.get(i).copied().unwrap_or_default();
+        o = match (t, &key[i]) {
+            (1..=6 | 8 | 9, Int(y)) => { let Int(x) = value(t, d) else { unreachable!() }; x.cmp(y) }
+            (13.., Text(y)) if t % 2 == 1 && p.collation == Collation::Binary => d.cmp(y),
+            (_, k) => compare(&value(t, d), k, p.collation),
+        };
+        if p.desc { o = o.reverse() }
+        n += 1;
+        o.is_eq() && n < key.len()
+    })?;
+    Ok(if o.is_eq() && n < key.len() { Ordering::Less } else { o })
 }
 fn size(t: u64) -> u64 { match t { 0 | 8..=11 => 0, 1..=4 => t, 5 => 6, 6 | 7 => 8, t => (t - 12) / 2 } }
 
@@ -75,8 +123,8 @@ pub fn encode(v: &[Cell], old: bool) -> Vec<u8> {
                 t
             }
             Real(f) => { body.extend(f.to_be_bytes()); 7 }
-            Text(s) => { body.extend(s); 13 + 2 * s.len() as u64 }
-            Blob(b) => { body.extend(b); 12 + 2 * b.len() as u64 }
+            Text(s) => { body.extend_from_slice(s); 13 + 2 * s.len() as u64 }
+            Blob(b) => { body.extend_from_slice(b); 12 + 2 * b.len() as u64 }
         };
         put_varint(t, &mut head);
     }
@@ -132,7 +180,7 @@ mod tests {
                 let mut b = vec![];
                 put_varint(v, &mut b);
                 assert_eq!(varint(&b).unwrap(), (v, b.len()), "{v}");
-                let c = vec![Int(v as i64), Null, Text(vec![b'x'; s]), Blob(vec![7; 2 * s]), Real(v as f64), Int(-(v as i64 >> 1))];
+                let c = vec![Int(v as i64), Null, Text(vec![b'x'; s].into()), Blob(vec![7; 2 * s].into()), Real(v as f64), Int(-(v as i64 >> 1))];
                 for old in [false, true] { assert_eq!(decode(&encode(&c, old)).unwrap(), c) }
             }
         }
@@ -150,8 +198,8 @@ mod tests {
         assert_eq!(c(Int(-1), Real(-1.5)), Greater);
         assert_eq!(c(Int(1), Real(1.5)), Less);
         assert_eq!(c(Real(1.0), Int(1)), Equal);
-        assert_eq!(c(Int(3), Text(vec![])), Less);
-        assert_eq!(compare(&Text("aB".into()), &Text("Ab ".into()), Collation::NoCase), Less);
-        assert_eq!(compare(&Text("a".into()), &Text("a  ".into()), Collation::Rtrim), Equal);
+        assert_eq!(c(Int(3), Text(b"".as_slice().into())), Less);
+        assert_eq!(compare(&Text("aB".as_bytes().into()), &Text("Ab ".as_bytes().into()), Collation::NoCase), Less);
+        assert_eq!(compare(&Text("a".as_bytes().into()), &Text("a  ".as_bytes().into()), Collation::Rtrim), Equal);
     }
 }

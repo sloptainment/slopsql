@@ -1,0 +1,629 @@
+//! INSERT, UPDATE and DELETE: constraints, conflicts, triggers and foreign keys.
+use super::ast::*;
+use super::exec::{as_rowid, Run, Sink};
+use super::plan::*;
+use super::schema::*;
+use super::value::*;
+use super::{fail, parse, Conn, Err, Kind, Prog, Res, Undo};
+use crate::sqlite::{compare_start, decode, encode, Cell, Collation, Cursor};
+use std::rc::Rc;
+
+/// Which row of a table.
+#[derive(Clone, Debug)]
+pub enum Id { Row(i64), Key(Vec<Cell>) }
+/// A foreign key's values that had no parent when last seen.
+#[derive(Clone)]
+pub struct Due { child: Rc<Table>, fk: usize, vals: Vec<Cell> }
+struct Keys { cols: Vec<X>, filter: Option<X> }
+/// What it takes to write to a table. `new` and `old` are where its rows go in the registers.
+pub struct Target { t: Rc<Table>, new: usize, old: usize, made: Vec<(usize, X)>, defaults: Vec<Option<X>>, checks: Vec<(String, X)>, new_keys: Vec<Keys>, old_keys: Vec<Keys>, /** reads a whole row into `old` */ whole: Level }
+pub struct InsertPlan { to: Target, or: Option<Conflict>, from: Option<Sel>, /** for each column, its place in the source */ places: Vec<Option<usize>>, rowid: Option<usize>, upserts: Vec<UpsertPlan>, excluded: usize, ret: Option<Ret> }
+struct UpsertPlan { /** the row id, or an index, or any */ on: Option<Option<usize>>, any: bool, set: Option<(Vec<(usize, X)>, Option<X>)> }
+pub struct ChangePlan { to: Target, or: Option<Conflict>, source: Core_, order: Vec<Sort>, limit: Option<X>, offset: Option<X>, /** `None` deletes; the last column is the row id */ set: Option<Vec<(usize, X)>>, /** evaluated while the source is read */ early: bool, ret: Option<Ret>, width: usize }
+struct Ret { out: Vec<X>, names: Vec<String> }
+impl InsertPlan { pub fn ret_names(&self) -> Vec<String> { self.ret.as_ref().map_or(vec![], |r| r.names.clone()) } pub fn db(&self) -> usize { self.to.t.db } }
+impl ChangePlan { pub fn ret_names(&self) -> Vec<String> { self.ret.as_ref().map_or(vec![], |r| r.names.clone()) } pub fn db(&self) -> usize { self.to.t.db } }
+
+fn constraint(code: i32, m: String, how: Conflict) -> Err { Err { code, message: m, how: Some(how) } }
+
+impl Planner<'_> {
+    fn target(&mut self, t: &Rc<Table>) -> Res<Target> {
+        let n = t.cols.len() + 1;
+        let (new, old) = (self.take(n), self.take(n));
+        let none = Scope::default();
+        let scope = |base| Scope { srcs: vec![table_src(t, base, t.name.clone(), None)], ..Scope::default() };
+        let (pure, home) = (std::mem::replace(&mut self.pure, true), self.home.replace(t.db));
+        let r = (|| {
+            let defaults = t.cols.iter().map(|c| c.default.as_ref().map(|(e, _)| self.x(e, &none)).transpose()).collect::<Res<Vec<_>>>()?;
+            let checks = t.checks.iter().map(|(n, e, text)| Ok((n.clone().unwrap_or(text.clone()), self.x(e, &scope(new))?))).collect::<Res<Vec<_>>>()?;
+            let mut keys = |base: usize| -> Res<Vec<Keys>> {
+                t.indexes.iter().map(|ix| Ok(Keys { cols: ix.cols.iter().map(|(k, _)| Ok(match k { Key::Col(i) => X::Reg(base + i), Key::Rowid => X::Reg(base + t.cols.len()), Key::Expr(e) => self.x(e, &scope(base))? })).collect::<Res<_>>()?, filter: ix.filter.as_ref().map(|f| self.x(f, &scope(base))).transpose()? })).collect()
+            };
+            let (new_keys, old_keys) = (keys(new)?, keys(old)?);
+            let mut whole = self.table_level(t, old)?;
+            whole.fill_slots();
+            Ok(Target { t: t.clone(), new, old, made: self.generated(t, new, false)?, defaults, checks, new_keys, old_keys, whole })
+        })();
+        (self.pure, self.home) = (pure, home);
+        r
+    }
+    fn ret(&mut self, ret: &[Out], t: &Table, base: usize, alias: Option<&String>, frame: Option<&Scope>) -> Res<Option<Ret>> {
+        if ret.is_empty() { return Ok(None) }
+        let s = Scope { srcs: vec![table_src(t, base, alias.cloned().unwrap_or(t.name.clone()), None)], up: frame, ..Scope::default() };
+        let (mut out, mut names) = (vec![], vec![]);
+        for o in ret {
+            match o {
+                Out::Star => for (i, c) in t.cols.iter().enumerate() { out.push(X::Reg(base + i)); names.push(c.name.clone()) },
+                Out::Of(_) => return fail("RETURNING may not use \"TABLE.*\" wildcards"),
+                Out::Expr(e, n) => { out.push(self.x(e, &s)?); names.push(n.clone().unwrap_or_else(|| match &e.k { Ex::Id(v, _) => t.col(&v[v.len() - 1]).map_or(v[v.len() - 1].clone(), |i| t.cols[i].name.clone()), _ => self.sql.get(e.at.0..e.at.1).unwrap_or("").into() })) }
+            }
+        }
+        Ok(Some(Ret { out, names }))
+    }
+    fn writable(&mut self, db: Option<&str>, name: &str, event: u8) -> Res<Rc<Table>> {
+        let home = self.home.map(|h| self.c.dbs[h].name.clone());
+        let t = self.c.table(db.or(home.as_deref()), name)?;
+        if t.root == 1 { return fail(format!("table {} may not be modified", t.name)) }
+        if t.view.is_some() {
+            if !t.triggers.iter().any(|g| g.time == Time::Instead && matches!((&g.event, event), (Event::Insert, 0) | (Event::Update(_), 1) | (Event::Delete, 2))) { return fail(format!("cannot modify {} because it is a view", t.name)) }
+            return self.as_table(&t);
+        }
+        Ok(t)
+    }
+    /// A view with the columns its query has, for INSTEAD OF triggers.
+    fn as_table(&mut self, t: &Rc<Table>) -> Res<Rc<Table>> {
+        let (cols, q) = t.view.as_ref().expect("a view");
+        let keep = (self.regs, self.pure, self.home);
+        let s = { self.pure = true; self.home = Some(t.db); let r = self.select(q, None); (self.regs, self.pure, self.home) = keep; r? };
+        let names = if cols.is_empty() { s.names.clone() } else { cols.clone() };
+        let cols = names.into_iter().zip(&s.meta).map(|(name, m)| Col { name, ty: String::new(), aff: m.aff.unwrap_or(Aff::Blob), coll: Collation::Binary, not_null: None, default: None, gen: None, pk: 0 }).collect::<Vec<_>>();
+        Ok(Rc::new(Table { name: t.name.clone(), db: t.db, root: 0, stored: (0..cols.len()).collect(), cols, alias: None, auto: false, pk_conflict: Conflict::Abort, clustered: None, strict: false, indexes: vec![], checks: vec![], fks: vec![], view: t.view.clone(), triggers: t.triggers.clone(), sql: t.sql.clone() }))
+    }
+    pub fn insert(&mut self, i: &Insert, frame: Option<&Scope>) -> Res<InsertPlan> {
+        let t = self.writable(i.db.as_deref(), &i.table, 0)?;
+        let to = self.target(&t)?;
+        let (mut places, mut rowid) = (vec![None; t.cols.len()], None);
+        let open: Vec<usize> = (0..t.cols.len()).filter(|k| t.cols[*k].gen.is_none()).collect();
+        if i.cols.is_empty() { for (p, c) in open.iter().enumerate() { places[*c] = Some(p) } } else {
+            for (p, n) in i.cols.iter().enumerate() {
+                match t.col(n) {
+                    Some(c) => { if t.cols[c].gen.is_some() { return fail(format!("cannot INSERT into generated column \"{}\"", t.cols[c].name)) } if places[c].is_none() { places[c] = Some(p) } }
+                    None if ["rowid", "oid", "_rowid_"].iter().any(|w| same(w, n)) && t.clustered.is_none() => rowid = Some(p),
+                    None => return fail(format!("table {} has no column named {n}", t.name)),
+                }
+            }
+        }
+        let from = match &i.from {
+            None => { places = vec![None; t.cols.len()]; None }
+            Some(q) => {
+                let mut q2 = (**q).clone();
+                if !i.with.is_empty() { q2.with = i.with.iter().cloned().chain(q2.with).collect(); q2.recursive |= i.recursive }
+                let s = self.select(&q2, frame)?;
+                let want = if i.cols.is_empty() { open.len() } else { i.cols.len() };
+                if s.names.len() != want { return fail(if i.cols.is_empty() { format!("table {} has {want} columns but {} values were supplied", t.name, s.names.len()) } else { format!("{} values for {want} columns", s.names.len()) }) }
+                Some(s)
+            }
+        };
+        let excluded = self.take(t.cols.len() + 1);
+        let mut upserts = vec![];
+        for u in &i.upserts {
+            let (mut on, any) = (None, u.on.is_empty());
+            if !any {
+                let names: Vec<Option<usize>> = u.on.iter().map(|x| { let mut e = &x.e; while let Ex::Collate(y, _) = &e.k { e = y } match &e.k { Ex::Id(n, _) if n.len() == 1 => t.col(&n[0]).or_else(|| (same(&n[0], "rowid") && t.clustered.is_none()).then_some(t.cols.len())), _ => None } }).collect();
+                let is = |cols: Vec<usize>| cols.len() == names.len() && cols.iter().all(|c| names.contains(&Some(*c)));
+                if is(vec![t.cols.len()]) || t.alias.is_some_and(|a| is(vec![a])) || t.clustered.as_ref().is_some_and(|c| is(c.cols[..c.own].iter().filter_map(|k| if let Key::Col(i) = k.0 { Some(i) } else { None }).collect())) { on = Some(None) }
+                else if let Some(k) = t.indexes.iter().position(|ix| ix.unique.is_some() && (ix.filter.is_none() || u.filter.is_some()) && is(ix.cols[..ix.own].iter().filter_map(|k| if let Key::Col(i) = k.0 { Some(i) } else { None }).collect())) { on = Some(Some(k)) }
+                else { return fail("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint") }
+            }
+            let set = match &u.set {
+                None => None,
+                Some((a, f)) => {
+                    let alias = i.alias.clone().unwrap_or(t.name.clone());
+                    let mut mine = table_src(&t, to.old, alias, None);
+                    let mut theirs = table_src(&t, excluded, "excluded".into(), None);
+                    for c in theirs.cols.iter_mut() { c.hide = true }
+                    theirs.rowid = false;
+                    mine.rowid = true;
+                    let s = Scope { srcs: vec![mine, theirs], up: frame, ..Scope::default() };
+                    Some((self.assigns(a, &t, &s)?, f.as_ref().map(|f| self.x(f, &s)).transpose()?))
+                }
+            };
+            upserts.push(UpsertPlan { on, any, set });
+        }
+        let ret = self.ret(&i.ret, &t, to.new, i.alias.as_ref(), frame)?;
+        Ok(InsertPlan { to, or: i.or, from, places, rowid, upserts, excluded, ret })
+    }
+    fn assigns(&mut self, a: &[Assign], t: &Table, s: &Scope) -> Res<Vec<(usize, X)>> {
+        let mut out: Vec<(usize, X)> = vec![];
+        for (names, e) in a {
+            let vals: Vec<X> = if names.len() == 1 { vec![self.x(e, s)?] } else {
+                match &e.k {
+                    Ex::Row(v) if v.len() == names.len() => v.iter().map(|e| self.x(e, s)).collect::<Res<_>>()?,
+                    Ex::Sub(q) => { let q = self.sub(q, s)?; if q.sel.names.len() != names.len() { return fail(format!("{} columns assigned {} values", names.len(), q.sel.names.len())) } (0..names.len()).map(|i| X::Sub(q.clone(), i)).collect() }
+                    Ex::Row(v) => return fail(format!("{} columns assigned {} values", names.len(), v.len())),
+                    _ => return fail(format!("{} columns assigned 1 values", names.len())),
+                }
+            };
+            for (n, x) in names.iter().zip(vals) {
+                let c = match t.col(n) { Some(c) => c, None if ["rowid", "oid", "_rowid_"].iter().any(|w| same(w, n)) && t.clustered.is_none() => t.cols.len(), None => return fail(format!("no such column: {n}")) };
+                if c < t.cols.len() && t.cols[c].gen.is_some() { return fail(format!("cannot UPDATE generated column \"{}\"", t.cols[c].name)) }
+                // the last one wins
+                out.retain(|o| o.0 != c);
+                out.push((c, x));
+            }
+        }
+        Ok(out)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn changes(&mut self, t: Rc<Table>, alias: Option<&String>, with: &[Cte], recursive: bool, from: Option<&From>, filter: Option<&Expr>, set: Option<&[Assign]>, order: &[Term], limit: Option<&Expr>, offset: Option<&Expr>, ret: &[Out], or: Option<Conflict>, hint: &Hint, frame: Option<&Scope>) -> Res<ChangePlan> {
+        let mut to = self.target(&t)?;
+        let shown = alias.cloned().unwrap_or(t.name.clone());
+        // find the rows with a query over the table, and the other sources if there are any
+        let me = From::Table { db: Some(self.c.dbs[t.db].name.clone()), name: t.name.clone(), args: None, alias: Some(shown.clone()), hint: hint.clone() };
+        let from = match from { Some(f) => From::Join(Box::new(me), Box::new(f.clone()), Join::Inner, On::None), None => me };
+        let many = matches!(from, From::Join(..));
+        let id = |n: &str| Expr { k: Ex::Id(vec![shown.clone(), n.into()], false), at: (0, 0) };
+        let mut cols: Vec<Out> = vec![];
+        if t.view.is_some() { for c in &t.cols { cols.push(Out::Expr(id(&c.name), None)) } } else { match &t.clustered { Some(c) => for (k, _) in &c.cols { if let Key::Col(i) = k { cols.push(Out::Expr(id(&t.cols[*i].name), None)) } }, None => cols.push(Out::Expr(id("rowid"), None)) } }
+        let width = cols.len();
+        // values that other sources give are worked out on the spot
+        let early = many || t.view.is_some();
+        let mut targets = vec![];
+        if let (Some(a), true) = (set, early) {
+            for (names, e) in a { for (k, n) in names.iter().enumerate() {
+                let c = match t.col(n) { Some(c) => c, None if same(n, "rowid") => t.cols.len(), None => return fail(format!("no such column: {n}")) };
+                let e = if names.len() == 1 { e.clone() } else { match &e.k { Ex::Row(v) if v.len() == names.len() => v[k].clone(), _ => return fail("this form of SET with FROM is not supported yet") } };
+                targets.push(c);
+                cols.push(Out::Expr(e, None));
+            } }
+        }
+        let q = Select { with: with.to_vec(), recursive, first: Core::Query(Box::new(Query { distinct: false, cols, from: Some(from), filter: filter.cloned(), group: vec![], having: None, windows: vec![] })), rest: vec![], order: order.to_vec(), limit: limit.cloned(), offset: offset.cloned() };
+        let sel = self.select(&q, frame)?;
+        let Body::Core(source) = sel.body else { return fail("a change needs a table") };
+        let set = match set { None => None, Some(_) if early => Some(targets.iter().enumerate().map(|(i, c)| (*c, X::Lit(Int((width + i) as i64)))).collect()), Some(a) => { let s = Scope { srcs: vec![table_src(&t, to.old, shown.clone(), Some(self.c.dbs[t.db].name.clone()))], up: frame, ..Scope::default() }; Some(self.assigns(a, &t, &s)?) } };
+        let ret = self.ret(ret, &t, if set.is_some() { to.new } else { to.old }, alias, frame)?;
+        to.whole.fill_slots();
+        Ok(ChangePlan { to, or, source: *source, order: sel.order, limit: sel.limit, offset: sel.offset, set, early, ret, width })
+    }
+    pub fn update(&mut self, u: &Update, frame: Option<&Scope>) -> Res<ChangePlan> { let t = self.writable(u.db.as_deref(), &u.table, 1)?; self.changes(t, u.alias.as_ref(), &u.with, u.recursive, u.from.as_ref(), u.filter.as_ref(), Some(&u.set), &u.order, u.limit.as_ref(), u.offset.as_ref(), &u.ret, u.or, &u.hint, frame) }
+    pub fn delete(&mut self, d: &Delete, frame: Option<&Scope>) -> Res<ChangePlan> { let t = self.writable(d.db.as_deref(), &d.table, 2)?; self.changes(t, d.alias.as_ref(), &d.with, d.recursive, None, d.filter.as_ref(), None, &d.order, d.limit.as_ref(), d.offset.as_ref(), &d.ret, None, &d.hint, frame) }
+}
+
+/// What became of a row that was to be added.
+enum Added { Yes, Skipped }
+
+impl Run<'_> {
+    // ---- storage, with a way back ----
+
+    fn put(&mut self, t: &Table, id: i64, rec: &[u8], old: Option<Vec<u8>>) -> Res<()> { self.c.dbs[t.db].file.insert(t.root, id, rec)?; self.c.undo.push(Undo::Row(t.db, t.root, id, old)); Ok(()) }
+    fn key(&mut self, t: &Table, ix: &Index, k: Vec<Cell>, add: bool) -> Res<bool> {
+        let f = &mut self.c.dbs[t.db].file;
+        let done = if add { f.insert_key(ix.root, &k, &ix.parts)? } else { f.delete_key(ix.root, &k, &ix.parts)? };
+        if done { self.c.undo.push(Undo::Key(t.db, ix.root, k, ix.parts.clone(), add)) }
+        Ok(done)
+    }
+    fn keys(&mut self, k: &Keys) -> Res<Option<Vec<Cell>>> { if let Some(f) = &k.filter { if !self.holds(f)? { return Ok(None) } } k.cols.iter().map(|x| self.eval(x)).collect::<Res<_>>().map(Some) }
+    fn record(&self, to: &Target, base: usize) -> Vec<Cell> { to.t.stored.iter().map(|c| if Some(*c) == to.t.alias { Null } else { self.regs[base + c].clone() }).collect() }
+    /// Brings a whole row into `old`.
+    fn load(&mut self, to: &Target, id: &Id) -> Res<bool> {
+        match id {
+            Id::Row(i) => self.fetch(&to.whole, &to.whole.slots, &to.t, *i),
+            Id::Key(k) => {
+                let c = to.t.clustered.clone().expect("a key");
+                let mut at = Cursor::new();
+                let f = &mut self.c.dbs[to.t.db].file;
+                at.seek_key(f, to.t.root, k, &c.parts, false)?;
+                if !at.valid() { return Ok(false) }
+                let Some(v) = at.with(f, |d| if compare_start(d, k, &c.parts)?.is_eq() { decode(d).map(Some) } else { Ok(None) })? else { return Ok(false) };
+                for (i, c) in to.t.stored.iter().enumerate() { let v = match v.get(i) { Some(v) => v.clone(), None => match &to.defaults[*c] { Some(x) => { let v = self.eval(x)?; apply(v, to.t.cols[*c].aff) } None => Null } }; self.regs[to.old + c] = if to.t.cols[*c].aff == Aff::Real { if let Int(i) = v { Real(i as f64) } else { v } } else { v } }
+                for (c, x) in &to.whole.made { let v = self.eval(x)?; self.regs[to.old + c] = v }
+                Ok(true)
+            }
+        }
+    }
+    fn id_of(&self, to: &Target, base: usize) -> Id { match &to.t.clustered { None => Id::Row(to_int(&self.regs[base + to.t.cols.len()])), Some(c) => Id::Key(c.cols[..c.own].iter().filter_map(|k| if let Key::Col(i) = k.0 { Some(self.regs[base + i].clone()) } else { None }).collect()) } }
+    /// Removes the row in `old` and its index entries.
+    fn remove(&mut self, to: &Target, id: &Id) -> Res<()> {
+        for (ix, k) in to.t.indexes.iter().zip(&to.old_keys) { if let Some(k) = self.keys(k)? { self.key(&to.t, ix, k, false)?; } }
+        match id {
+            Id::Row(i) => { let f = &mut self.c.dbs[to.t.db].file; let old = f.get(to.t.root, *i)?; f.delete(to.t.root, *i)?; self.c.undo.push(Undo::Row(to.t.db, to.t.root, *i, old)) }
+            Id::Key(_) => { let c = to.t.clustered.clone().expect("a key"); let r = self.record(to, to.old); self.key(&to.t, &c, r, false)?; }
+        }
+        Ok(())
+    }
+    /// Deletes the row in `old` with all that follows from it. `false` if a trigger said to leave it.
+    fn delete_row(&mut self, to: &Target, id: &Id, triggers: bool) -> Res<bool> {
+        if triggers { if !self.fire(to, Time::Before, 2, &[])? { return Ok(false) } if !to.t.triggers.is_empty() && !self.load(to, id)? { return Ok(false) } }
+        self.remove(to, id)?;
+        self.parents(to, false)?;
+        if triggers { self.fire(to, Time::After, 2, &[])?; }
+        Ok(true)
+    }
+
+    // ---- constraints ----
+
+    /// Types, NOT NULL and CHECK for the row in `new`. `false`: leave the row out.
+    fn check(&mut self, to: &Target, or: Option<Conflict>) -> Res<bool> {
+        let t = &to.t;
+        for (i, c) in t.cols.iter().enumerate() {
+            let v = &self.regs[to.new + i];
+            if matches!(v, Null) && Some(i) != t.alias {
+                let Some(own) = c.not_null else { continue };
+                let mut how = or.unwrap_or(own);
+                if how == Conflict::Replace { match &to.defaults[i] { Some(x) => { let v = self.eval(x)?; let v = apply(v, c.aff); if !matches!(v, Null) { self.regs[to.new + i] = v; continue } how = Conflict::Abort } None => how = Conflict::Abort } }
+                if how == Conflict::Ignore { return Ok(false) }
+                return Err(constraint(1299, format!("NOT NULL constraint failed: {}.{}", t.name, c.name), how));
+            }
+            if t.strict && !matches!(v, Null) {
+                let u = c.ty.to_ascii_uppercase();
+                let ok = match &u[..] { "ANY" => true, "INT" | "INTEGER" => matches!(v, Int(_)), "REAL" => matches!(v, Real(_)), "TEXT" => matches!(v, Text(_)), _ => matches!(v, Blob(_)) };
+                if !ok { let k = match v { Int(_) => "INT", Real(_) => "REAL", Text(_) => "TEXT", _ => "BLOB" }; return Err(constraint(3091, format!("cannot store {k} value in {u} column {}.{}", t.name, c.name), or.filter(|o| *o != Conflict::Ignore && *o != Conflict::Replace).unwrap_or(Conflict::Abort))) }
+            }
+        }
+        if self.c.no_check { return Ok(true) }
+        for (n, x) in &to.checks {
+            if truth(&self.eval(x)?) == Some(false) {
+                let how = or.filter(|o| *o != Conflict::Replace).unwrap_or(Conflict::Abort);
+                if how == Conflict::Ignore { return Ok(false) }
+                return Err(constraint(275, format!("CHECK constraint failed: {n}"), how));
+            }
+        }
+        Ok(true)
+    }
+    fn make(&mut self, to: &Target) -> Res<()> { for (c, x) in &to.made { let v = self.eval(x)?; self.regs[to.new + c] = v } Ok(()) }
+    /// The row that has this key in a unique index.
+    fn twin(&mut self, t: &Table, ix: &Index, k: &[Cell]) -> Res<Option<Id>> {
+        let own = &k[..ix.own];
+        if own.iter().any(|c| matches!(c, Null)) { return Ok(None) }
+        let mut at = Cursor::new();
+        let f = &mut self.c.dbs[t.db].file;
+        at.seek_key(f, ix.root, own, &ix.parts, false)?;
+        if !at.valid() { return Ok(None) }
+        let Some(v) = at.with(f, |d| if compare_start(d, own, &ix.parts)?.is_eq() { decode(d).map(Some) } else { Ok(None) })? else { return Ok(None) };
+        Ok(Some(match &t.clustered {
+            None => Id::Row(v.last().map_or(0, to_int)),
+            Some(c) => Id::Key(c.cols[..c.own].iter().map(|(k, _)| { let at = ix.cols.iter().position(|(q, _)| matches!((k, q), (Key::Col(x), Key::Col(y)) if x == y)); at.and_then(|i| v.get(i).cloned()).unwrap_or(Null) }).collect()),
+        }))
+    }
+    fn unique_error(t: &Table, ix: Option<&Index>, how: Conflict) -> Err {
+        match ix {
+            None => { let c = t.alias.map_or("rowid".into(), |a| t.cols[a].name.clone()); constraint(if t.alias.is_some() { 1555 } else { 2579 }, format!("UNIQUE constraint failed: {}.{c}", t.name), how) }
+            Some(ix) => { let m = if ix.cols[..ix.own].iter().any(|k| matches!(k.0, Key::Expr(_))) { format!("index '{}'", ix.name) } else { ix.cols[..ix.own].iter().filter_map(|k| if let Key::Col(i) = k.0 { Some(format!("{}.{}", t.name, t.cols[i].name)) } else { None }).collect::<Vec<_>>().join(", ") }; constraint(if ix.origin == "pk" { 1555 } else { 2067 }, format!("UNIQUE constraint failed: {m}"), how) }
+        }
+    }
+    /// Writes the row in `new`, dealing with rows that are in the way. `mine` is the row that it
+    /// replaces in an UPDATE, which is still there.
+    #[allow(clippy::too_many_arguments)]
+    fn store(&mut self, to: &Target, or: Option<Conflict>, mine: Option<&Id>, upserts: &[UpsertPlan], excluded: usize, hit: &mut Option<(usize, Id)>) -> Res<Added> {
+        let t = &to.t;
+        let same_id = |a: &Id, b: &Id| match (a, b) { (Id::Row(x), Id::Row(y)) => x == y, (Id::Key(x), Id::Key(y)) => t.clustered.as_ref().is_some_and(|c| crate::sqlite::compare_keys(x, y, &c.parts).is_eq()), _ => false };
+        let id = self.id_of(to, to.new);
+        let mut keys = vec![];
+        for k in &to.new_keys { keys.push(self.keys(k)?) }
+        // rows in the way: first those that stop this one, then those it replaces
+        let mut victims: Vec<Id> = vec![];
+        let moved = mine.is_none_or(|m| !same_id(m, &id));
+        let mut clash = |run: &mut Self, ix: Option<usize>, twin: Id| -> Res<Option<Added>> {
+            if mine.is_some_and(|m| same_id(m, &twin)) { return Ok(None) }
+            if let Some(u) = upserts.iter().position(|u| u.any || u.on == Some(ix)) { let _ = excluded; *hit = Some((u, twin)); return Ok(Some(Added::Skipped)) }
+            let own = match ix { None => t.clustered.as_ref().and_then(|c| c.unique).unwrap_or(t.pk_conflict), Some(i) => t.indexes[i].unique.expect("unique") };
+            let _ = run;
+            match or.unwrap_or(own) { Conflict::Ignore => Ok(Some(Added::Skipped)), Conflict::Replace => { if !victims.iter().any(|v| same_id(v, &twin)) { victims.push(twin) } Ok(None) } how => Err(Self::unique_error(t, match ix { Some(i) => Some(&t.indexes[i]), None => t.clustered.as_deref() }, how)) }
+        };
+        if moved {
+            let there = match &id { Id::Row(i) => self.c.dbs[t.db].file.has(t.root, *i)?, Id::Key(k) => { let c = t.clustered.clone().expect("a key"); self.twin(t, &c, k)?.is_some() } };
+            if there { if let Some(a) = clash(self, None, id.clone())? { return Ok(a) } }
+        }
+        for (i, ix) in t.indexes.iter().enumerate() { if let (Some(_), Some(k)) = (ix.unique, &keys[i]) { if let Some(w) = self.twin(t, ix, k)? { if let Some(a) = clash(self, Some(i), w)? { return Ok(a) } } } }
+        let keep = if victims.is_empty() && mine.is_none() { None } else { Some(self.regs[to.old..to.old + t.cols.len() + 1].to_vec()) };
+        for v in &victims { if self.load(to, v)? { let fire = self.c.recursive; if !self.delete_row(to, v, fire)? { return Ok(Added::Skipped) } } }
+        if let (Some(k), false) = (&keep, victims.is_empty()) { self.regs[to.old..to.old + t.cols.len() + 1].clone_from_slice(k) }
+        // for an UPDATE, only the index entries that differ are touched
+        let mut kept = vec![false; keys.len()];
+        if let Some(m) = mine {
+            for (i, ix) in t.indexes.iter().enumerate() {
+                let old = self.keys(&to.old_keys[i])?;
+                if old.is_some() && old == keys[i] { kept[i] = true; continue }
+                if let Some(k) = old { self.key(t, ix, k, false)?; }
+            }
+            if moved || t.clustered.is_some() { match m { Id::Row(i) => { let f = &mut self.c.dbs[t.db].file; let old = f.get(t.root, *i)?; f.delete(t.root, *i)?; self.c.undo.push(Undo::Row(t.db, t.root, *i, old)) } Id::Key(_) => { let c = t.clustered.clone().expect("a key"); let r = self.record(to, to.old); self.key(t, &c, r, false)?; } } }
+        }
+        let rec = self.record(to, to.new);
+        match &id {
+            Id::Row(i) => { let f = &mut self.c.dbs[t.db].file; let old = if mine.is_some() && !moved { f.get(t.root, *i)? } else { None }; let b = encode(&rec, f.old_records()); self.put(t, *i, &b, old)? }
+            Id::Key(_) => { let c = t.clustered.clone().expect("a key"); self.key(t, &c, rec, true)?; }
+        }
+        for (i, k) in keys.into_iter().enumerate() { if let (Some(k), false) = (k, kept[i]) { self.key(t, &t.indexes[i].clone(), k, true)?; } }
+        Ok(Added::Yes)
+    }
+
+    // ---- statements ----
+
+    fn give(&mut self, ret: &Option<Ret>, sink: Sink) -> Res<()> { if let Some(r) = ret { let v = r.out.iter().map(|x| self.eval(x)).collect::<Res<Vec<_>>>()?; sink(self, &v)?; } Ok(()) }
+    fn count(&mut self, n: &mut i64) { *n += 1; self.c.world.total += 1 }
+    fn next_rowid(&mut self, t: &Table) -> Res<i64> {
+        let last = self.c.dbs[t.db].file.last_rowid(t.root)?;
+        if t.auto {
+            let seq = self.sequence(t)?.map_or(0, |s| s.1);
+            let m = last.unwrap_or(0).max(seq);
+            return if m == i64::MAX { Err(Err { code: 13, message: "database or disk is full".into(), how: None }) } else { Ok(m + 1) };
+        }
+        match last { None => Ok(1), Some(i64::MAX) => { for _ in 0..100 { let i = self.c.world.random() & (i64::MAX >> 1); if i > 0 && !self.c.dbs[t.db].file.has(t.root, i)? { return Ok(i) } } Err(Err { code: 13, message: "database or disk is full".into(), how: None }) } Some(i) => Ok(i.max(0) + 1) }
+    }
+    /// The row of sqlite_sequence for a table, and its number.
+    fn sequence(&mut self, t: &Table) -> Res<Option<(i64, i64)>> {
+        let Some(s) = self.c.dbs[t.db].schema.tables.get("sqlite_sequence").cloned() else { return Ok(None) };
+        let mut r = None;
+        let name = t.name.as_bytes().to_vec();
+        self.c.dbs[t.db].file.scan(s.root, &mut |id, b| { let v = decode(b)?; if matches!(v.first(), Some(Text(n)) if n[..] == name[..]) { r = Some((id, v.get(1).map_or(0, to_int))); return Ok(false) } Ok(true) })?;
+        Ok(r)
+    }
+    pub fn insert(&mut self, p: &InsertPlan, sink: Sink) -> Res<i64> {
+        let to = &p.to;
+        let t = to.t.clone();
+        // all rows first: the source may read the table that is being changed
+        let mut rows: Vec<super::Row> = vec![];
+        match &p.from { Some(s) => self.select(s, &mut |_, r| { rows.push(r.into()); Ok(true) })?, None => rows.push([].into()) }
+        let n = t.cols.len();
+        let (mut done, mut top) = (0, None);
+        let mut given: Vec<Vec<Cell>> = vec![];
+        let fires = !t.triggers.is_empty();
+        'rows: for r in rows {
+            for (i, c) in t.cols.iter().enumerate() {
+                let v = match p.places[i] { Some(k) => r[k].clone(), None => match &to.defaults[i] { Some(x) if c.gen.is_none() => self.eval(x)?, _ => Null } };
+                self.regs[to.new + i] = apply(v, c.aff);
+            }
+            let mut id = match (p.rowid, t.alias) { (Some(k), _) => r[k].clone(), (_, Some(a)) => self.regs[to.new + a].clone(), _ => Null };
+            if t.clustered.is_none() && t.view.is_none() && !matches!(id, Null) { match as_rowid(&id) { Some(i) => id = Int(i), None => return Err(Err { code: 20, message: "datatype mismatch".into(), how: None }) } }
+            if fires {
+                self.regs[to.new + n] = if matches!(id, Null) { Int(-1) } else { id.clone() };
+                if let (Some(a), true) = (t.alias, matches!(id, Null)) { self.regs[to.new + a] = Int(-1) }
+                self.make(to)?;
+                if t.view.is_some() { if self.fire(to, Time::Instead, 0, &[])? { self.count(&mut done) } continue }
+                if !self.fire(to, Time::Before, 0, &[])? { continue }
+            }
+            if t.clustered.is_none() {
+                if matches!(id, Null) { id = Int(self.next_rowid(&t)?) }
+                self.regs[to.new + n] = id.clone();
+                if let Some(a) = t.alias { self.regs[to.new + a] = id.clone() }
+            }
+            self.make(to)?;
+            if !self.check(to, p.or)? { continue }
+            let mut hit = None;
+            match self.store(to, p.or, None, &p.upserts, p.excluded, &mut hit)? {
+                Added::Yes => {}
+                Added::Skipped => {
+                    let Some((u, twin)) = hit else { continue 'rows };
+                    let Some((set, filter)) = &p.upserts[u].set else { continue 'rows };
+                    for i in 0..=n { self.regs[p.excluded + i] = self.regs[to.new + i].clone() }
+                    if !self.load(to, &twin)? { continue 'rows }
+                    if let Some(f) = filter { if !self.holds(f)? { continue 'rows } }
+                    if !self.update_row(to, &twin, set, None, None)? { continue 'rows }
+                    self.count(&mut done);
+                    if let Some(r) = &p.ret { given.push(r.out.iter().map(|x| self.eval(x)).collect::<Res<_>>()?) }
+                    continue 'rows;
+                }
+            }
+            if let (Int(i), None) = (&id, &t.clustered) { self.c.world.last = *i; top = top.max(Some(*i)) }
+            if t.auto { if let Int(i) = id { self.bump(&t, i)? } }
+            self.count(&mut done);
+            self.children(to)?;
+            if let Some(r) = &p.ret { given.push(r.out.iter().map(|x| self.eval(x)).collect::<Res<_>>()?) }
+            if fires { self.fire(to, Time::After, 0, &[])?; }
+        }
+        for g in given { sink(self, &g)?; }
+        Ok(done)
+    }
+    fn bump(&mut self, t: &Table, i: i64) -> Res<()> {
+        let Some(s) = self.c.dbs[t.db].schema.tables.get("sqlite_sequence").cloned() else { return Ok(()) };
+        let old = self.sequence(t)?;
+        if old.is_some_and(|o| o.1 >= i) { return Ok(()) }
+        let rec = encode(&[text(&t.name), Int(i)], false);
+        let (id, was) = match old { Some((id, _)) => (id, self.c.dbs[t.db].file.get(s.root, id)?), None => (self.c.dbs[t.db].file.last_rowid(s.root)?.map_or(1, |x| x + 1), None) };
+        self.put(&s, id, &rec, was)
+    }
+    /// Changes the row in `old`, whose id is `id`. `false` if it was left as it is.
+    fn update_row(&mut self, to: &Target, id: &Id, set: &[(usize, X)], vals: Option<&[Cell]>, or: Option<Conflict>) -> Res<bool> {
+        let t = to.t.clone();
+        let n = t.cols.len();
+        let mut new = self.regs[to.old..=to.old + n].to_vec();
+        for (c, x) in set {
+            let v = match vals { Some(v) => { let X::Lit(Int(i)) = x else { unreachable!() }; v[*i as usize].clone() } None => self.eval(x)? };
+            if *c == n || Some(*c) == t.alias {
+                let Some(i) = as_rowid(&v) else { return Err(Err { code: 20, message: "datatype mismatch".into(), how: None }) };
+                new[n] = Int(i);
+                if let Some(a) = t.alias { new[a] = Int(i) }
+            } else { new[*c] = apply(v, t.cols[*c].aff) }
+        }
+        for (i, v) in new.into_iter().enumerate() { self.regs[to.new + i] = v }
+        self.make(to)?;
+        let changed: Vec<usize> = set.iter().map(|s| s.0).collect();
+        if t.view.is_some() { return self.fire(to, Time::Instead, 1, &changed) }
+        if !t.triggers.is_empty() {
+            if !self.fire(to, Time::Before, 1, &changed)? { return Ok(false) }
+            // the trigger may have changed the row, or removed it
+            if !self.load(to, id)? { return Ok(false) }
+        }
+        if !self.check(to, or)? { return Ok(false) }
+        let mut hit = None;
+        if matches!(self.store(to, or, Some(id), &[], 0, &mut hit)?, Added::Skipped) { return Ok(false) }
+        self.children(to)?;
+        self.parents(to, true)?;
+        if !t.triggers.is_empty() { self.fire(to, Time::After, 1, &changed)?; }
+        Ok(true)
+    }
+    pub fn change(&mut self, p: &ChangePlan, sink: Sink) -> Res<i64> {
+        let to = &p.to;
+        let t = to.t.clone();
+        // which rows, and for some statements with what
+        let mut rows: Vec<super::Row> = vec![];
+        let c = &p.source;
+        // deleting everything needs no look at the rows
+        let plain = p.set.is_none() && p.ret.is_none() && t.triggers.is_empty() && p.order.is_empty() && p.limit.is_none() && c.pre.is_empty() && c.levels.len() == 1 && c.levels[0].tests.is_empty() && t.view.is_none() && !(self.c.foreign_keys && self.c.referenced(&t));
+        if plain && matches!(&c.levels[0].access, Access::Scan(_)) || plain && matches!(&c.levels[0].access, Access::Index { eq, lo: None, hi: None, .. } if eq.is_empty()) {
+            let n = self.c.dbs[t.db].file.count(t.root)? as i64;
+            let f = &mut self.c.dbs[t.db].file;
+            self.c.undo.push(Undo::All(t.db, Box::new(f.snapshot())));
+            f.clear(t.root)?;
+            for ix in &t.indexes { f.clear(ix.root)? }
+            self.c.world.total += n;
+            return Ok(n);
+        }
+        let sel = Sel { names: vec![String::new(); c.out.len()], meta: vec![], body: Body::Values(vec![]), order: vec![], limit: None, offset: None };
+        let _ = sel;
+        self.gather(p, &mut rows)?;
+        let mut done = 0;
+        let mut given: Vec<Vec<Cell>> = vec![];
+        let mut seen = std::collections::HashSet::new();
+        for r in rows {
+            let id = match (&t.clustered, t.view.is_some()) { (_, true) => Id::Row(0), (None, _) => Id::Row(to_int(&r[0])), _ => Id::Key(r[..p.width].to_vec()) };
+            if p.early && t.view.is_none() { let mut k = vec![]; for c in &r[..p.width] { super::func::hash_key(c, Collation::Binary, &mut k) } if !seen.insert(k) { continue } }
+            if t.view.is_some() { for (i, v) in r[..p.width].iter().enumerate() { self.regs[to.old + i] = v.clone() } } else if !self.load(to, &id)? { continue }
+            let ok = match &p.set { Some(s) => self.update_row(to, &id, s, p.early.then_some(&r[..]), p.or)?, None if t.view.is_some() => self.fire(to, Time::Instead, 2, &[])?, None => self.delete_row(to, &id, true)? };
+            if !ok { continue }
+            self.count(&mut done);
+            if let Some(r) = &p.ret { given.push(r.out.iter().map(|x| self.eval(x)).collect::<Res<_>>()?) }
+        }
+        for g in given { sink(self, &g)?; }
+        let _ = &p.ret;
+        Ok(done)
+    }
+    fn gather(&mut self, p: &ChangePlan, rows: &mut Vec<super::Row>) -> Res<()> {
+        let num = |run: &mut Self, x: &Option<X>| -> Res<Option<i64>> { match x { Some(x) => { let v = run.eval(x)?; match apply(v, Aff::Numeric) { Int(i) => Ok(Some(i)), _ => Err(Err { code: 20, message: "datatype mismatch".into(), how: None }) } } None => Ok(None) } };
+        let (limit, skip) = (num(self, &p.limit)?, num(self, &p.offset)?);
+        self.plain_core(&p.source, &mut |_, r| { rows.push(r.into()); Ok(true) })?;
+        if !p.order.is_empty() { rows.sort_by(|a, b| p.order.iter().map(|o| super::exec::sort_cmp(&a[o.x], &b[o.x], o.desc, o.first, o.coll)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)) }
+        if let Some(s) = skip { rows.drain(..(s.max(0) as usize).min(rows.len())); }
+        if let Some(l) = limit.filter(|l| *l >= 0) { rows.truncate(l as usize) }
+        Ok(())
+    }
+
+    // ---- triggers ----
+
+    /// Runs the triggers of an event (0 insert, 1 update, 2 delete) on the rows in `old` and
+    /// `new`. `false` if one said RAISE(IGNORE).
+    fn fire(&mut self, to: &Target, time: Time, event: u8, changed: &[usize]) -> Res<bool> {
+        let t = &to.t;
+        let wants = |g: &Trigger| g.time == time && match (&g.event, event) { (Event::Insert, 0) | (Event::Delete, 2) => true, (Event::Update(v), 1) => v.is_empty() || v.iter().any(|n| t.col(n).is_some_and(|c| changed.contains(&c))), _ => false };
+        if !t.triggers.iter().any(|g| wants(g)) { return Ok(true) }
+        let n = t.cols.len() + 1;
+        for g in t.triggers.iter().rev().filter(|g| wants(g)).cloned().collect::<Vec<_>>() {
+            let key = (Rc::as_ptr(&g) as usize, event);
+            // a trigger does not set itself off again unless that was asked for
+            if !self.c.recursive && self.c.firing.contains(&key.0) { continue }
+            if self.c.depth >= 1000 { return fail("too many levels of trigger recursion") }
+            let progs = match self.c.programs.get(&key) { Some(p) => p.clone(), None => {
+                let p = Rc::new(self.c.trigger(&g, t)?);
+                self.c.programs.insert(key, p.clone());
+                p
+            } };
+            let mut frame: Vec<Cell> = Vec::with_capacity(2 * n);
+            frame.extend(if event == 0 { vec![Null; n] } else { self.regs[to.old..to.old + n].to_vec() });
+            frame.extend(if event == 2 { vec![Null; n] } else { self.regs[to.new..to.new + n].to_vec() });
+            self.c.depth += 1;
+            self.c.firing.push(key.0);
+            let last = self.c.world.last;
+            let r = (|| {
+                for (i, p) in progs.iter().enumerate() {
+                    let mut ok = true;
+                    let changes = self.c.start(p, frame.clone(), Rc::from([]), &mut |_, r| { if i == 0 { ok = truth(&r[0]) == Some(true) } Ok(true) })?;
+                    if i == 0 && !ok { break }
+                    if i > 0 { self.c.world.changes = changes }
+                }
+                Ok(())
+            })();
+            self.c.world.last = last;
+            self.c.depth -= 1;
+            self.c.firing.pop();
+            match r { Err(Err { how: Some(Conflict::Ignore), code: 1, .. }) => return Ok(false), r => r? }
+        }
+        Ok(true)
+    }
+
+    // ---- foreign keys ----
+
+    /// The row in `new` must have its parents, now or when it is checked again.
+    fn children(&mut self, to: &Target) -> Res<()> {
+        if !self.c.foreign_keys || to.t.fks.is_empty() { return Ok(()) }
+        for (i, f) in to.t.fks.iter().enumerate() {
+            let vals: Vec<Cell> = f.cols.iter().map(|c| self.regs[to.new + c].clone()).collect();
+            if vals.iter().any(|v| matches!(v, Null)) { continue }
+            let d = Due { child: to.t.clone(), fk: i, vals };
+            if !self.c.has_parent(&d)? { self.c.owe(d) }
+        }
+        Ok(())
+    }
+    /// The row in `old` is gone or has changed: see to the rows that point to it.
+    fn parents(&mut self, to: &Target, update: bool) -> Res<()> {
+        if !self.c.foreign_keys { return Ok(()) }
+        for (child, i) in self.c.pointing(&to.t) {
+            let f = &child.fks[i];
+            let refs = self.c.refs(&child, f, &to.t)?;
+            let old: Vec<Cell> = refs.iter().map(|c| self.regs[to.old + c].clone()).collect();
+            if old.iter().any(|v| matches!(v, Null)) { continue }
+            let new: Vec<Cell> = refs.iter().map(|c| self.regs[to.new + c].clone()).collect();
+            if update && refs.iter().zip(old.iter().zip(&new)).all(|(c, (a, b))| crate::sqlite::compare(a, b, to.t.cols[*c].coll).is_eq()) { continue }
+            let act = if update { f.f.update } else { f.f.delete };
+            let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+            let col = |k: usize| q(&child.cols[f.cols[k]].name);
+            let wher = |from: usize| (0..old.len()).map(|k| format!("{} = ?{}", col(k), from + k + 1)).collect::<Vec<_>>().join(" AND ");
+            let name = q(&child.name);
+            let d = Due { child: child.clone(), fk: i, vals: old.clone() };
+            if self.c.depth > 1000 { return fail("too many levels of trigger recursion") }
+            self.c.depth += 1;
+            let r = match act {
+                Action::None => { if self.c.has_child(&d)? && !self.c.has_parent(&d)? { self.c.owe(d) } Ok(vec![]) }
+                Action::Restrict => if self.c.has_child(&d)? { Err(constraint(1811, "FOREIGN KEY constraint failed".into(), Conflict::Abort)) } else { Ok(vec![]) },
+                Action::Cascade if !update => self.c.inner(&format!("DELETE FROM {name} WHERE {}", wher(0)), child.db, &old),
+                Action::Cascade => { let set = (0..new.len()).map(|k| format!("{} = ?{}", col(k), k + 1)).collect::<Vec<_>>().join(", "); let b: Vec<Cell> = new.iter().chain(&old).cloned().collect(); self.c.inner(&format!("UPDATE {name} SET {set} WHERE {}", wher(new.len())), child.db, &b) }
+                Action::Null | Action::Default => { let set = (0..old.len()).map(|k| format!("{} = {}", col(k), if act == Action::Null { "NULL".to_string() } else { child.cols[f.cols[k]].default.as_ref().map_or("NULL".into(), |d| format!("({})", d.1)) })).collect::<Vec<_>>().join(", "); self.c.inner(&format!("UPDATE {name} SET {set} WHERE {}", wher(0)), child.db, &old) }
+            };
+            self.c.depth -= 1;
+            r?;
+        }
+        Ok(())
+    }
+}
+
+impl Conn {
+    /// WHEN and the statements of a trigger, which see OLD and NEW as sources further out.
+    pub(super) fn trigger(&mut self, g: &Trigger, t: &Rc<Table>) -> Res<Vec<Prog>> {
+        let n = t.cols.len() + 1;
+        let old = (g.event != Event::Insert).then(|| table_src(t, 0, "old".into(), None));
+        let new = (g.event != Event::Delete).then(|| table_src(t, n, "new".into(), None));
+        let s = Scope { srcs: old.into_iter().chain(new).collect(), ..Scope::default() };
+        let yes = Expr { k: Ex::Lit(Int(1)), at: (0, 0) };
+        let when = Stmt::Select(Rc::new(Select { first: Core::Values(vec![vec![g.when.clone().unwrap_or(yes)]]), ..Select::default() }));
+        std::iter::once(&when).chain(&g.body).map(|b| self.compile(b, "", Some(&s), 2 * n, true, Some(t.db))).collect()
+    }
+    /// Foreign keys that refer to a table.
+    fn pointing(&self, t: &Table) -> Vec<(Rc<Table>, usize)> { let s = &self.dbs[t.db].schema; s.names.iter().filter_map(|n| s.tables.get(n)).flat_map(|c| c.fks.iter().enumerate().filter(|(_, f)| same(&f.f.table, &t.name)).map(|(i, _)| (c.clone(), i))).collect() }
+    pub fn referenced(&self, t: &Table) -> bool { !self.pointing(t).is_empty() || !t.fks.is_empty() && !self.later.is_empty() }
+    fn refs(&self, child: &Table, f: &Fk, parent: &Table) -> Res<Vec<usize>> {
+        let bad = || fail(format!("foreign key mismatch - \"{}\" referencing \"{}\"", child.name, f.f.table));
+        let v = if f.f.refs.is_empty() { parent.pk() } else { match f.f.refs.iter().map(|n| parent.col(n)).collect::<Option<Vec<_>>>() { Some(v) => v, None => return bad() } };
+        let is = |ix: &Index| ix.unique.is_some() && ix.filter.is_none() && ix.own == v.len() && v.iter().all(|c| ix.cols[..ix.own].iter().any(|(k, _)| matches!(k, Key::Col(i) if i == c)));
+        if v.len() != f.cols.len() || !(v.len() == 1 && parent.alias == Some(v[0]) || parent.clustered.as_ref().is_some_and(|c| is(c)) || parent.indexes.iter().any(|i| is(i))) { return bad() }
+        Ok(v)
+    }
+    fn has_parent(&mut self, d: &Due) -> Res<bool> {
+        let f = &d.child.fks[d.fk];
+        let Some(p) = self.dbs[d.child.db].schema.tables.get(&f.f.table.to_lowercase()).cloned() else { return fail(format!("no such table: main.{}", f.f.table)) };
+        let refs = self.refs(&d.child, f, &p)?;
+        let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let vals: Vec<Cell> = d.vals.iter().zip(&refs).map(|(v, c)| apply(v.clone(), p.cols[*c].aff)).collect();
+        let sql = format!("SELECT 1 FROM {} WHERE {} LIMIT 1", q(&p.name), refs.iter().enumerate().map(|(k, c)| format!("{} = ?{}", q(&p.cols[*c].name), k + 1)).collect::<Vec<_>>().join(" AND "));
+        Ok(!self.inner(&sql, p.db, &vals)?.is_empty())
+    }
+    fn has_child(&mut self, d: &Due) -> Res<bool> {
+        let (c, f) = (&d.child, &d.child.fks[d.fk]);
+        let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+        let sql = format!("SELECT 1 FROM {} WHERE {} LIMIT 1", q(&c.name), f.cols.iter().enumerate().map(|(k, i)| format!("{} = ?{}", q(&c.cols[*i].name), k + 1)).collect::<Vec<_>>().join(" AND "));
+        Ok(!self.inner(&sql, c.db, &d.vals)?.is_empty())
+    }
+    fn owe(&mut self, d: Due) { if self.defer || d.child.fks[d.fk].f.deferred { self.later.push(d) } else { self.due.push(d) } }
+    pub fn settle_due(&mut self) -> Res<()> { let v = std::mem::take(&mut self.due); self.check_due(&v) }
+    pub fn check_due(&mut self, v: &[Due]) -> Res<()> { for d in v { if self.has_child(d)? && !self.has_parent(d)? { return Err(constraint(787, "FOREIGN KEY constraint failed".into(), Conflict::Abort)) } } Ok(()) }
+}
+#[allow(dead_code)]
+fn unused(_: &Kind) { let _ = parse::expression; }

@@ -1,8 +1,10 @@
 //! Runs SQLite's logic tests on slopsql and on SQLite, and counts where they agree.
 //!
-//!   cargo run --release --bin slt FILE...
+//!   cargo run --release --bin slt [ansi] FILE...     `ansi` for slopsql's own dialect
 use rusqlite::{types::ValueRef, Connection};
 use slopsql::engine::{Engine, Outcome, Value};
+use slopsql::lite::Conn;
+use slopsql::sqlite::Cell;
 use std::collections::BTreeMap;
 
 fn num(f: f64) -> String { format!("{f:.3}") }
@@ -22,11 +24,17 @@ fn slop(e: &mut Engine, sql: &str) -> Result<Vec<Vec<String>>, String> {
         Outcome::Rows { cols, rows } => Ok(rows.iter().map(|r| r.iter().zip(cols.iter()).map(|(v, c)| match v { Value::Null => "NULL".into(), Value::Bool(b) => num(*b as u8 as f64), v if c.1.is_num() => num(v.f64()), v => v.show(c.1) }).collect()).collect()),
     }
 }
+fn mine(c: &mut Conn, sql: &str) -> Result<Vec<Vec<String>>, String> {
+    let o = c.query(sql, &[]).map_err(|e| e.message)?;
+    Ok(o.rows.iter().map(|r| r.iter().map(|c| match c { Cell::Null => "NULL".into(), Cell::Int(i) => num(*i as f64), Cell::Real(f) => num(*f), Cell::Text(t) => String::from_utf8_lossy(t).into_owned(), Cell::Blob(b) => format!("{b:?}") }).collect()).collect())
+}
 fn run() {
+    let ansi = std::env::args().nth(1).is_some_and(|a| a == "ansi");
     let (mut total, mut why): ([usize; 4], BTreeMap<String, (usize, String)>) = ([0; 4], BTreeMap::new());
-    for f in std::env::args().skip(1) {
+    for f in std::env::args().skip(1 + ansi as usize) {
         let text = std::fs::read_to_string(&f).unwrap();
         let (c, mut e) = (Connection::open_in_memory().unwrap(), Engine::new());
+        let mut m = Conn::memory();
         // same, refused, different answer, should have failed
         let mut n = [0usize; 4];
         for r in text.replace('\r', "").split("\n\n").take(4000) {
@@ -38,7 +46,7 @@ fn run() {
             }
             let Some(h) = lines.first().copied().filter(|h| !skip && (h.starts_with("statement") || h.starts_with("query"))) else { continue };
             let sql = lines[1..].iter().take_while(|l| **l != "----").copied().collect::<Vec<_>>().join("\n");
-            let (mut a, mut b) = (slop(&mut e, &sql), lite(&c, &sql));
+            let (mut a, mut b) = (if ansi { slop(&mut e, &sql) } else { mine(&mut m, &sql) }, lite(&c, &sql));
             if !h.contains(" nosort") { for v in [&mut a, &mut b].into_iter().flatten() { v.sort() } }
             let k = match (&a, &b) { (Ok(x), Ok(y)) => if x == y || h.starts_with("statement") { 0 } else { 2 }, (Err(_), Err(_)) => 0, (Err(_), Ok(_)) => 1, (Ok(_), Err(_)) => 3 };
             n[k] += 1;

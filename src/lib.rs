@@ -9,6 +9,7 @@ pub mod engine;
 pub mod grammar;
 pub mod host;
 pub mod lex;
+pub mod lite;
 pub mod rules;
 pub mod pg;
 pub mod sqlite;

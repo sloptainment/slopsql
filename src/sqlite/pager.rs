@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 pub const MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -21,7 +22,8 @@ fn write_at(f: &fs::File, b: &[u8], at: u64) -> std::io::Result<()> { #[cfg(unix
 
 /// A connection to a SQLite database file.
 pub struct File {
-    file: fs::File,
+    /// `None` for a database that is only in memory
+    disk: Option<fs::File>,
     path: PathBuf,
     lock: Lock,
     /// how long to wait for other connections
@@ -35,48 +37,64 @@ pub struct File {
     /// pages when the transaction began
     was: u32,
     /// b-tree pages read or changed
-    pub(super) nodes: HashMap<u32, Node>,
+    pub(super) nodes: HashMap<u32, Rc<Node>, std::hash::BuildHasherDefault<crate::earley::Fx>>,
     pub(super) touched: BTreeSet<u32>,
     /// other pages that changed: overflow, free list, pointer map
     pub(super) plain: BTreeMap<u32, Vec<u8>>,
     /// pages freed in this transaction
     pub(super) freed: BTreeSet<u32>,
     writing: bool,
+    /// for a database in memory, which has no locks
+    reading: bool,
     /// counts the times that cached pages were dropped
     pub epoch: u64,
     seen: Option<[u8; 100]>,
+    /// page size for a new database
+    fresh: usize,
 }
+
+/// A database at some moment.
+pub struct Snapshot { nodes: HashMap<u32, Rc<Node>, std::hash::BuildHasherDefault<crate::earley::Fx>>, touched: BTreeSet<u32>, plain: BTreeMap<u32, Vec<u8>>, freed: BTreeSet<u32>, head: [u8; 100], count: u32, writing: bool, size: (usize, usize) }
 
 impl File {
     /// Opens a database, or starts one if the file is missing or empty.
     pub fn open(path: impl AsRef<Path>) -> Res<File> {
         let path = path.as_ref().to_path_buf();
         let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
-        Ok(File { file, path, lock: Lock::new(), patience: Duration::from_secs(5), head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, nodes: HashMap::new(), touched: BTreeSet::new(), plain: BTreeMap::new(), freed: BTreeSet::new(), writing: false, epoch: 0, seen: None })
+        Ok(File::with(Some(file), path))
+    }
+    /// A database that lives as long as this does.
+    pub fn memory() -> File { File::with(None, PathBuf::new()) }
+    fn with(disk: Option<fs::File>, path: PathBuf) -> File {
+        File { disk, path, lock: Lock::new(), patience: Duration::from_secs(5), head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, nodes: HashMap::default(), touched: BTreeSet::new(), plain: BTreeMap::new(), freed: BTreeSet::new(), writing: false, reading: false, epoch: 0, seen: None, fresh: 4096 }
     }
     /// Is this the start of a SQLite database?
     pub fn is(path: impl AsRef<Path>) -> bool {
         let mut b = [0; 16];
         fs::File::open(path).is_ok_and(|f| std::io::Read::take(f, 16).read_exact_into(&mut b)) && b == *MAGIC
     }
+    fn disk(&self) -> &fs::File { self.disk.as_ref().expect("only called for files") }
+    pub fn in_memory(&self) -> bool { self.disk.is_none() }
+    pub fn path(&self) -> &Path { &self.path }
     fn beside(&self, end: &str) -> PathBuf { let mut p = self.path.clone().into_os_string(); p.push(end); p.into() }
     fn wait(&mut self, to: Level) -> Res<()> {
         let start = Instant::now();
-        while !self.lock.up(&self.file, to)? {
+        while !self.lock.up(self.disk.as_ref().expect("a file"), to)? {
             if start.elapsed() >= self.patience { return Err(Error::Busy) }
             std::thread::sleep(Duration::from_millis(2));
         }
         Ok(())
     }
-    pub fn in_read(&self) -> bool { self.lock.level() > Level::None }
+    pub fn in_read(&self) -> bool { self.reading || self.lock.level() > Level::None }
     pub fn in_write(&self) -> bool { self.writing }
 
     /// Starts to read: until `end`, nobody else can change the file.
     pub fn begin_read(&mut self) -> Res<()> {
         if self.in_read() { return Ok(()) }
+        if self.disk.is_none() { self.reading = true; return Ok(()) }
         self.wait(Level::Shared)?;
         let r = self.recover().and_then(|_| self.look());
-        if r.is_err() { self.lock.down(&self.file, Level::None)? }
+        if r.is_err() { self.lock.down(self.disk.as_ref().expect("a file"), Level::None)? }
         r
     }
     /// Starts to write: others can still read until the commit.
@@ -85,45 +103,60 @@ impl File {
         let fresh = !self.in_read();
         self.begin_read()?;
         let r = self.start_write();
-        if r.is_err() && fresh { self.lock.down(&self.file, Level::None)? }
+        if r.is_err() && fresh { self.lock.down(self.disk.as_ref().expect("a file"), Level::None)? }
         r
     }
     fn start_write(&mut self) -> Res<()> {
-        if self.lock.level() < Level::Reserved {
+        if self.disk.is_some() && self.lock.level() < Level::Reserved {
             // somebody writing now will want this lock to go, so do not wait while holding it
-            if !self.lock.up(&self.file, Level::Reserved)? { return Err(Error::Busy) }
+            if !self.lock.up(self.disk.as_ref().expect("a file"), Level::Reserved)? { return Err(Error::Busy) }
         }
-        if self.count > 0 && self.head[18] > 2 { self.lock.down(&self.file, Level::Shared)?; return Err(Error::Unsupported("writing a file made by a newer SQLite")) }
-        if self.count > 0 && be(&self.head, 56) > 1 { self.lock.down(&self.file, Level::Shared)?; return Err(Error::Unsupported("writing a UTF-16 database")) }
+        if self.count > 0 && self.head[18] > 2 { self.lock.down(self.disk.as_ref().expect("a file"), Level::Shared)?; return Err(Error::Unsupported("writing a file made by a newer SQLite")) }
+        if self.count > 0 && be(&self.head, 56) > 1 { self.lock.down(self.disk.as_ref().expect("a file"), Level::Shared)?; return Err(Error::Unsupported("writing a UTF-16 database")) }
         self.writing = true;
         self.was = self.count;
         if self.count == 0 {
             self.head[..16].copy_from_slice(MAGIC);
-            self.head[16..24].copy_from_slice(&[16, 0, 1, 1, 0, 64, 32, 32]);
+            self.head[16..24].copy_from_slice(&[(self.fresh >> 8) as u8, (self.fresh >> 16) as u8, 1, 1, 0, 64, 32, 32]);
             put(&mut self.head, 44, 4);
             put(&mut self.head, 56, 1);
-            (self.size, self.room, self.count) = (4096, 4096, 1);
-            self.nodes.insert(1, Node::empty(true, true));
+            (self.size, self.room, self.count) = (self.fresh, self.fresh, 1);
+            self.nodes.insert(1, Rc::new(Node::empty(true, true)));
             self.touched.insert(1);
         }
         Ok(())
     }
     /// Ends reading, giving up changes that were not committed.
     pub fn end(&mut self) -> Res<()> {
+        if self.disk.is_none() { self.reading = false; return Ok(()) }
         // writers in WAL mode do not always change the header, which is what `look` goes by
         if self.writing || self.head[19] == 2 { self.forget() }
-        self.lock.down(&self.file, Level::None)?;
+        self.lock.down(self.disk.as_ref().expect("a file"), Level::None)?;
         Ok(())
     }
-    /// Gives up the changes since `begin_write`.
+    /// The state now, to go back to within this transaction.
+    pub fn snapshot(&self) -> Snapshot { Snapshot { nodes: self.nodes.clone(), touched: self.touched.clone(), plain: self.plain.clone(), freed: self.freed.clone(), head: self.head, count: self.count, writing: self.writing, size: (self.size, self.room) } }
+    pub fn restore(&mut self, s: Snapshot) { (self.nodes, self.touched, self.plain, self.freed, self.head, self.count, self.writing, (self.size, self.room)) = (s.nodes, s.touched, s.plain, s.freed, s.head, s.count, s.writing, s.size); self.epoch += 1 }
+    /// Takes the pages of another database in place of its own, as VACUUM does.
+    pub fn adopt(&mut self, o: File) {
+        let keep = self.head;
+        (self.nodes, self.plain, self.head, self.size, self.room, self.count) = (o.nodes, o.plain, o.head, o.size, o.room, o.count);
+        // versions, and what the user has set
+        for at in [18, 19, 24, 25, 26, 27, 40, 41, 42, 43, 48, 49, 50, 51, 60, 61, 62, 63, 68, 69, 70, 71] { self.head[at] = keep[at] }
+        self.freed.clear();
+        self.touched = self.nodes.keys().copied().collect();
+        self.epoch += 1;
+    }
+    /// Gives up the changes since `begin_write`. A database in memory has nothing to go back to: take a `Snapshot` before changing it.
     pub fn rollback(&mut self) -> Res<()> {
+        if self.disk.is_none() { self.writing = false; return Ok(()) }
         self.forget();
         self.ease()?;
         self.look()
     }
     /// Back to reading after a write. In WAL mode others would write while this one reads, so
     /// there the file stays closed to them.
-    fn ease(&mut self) -> Res<()> { if self.head[19] != 2 { self.lock.down(&self.file, Level::Shared)? } Ok(()) }
+    fn ease(&mut self) -> Res<()> { if self.head[19] != 2 { self.lock.down(self.disk.as_ref().expect("a file"), Level::Shared)? } Ok(()) }
     fn forget(&mut self) {
         self.nodes.clear();
         self.touched.clear();
@@ -136,11 +169,11 @@ impl File {
 
     /// Reads the header, and drops cached pages if another connection has written since.
     fn look(&mut self) -> Res<()> {
-        let len = self.file.metadata()?.len();
+        let len = self.disk().metadata()?.len();
         if len == 0 { if self.seen.is_some() || self.count > 0 { self.forget() } self.count = 0; self.head = [0; 100]; return Ok(()) }
         if len < 512 { return corrupt("the file is shorter than a page") }
         let mut h = [0; 100];
-        read_at(&self.file, &mut h, 0)?;
+        read_at(self.disk(), &mut h, 0)?;
         if self.seen == Some(h) { return Ok(()) }
         self.forget();
         if h[..16] != *MAGIC { return corrupt("the file is not a database") }
@@ -161,17 +194,17 @@ impl File {
 
     fn recover(&mut self) -> Res<()> {
         let journal = self.beside("-journal");
-        if fs::metadata(&journal).is_ok_and(|m| m.len() > 0) && !self.lock.reserved_elsewhere(&self.file)? {
+        if fs::metadata(&journal).is_ok_and(|m| m.len() > 0) && !self.lock.reserved_elsewhere(self.disk())? {
             self.wait_alone()?;
             // it may be gone by now
             match fs::read(&journal) { Ok(j) => { self.roll_back(&j)?; fs::remove_file(&journal)?; self.sync_dir()? } Err(e) if e.kind() == ErrorKind::NotFound => {} Err(e) => return Err(e.into()) }
             self.seen = None;
-            self.lock.down(&self.file, Level::Shared)?;
+            self.lock.down(self.disk.as_ref().expect("a file"), Level::Shared)?;
         }
         // a WAL may also be there for a file whose header is only in the WAL
         let wal = self.beside("-wal");
         let mut v = [0; 2];
-        let marked = read_at(&self.file, &mut v, 18).is_ok() && v[1] == 2;
+        let marked = read_at(self.disk(), &mut v, 18).is_ok() && v[1] == 2;
         if marked || fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
             // Connections in WAL mode hold SHARED for as long as they are open. Alone, this one
             // needs no part in their shared memory, and can move the WAL into the file.
@@ -182,7 +215,7 @@ impl File {
     }
     fn wait_alone(&mut self) -> Res<()> {
         let r = self.wait(Level::Exclusive);
-        if r.is_err() { self.lock.down(&self.file, Level::None)? }
+        if r.is_err() { self.lock.down(self.disk.as_ref().expect("a file"), Level::None)? }
         r
     }
     /// Puts the pages in a journal back.
@@ -213,12 +246,12 @@ impl File {
                 let (p, data, sum) = (be(r, 0), &r[4..4 + size], be(r, 4 + size));
                 if p == 0 || checksum(nonce, data) != sum { break }
                 // only the first copy of a page is from before the transaction
-                if p <= first.expect("set").0 && done.insert(p) { write_at(&self.file, data, (p as u64 - 1) * size as u64)? }
+                if p <= first.expect("set").0 && done.insert(p) { write_at(self.disk(), data, (p as u64 - 1) * size as u64)? }
                 at += size + 8;
             }
             at = at.next_multiple_of(sector);
         }
-        if let Some((pages, _, size)) = first { self.file.set_len(pages as u64 * size as u64)?; self.file.sync_all()? }
+        if let Some((pages, _, size)) = first { self.disk().set_len(pages as u64 * size as u64)?; self.disk().sync_all()? }
         Ok(())
     }
     /// Copies the last committed version of each page in a WAL to the file.
@@ -250,9 +283,9 @@ impl File {
             at += 24 + size;
         }
         let Some(count) = count else { return Ok(()) };
-        for (p, at) in pages { if p <= count { write_at(&self.file, &w[at..at + size], (p as u64 - 1) * size as u64)? } }
-        self.file.set_len(count as u64 * size as u64)?;
-        self.file.sync_all()?;
+        for (p, at) in pages { if p <= count { write_at(self.disk(), &w[at..at + size], (p as u64 - 1) * size as u64)? } }
+        self.disk().set_len(count as u64 * size as u64)?;
+        self.disk().sync_all()?;
         Ok(())
     }
     fn sync_dir(&self) -> Res<()> {
@@ -267,6 +300,7 @@ impl File {
     /// there for the next connection to put things back.
     pub fn commit(&mut self) -> Res<()> {
         if !self.writing { return Ok(()) }
+        if self.disk.is_none() { self.writing = false; self.touched.clear(); self.freed.clear(); return Ok(()) }
         if self.touched.is_empty() && self.plain.is_empty() { self.writing = false; return self.ease() }
         let n = be(&self.head, 24).wrapping_add(1);
         for (at, v) in [(24, n), (28, self.count), (92, n), (96, 3045000)] { put(&mut self.head, at, v) }
@@ -283,7 +317,7 @@ impl File {
         if r.is_err() {
             // the file may be half written; the journal stays and is rolled back on the next read
             self.forget();
-            self.lock.down(&self.file, Level::None)?;
+            self.lock.down(self.disk.as_ref().expect("a file"), Level::None)?;
             return r;
         }
         self.seen = Some(self.head);
@@ -301,7 +335,7 @@ impl File {
         let n = old.len() as u32;
         let mut b = vec![0; self.size];
         for p in old {
-            read_at(&self.file, &mut b, (p as u64 - 1) * self.size as u64)?;
+            read_at(self.disk(), &mut b, (p as u64 - 1) * self.size as u64)?;
             j.extend(p.to_be_bytes());
             j.extend(&b);
             j.extend(checksum(nonce, &b).to_be_bytes());
@@ -311,9 +345,9 @@ impl File {
         // the count goes in once the pages are safe, so that a torn journal is an empty one
         if let Err(e) = f.write_all(&j).and_then(|_| f.sync_all()).and_then(|_| write_at(&f, &n.to_be_bytes(), 8)).and_then(|_| f.sync_all()) { let _ = fs::remove_file(path); return Err(e.into()) }
         if let Err(e) = self.sync_dir().and_then(|_| self.wait(Level::Exclusive)) { let _ = fs::remove_file(path); return Err(e) }
-        for (p, b) in out { write_at(&self.file, b, (*p as u64 - 1) * self.size as u64)? }
-        if self.count < self.was { self.file.set_len(self.count as u64 * self.size as u64)? }
-        self.file.sync_all()?;
+        for (p, b) in out { write_at(self.disk(), b, (*p as u64 - 1) * self.size as u64)? }
+        if self.count < self.was { self.disk().set_len(self.count as u64 * self.size as u64)? }
+        self.disk().sync_all()?;
         // this is the moment of the commit
         fs::remove_file(path)?;
         self.sync_dir()
@@ -324,9 +358,9 @@ impl File {
     pub(super) fn raw(&self, p: u32) -> Res<Vec<u8>> {
         if p == 0 || p > self.count { return corrupt(format!("page {p} is outside the file")) }
         if let Some(b) = self.plain.get(&p) { return Ok(b.clone()) }
-        if p > self.was && self.writing { return corrupt(format!("page {p} was never written")) }
+        if self.disk.is_none() || (p > self.was && self.writing) { return corrupt(format!("page {p} was never written")) }
         let mut b = vec![0; self.size];
-        read_at(&self.file, &mut b, (p as u64 - 1) * self.size as u64)?;
+        read_at(self.disk(), &mut b, (p as u64 - 1) * self.size as u64)?;
         Ok(b)
     }
     /// A page for the locks or the pointer map, which trees must not use?
@@ -405,9 +439,17 @@ impl File {
         }
         Ok(())
     }
+    /// The header fields that PRAGMAs show: 40 schema_version, 60 user_version, 68 application_id.
+    pub fn field(&self, at: usize) -> u32 { be(&self.head, at) }
+    pub fn set_field(&mut self, at: usize, v: u32) { put(&mut self.head, at, v); self.touched.insert(1); }
+    pub fn page_size(&self) -> usize { self.size }
+    /// For a new, empty database.
+    pub fn set_page_size(&mut self, n: usize) { if self.count == 0 && n.is_power_of_two() && (512..=65536).contains(&n) { self.fresh = n } }
+    pub fn page_count(&self) -> u32 { self.count }
+    pub fn is_wal(&self) -> bool { self.head[19] == 2 }
     /// SQLite's schema cookie: other connections read the schema again when it changes.
     pub fn cookie(&self) -> u32 { be(&self.head, 40) }
-    pub(super) fn schema_changed(&mut self) -> Res<()> { let c = self.cookie().wrapping_add(1); put(&mut self.head, 40, c); self.touched.insert(1); Ok(()) }
+    pub fn schema_changed(&mut self) -> Res<()> { let c = self.cookie().wrapping_add(1); put(&mut self.head, 40, c); self.touched.insert(1); Ok(()) }
     pub fn old_records(&self) -> bool { (1..4).contains(&be(&self.head, 44)) }
 }
 
