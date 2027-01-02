@@ -46,6 +46,8 @@ pub struct File {
     /// the table that got a new last row last, and its last leaf
     pub(super) tail: Option<(u32, u32)>,
     pub(super) scratch: Vec<u8>,
+    /// counts the times that rows or keys moved between pages
+    pub shape: u64,
     /// pages freed in this transaction
     pub(super) freed: BTreeSet<u32>,
     writing: bool,
@@ -95,7 +97,7 @@ impl File {
     /// A database that lives as long as this does.
     pub fn memory() -> File { File::with(None, PathBuf::new()) }
     fn with(disk: Option<fs::File>, path: PathBuf) -> File {
-        File { disk, path, lock: Lock::new(), patience: Duration::from_secs(5), head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, pages: Pages::default(), dirty: vec![], marks: vec![], serial: 0, tail: None, scratch: vec![], freed: BTreeSet::new(), writing: false, reading: false, epoch: 0, seen: None, fresh: 4096 }
+        File { disk, path, lock: Lock::new(), patience: Duration::from_secs(5), head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, pages: Pages::default(), dirty: vec![], marks: vec![], serial: 0, tail: None, scratch: vec![], shape: 0, freed: BTreeSet::new(), writing: false, reading: false, epoch: 0, seen: None, fresh: 4096 }
     }
     /// Is this the start of a SQLite database?
     pub fn is(path: impl AsRef<Path>) -> bool {

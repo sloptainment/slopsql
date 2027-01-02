@@ -5,7 +5,7 @@ use super::plan::*;
 use super::schema::{Index, Table};
 use super::value::*;
 use super::{fail, json, Conn, Err, Res};
-use crate::sqlite::{columns, compare, value, Cell, Collation, Cursor};
+use crate::sqlite::{body, columns, compare, layout, value, whole_number, Cell, Collation, Cursor};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -16,7 +16,7 @@ type Go<'s> = &'s mut dyn FnMut(&mut Run) -> Res<bool>;
 type Map<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<crate::earley::Fx>>;
 
 /// Everything one statement needs while it runs.
-pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, partners: HashMap<usize, HashSet<usize>>, spare: Cursor }
+pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, partners: HashMap<usize, HashSet<usize>>, pub lay: Vec<(u64, u32)>, open: Vec<u32>, /** buffers */ pub rec: Vec<u8>, pub out: Vec<u8>, pub spare: (Vec<Cell>, Vec<Cell>) }
 struct Hash { /** the table it is from */ table: Option<(usize, u32)>, rows: Vec<Row>, index: HashMap<Vec<u8>, Vec<u32>> }
 
 pub fn sort_cmp(a: &Cell, b: &Cell, desc: bool, first: bool, c: Collation) -> Ordering {
@@ -28,7 +28,7 @@ fn logic(b: Option<bool>) -> Cell { b.map_or(Null, int) }
 pub fn as_rowid(c: &Cell) -> Option<i64> { match soften(c.clone(), Some(Aff::Numeric)) { Int(i) => Some(i), Real(f) => whole(f), _ => None } }
 
 impl<'c> Run<'c> {
-    pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { Run { c, regs: vec![Null; regs], binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, partners: HashMap::new(), spare: Cursor::new() } }
+    pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { Run { c, regs: vec![Null; regs], binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, partners: HashMap::new(), lay: vec![], open: vec![], rec: vec![], out: vec![], spare: Default::default() } }
 
     // ---- expressions ----
 
@@ -233,7 +233,7 @@ impl<'c> Run<'c> {
     fn groups(&mut self, c: &Core_, g: &Group, none: bool, go: Go) -> Res<bool> {
         // how many rows a table has needs no look at them
         if let ([l], true, [a], false) = (&c.levels[..], g.keys.is_empty() && c.pre.is_empty() && c.keep.is_empty(), &g.aggs[..], none) {
-            if let (Source::Table(t), true) = (&l.src, a.kind == Agg::Count && a.args.is_empty() && a.filter.is_none() && l.tests.is_empty() && l.on.is_empty()) { if matches!(l.access, Access::Scan(_) | Access::RowidRange(None, None, _)) || t.clustered.is_some() && matches!(&l.access, Access::Index { eq, lo: None, hi: None, .. } if eq.is_empty()) { let n = self.c.dbs[t.db].file.count(t.root)?; self.regs[a.reg] = Int(n as i64); if let Some(h) = &c.having { if !self.holds(h)? { return Ok(true) } } return go(self) } }
+            if let (Source::Table(t), true) = (&l.src, a.kind == Agg::Count && a.args.is_empty() && a.filter.is_none() && l.tests.is_empty() && l.quick.is_empty() && l.on.is_empty()) { if matches!(l.access, Access::Scan(_) | Access::RowidRange(None, None, _)) || t.clustered.is_some() && matches!(&l.access, Access::Index { eq, lo: None, hi: None, .. } if eq.is_empty()) { let n = self.c.dbs[t.db].file.count(t.root)?; self.regs[a.reg] = Int(n as i64); if let Some(h) = &c.having { if !self.holds(h)? { return Ok(true) } } return go(self) } }
         }
         struct One { key: Vec<Cell>, accs: Vec<Acc>, late: Vec<Vec<(Vec<Cell>, Vec<Cell>)>>, saved: Vec<Cell> }
         let fresh = |key: Vec<Cell>| One { key, accs: g.aggs.iter().map(|a| Acc::new(a.kind, a.distinct)).collect(), late: vec![vec![]; g.aggs.len()], saved: vec![Null; c.keep.len()] };
@@ -265,6 +265,10 @@ impl<'c> Run<'c> {
                 let mut take = new;
                 for (k, a) in g.aggs.iter().enumerate() {
                     if let Some(f) = &a.filter { if !run.holds(f)? { continue } }
+                    if a.order.is_empty() {
+                        let b = match &a.args[..] { [] => { o.accs[k].tick(); continue } [x] => match run.peek(x) { Some(v) => Some(o.accs[k].one(v, a.coll).or_else(fail)?), None => None }, _ => None };
+                        if let Some(b) = b { if best == Some(k) { take = b || new } continue }
+                    }
                     args.clear();
                     for x in &a.args { let v = match run.peek(x) { Some(v) => v.clone(), None => run.eval(x)? }; args.push(v) }
                     if !a.order.is_empty() { let mut key = vec![]; for (x, ..) in &a.order { key.push(run.eval(x)?) } o.late[k].push((key, args.clone())); continue }
@@ -272,7 +276,7 @@ impl<'c> Run<'c> {
                     if best == Some(k) { take = b || new }
                 }
                 if take { for (s, r) in o.saved.iter_mut().zip(&c.keep) { *s = run.regs[*r].clone() } }
-                Ok(true)
+                Ok(!(g.first && o.accs[0].any()))
             })?;
         }
         // SQLite groups by sorting, so groups come in the order of their keys
@@ -410,7 +414,7 @@ impl<'c> Run<'c> {
         let h = match self.hashes.get(&l.id) { Some(h) => h.clone(), None => {
             let mut h = Hash { table: if let Source::Table(t) = &l.src { Some((t.db, t.root)) } else { None }, rows: vec![], index: HashMap::new() };
             let (b, w) = (l.base, l.width);
-            let plain = Level { id: l.id, src: l.src.clone(), base: b, width: w, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: l.need.clone(), made: vec![], defaults: vec![], slots: vec![], reals: l.reals.clone() };
+            let plain = Level { id: l.id, src: l.src.clone(), base: b, width: w, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: l.need.clone(), made: vec![], defaults: vec![], slots: vec![], reals: l.reals.clone(), quick: vec![] };
             let mut plain = plain;
             plain.fill_slots();
             let keep = self.regs[b..=b + w].to_vec();
@@ -432,20 +436,35 @@ impl<'c> Run<'c> {
 
     // ---- tables ----
 
-    /// Fills the registers from a record; `n` places in it are wanted.
-    #[inline]
-    fn unpack(regs: &mut [Cell], slots: &[(usize, bool)], b: &[u8]) -> crate::sqlite::Res<usize> {
-        let mut seen = 0;
-        let n = slots.len();
-        if n == 0 { return Ok(0) }
-        columns(b, |i, t, d| {
-            let (c, real) = slots[i];
-            if c != usize::MAX { let v = value(t, d); regs[c] = if real { if let Int(i) = v { Real(i as f64) } else { v } } else { v } }
-            seen = i + 1;
-            seen < n
-        })?;
-        Ok(seen)
+    /// Fills the registers from a record whose columns `layout` has found.
+    #[inline(always)]
+    pub fn unpack(regs: &mut [Cell], slots: &[(usize, bool)], b: &[u8], lay: &[(u64, u32)]) {
+        for ((c, real), at) in slots.iter().zip(lay) {
+            if *c == usize::MAX { continue }
+            let d = body(b, *at);
+            regs[*c] = match whole_number(at.0, d) { Some(i) => if *real { Real(i as f64) } else { Int(i) }, None => value(at.0, d) };
+        }
     }
+    /// What the quick tests compare with.
+    fn quick(&mut self, l: &Level) -> Res<Vec<Cell>> { l.quick.iter().map(|q| { let v = self.eval(&q.with)?; Ok(soften(v, q.aff)) }).collect() }
+    /// Does a record pass the quick tests? Those that cannot be told from it go to `open`.
+    #[inline(always)]
+    fn passes(l: &Level, with: &[Cell], case: bool, b: &[u8], lay: &[(u64, u32)], open: &mut Vec<u32>) -> bool {
+        for (k, (q, w)) in l.quick.iter().zip(with).enumerate() {
+            let Some(at) = lay.get(q.at) else { open.push(k as u32); continue };
+            let d = body(b, *at);
+            let y = match (q.op, w) {
+                (Some(_), _) if at.0 == 0 => Some(false),
+                (Some(op), Int(w)) => match whole_number(at.0, d) { Some(v) => Some(holds(op, v.cmp(w))), None => None },
+                (Some(op), Text(w)) if at.0 >= 13 && at.0 & 1 == 1 && q.aff != Some(Aff::Numeric) => Some(holds(op, d.cmp(w))),
+                (None, Text(w)) if at.0 >= 13 && at.0 & 1 == 1 && !case => like_plain(w, until_nul(d)),
+                _ => None,
+            };
+            match y { Some(true) => {} Some(false) => return false, None => open.push(k as u32) }
+        }
+        true
+    }
+    fn settle_open(&mut self, l: &Level, open: &[u32]) -> Res<bool> { for k in open { if !self.holds(&l.quick[*k as usize].all)? { return Ok(false) } } Ok(true) }
     /// After a record of a table: what it does not say itself.
     fn complete(&mut self, l: &Level, slots: &[(usize, bool)], t: &Table, seen: usize, rowid: i64) -> Res<()> {
         for (c, _) in &slots[seen..] { if *c != usize::MAX { let v = match l.defaults.iter().find(|d| d.0 == *c) { Some((_, x)) => self.eval(x)?, None => Null }; self.regs[l.base + c] = v } }
@@ -453,17 +472,21 @@ impl<'c> Run<'c> {
         for (c, x) in &l.made { if l.need[*c] { let v = self.eval(x)?; self.regs[l.base + c] = v } }
         Ok(())
     }
-    /// Brings in the row with this id.
-    pub fn fetch(&mut self, l: &Level, slots: &[(usize, bool)], t: &Table, id: i64) -> Res<bool> {
-        let mut cur = std::mem::take(&mut self.spare);
-        let f = &mut self.c.dbs[t.db].file;
-        cur.seek_row(f, t.root, id)?;
-        if !cur.valid() || cur.rowid() != id { self.spare = cur; return Ok(false) }
+    /// Brings in the row with this id, if it passes the quick tests.
+    pub fn fetch(&mut self, l: &Level, slots: &[(usize, bool)], t: &Table, id: i64, with: &[Cell]) -> Res<Option<bool>> {
+        let (mut lay, mut open) = (std::mem::take(&mut self.lay), std::mem::take(&mut self.open));
+        open.clear();
+        let case = self.c.world.case;
+        let most = l.quick.iter().map(|q| q.at + 1).max().unwrap_or(0).max(slots.len());
+        if lay.len() < most { lay.resize(most, (0, 0)) }
         let (b, regs) = (l.base, &mut self.regs);
-        let n = cur.with(f, |d| Self::unpack(&mut regs[b..], slots, d))?;
-        self.spare = cur;
-        self.complete(l, slots, t, n, id)?;
-        Ok(true)
+        let r = self.c.dbs[t.db].file.look_up(t.root, id, |d| { let n = layout(d, &mut lay[..most])?; let lay = &lay[..n]; if !l.quick.is_empty() && !Self::passes(l, with, case, d, lay, &mut open) { return Ok(None) } Self::unpack(&mut regs[b..], slots, d, lay); Ok(Some(n)) });
+        self.lay = lay;
+        let n = match r? { None => { self.open = open; return Ok(None) } Some(None) => { self.open = open; return Ok(Some(false)) } Some(Some(n)) => n };
+        self.complete(l, slots, t, n.min(slots.len()), id)?;
+        let ok = open.is_empty() || self.settle_open(l, &open)?;
+        self.open = open;
+        Ok(Some(ok))
     }
     fn scan(&mut self, l: &Level, slots: &[(usize, bool)], t: &Rc<Table>, f: Go) -> Res<bool> { self.walk(l, slots, t, None, None, false, f) }
     /// Rows by id, from one to another, or all of a clustered table.
@@ -479,13 +502,43 @@ impl<'c> Run<'c> {
                 (true, _, Some(b)) => { cur.seek_row(file, t.root, b)?; if !cur.valid() { cur.last(file, t.root)? } else if cur.rowid() > b { cur.prev(file)? } }
             }
         }
+        let with = self.quick(l)?;
+        let (mut open, case) = (vec![], self.c.world.case);
+        let first = l.quick.iter().map(|q| q.at + 1).max().unwrap_or(0);
+        let mut lay = vec![(0, 0); first.max(slots.len())];
         while cur.valid() {
-            let id = if t.clustered.is_none() { cur.rowid() } else { 0 };
-            if if rev { lo.is_some_and(|a| id < a) } else { hi.is_some_and(|b| id > b) } { break }
-            let (b, regs) = (l.base, &mut self.regs);
-            let n = cur.with(&self.c.dbs[t.db].file, |d| Self::unpack(&mut regs[b..], slots, d))?;
-            self.complete(l, slots, t, n, id)?;
-            if !f(self)? { return Ok(false) }
+            let (b, regs, mut hit, mut over) = (l.base, &mut self.regs, None, false);
+            let file = &self.c.dbs[t.db].file;
+            if rev {
+                hit = cur.row(file, |id, d| {
+                    if lo.is_some_and(|a| id < a) { over = true; return Ok(None) }
+                    let n = layout(d, &mut lay)?;
+                    open.clear();
+                    if !Self::passes(l, &with, case, d, &lay[..n], &mut open) { return Ok(None) }
+                    Self::unpack(&mut regs[b..], slots, d, &lay[..n]);
+                    Ok(Some((id, n)))
+                })?;
+            } else {
+                // on to the next row that passes
+                cur.run(file, |id, d| {
+                    if hi.is_some_and(|b| id > b) { over = true; return Ok(false) }
+                    let mut n = 0;
+                    if first > 0 { open.clear(); n = layout(d, &mut lay[..first])?; if !Self::passes(l, &with, case, d, &lay[..n], &mut open) { return Ok(true) } }
+                    if n < lay.len() { n = layout(d, &mut lay)? }
+                    Self::unpack(&mut regs[b..], slots, d, &lay[..n]);
+                    hit = Some((id, n));
+                    Ok(false)
+                })?;
+            }
+            if over { break }
+            let (shape, mut moved) = (file.shape, false);
+            if let Some((id, n)) = hit {
+                self.complete(l, slots, t, n.min(slots.len()), id)?;
+                if (open.is_empty() || self.settle_open(l, &open)?) && !f(self)? { return Ok(false) }
+                // rows were written that made others go to other pages
+                if self.changing && !rev && t.clustered.is_none() && self.c.dbs[t.db].file.shape != shape { moved = true; if id == i64::MAX { break } cur.seek_row(&mut self.c.dbs[t.db].file, t.root, id + 1)? }
+            }
+            if moved { continue }
             let file = &mut self.c.dbs[t.db].file;
             if rev { cur.prev(file)? } else { cur.next(file)? }
         }
@@ -494,14 +547,15 @@ impl<'c> Run<'c> {
     fn read_table(&mut self, l: &Level, t: &Rc<Table>, f: Go) -> Res<bool> {
         match &l.access {
             Access::Scan(rev) => self.walk(l, &l.slots, t, None, None, *rev, f),
-            Access::Rowid(x) => { let c = self.eval(x)?; match as_rowid(&c) { Some(id) if self.fetch(l, &l.slots, t, id)? => f(self), _ => Ok(true) } }
+            Access::Rowid(x) => { let c = self.eval(x)?; match as_rowid(&c) { Some(id) => { let w = self.quick(l)?; if self.fetch(l, &l.slots, t, id, &w)? == Some(true) { f(self) } else { Ok(true) } } None => Ok(true) } }
             Access::RowidIn(v, q) => {
                 let mut ids = vec![];
                 for x in v { let c = self.eval(x)?; ids.extend(as_rowid(&c)) }
                 if let Some(q) = q { ids.extend(self.rows(q, None)?.iter().filter_map(|r| as_rowid(&r[0]))) }
                 ids.sort_unstable();
                 ids.dedup();
-                for id in ids { if self.fetch(l, &l.slots, t, id)? && !f(self)? { return Ok(false) } }
+                let w = self.quick(l)?;
+                for id in ids { if self.fetch(l, &l.slots, t, id, &w)? == Some(true) && !f(self)? { return Ok(false) } }
                 Ok(true)
             }
             Access::RowidRange(lo, hi, rev) => {
@@ -563,6 +617,9 @@ impl<'c> Run<'c> {
         let cluster = t.clustered.as_ref().is_some_and(|c| Rc::ptr_eq(c, ix));
         // going the other way, the other side is the one to stop at
         let (stop, stop_in) = if rev { (&start, a) } else { (&end, b) };
+        let with = self.quick(l)?;
+        let (mut open, case) = (vec![], self.c.world.case);
+        let mut lay = vec![(0, 0); l.quick.iter().map(|q| q.at + 1).max().unwrap_or(0).max(l.slots.len())];
         while cur.valid() {
             let (base, regs, w) = (l.base, &mut self.regs, l.width);
             let cmp = |d: &[u8], k: &[Cell]| crate::sqlite::compare_start(d, k, &parts);
@@ -571,24 +628,25 @@ impl<'c> Run<'c> {
             let got = cur.with(&self.c.dbs[t.db].file, |d| {
                 if !stop.is_empty() { let o = cmp(d, stop)?; let past = if rev { o.is_lt() || (o.is_eq() && stop_in.as_ref().is_some_and(|x| !x.1)) } else { o.is_gt() || (o.is_eq() && stop_in.as_ref().is_some_and(|x| !x.1)) }; if past { return Ok(None) } }
                 if (null && rev) || (null_end && !rev) { let mut nk = key.clone(); nk.push(Null); if cmp(d, &nk)?.is_eq() { return Ok(None) } }
-                if covers { let n = Self::unpack(&mut regs[base..], &l.slots, d)?; if !cluster && t.clustered.is_none() { if let Some(Int(i)) = last(d)? { rowid = i } } return Ok(Some(n)) }
+                if covers { let n = layout(d, &mut lay)?; open.clear(); if !Self::passes(l, &with, case, d, &lay[..n], &mut open) { return Ok(Some(usize::MAX)) } Self::unpack(&mut regs[base..], &l.slots, d, &lay[..n]); let n = n.min(l.slots.len()); if !cluster && t.clustered.is_none() { if let Some(Int(i)) = last(d)? { rowid = i } } return Ok(Some(n)) }
                 if t.clustered.is_none() { if let Some(Int(i)) = last(d)? { rowid = i } } else { let all = crate::sqlite::decode(d)?; let c = t.clustered.as_ref().expect("checked"); for (k, _) in &c.cols { let at = ix.cols.iter().position(|(q, _)| matches!((k, q), (super::schema::Key::Col(x), super::schema::Key::Col(y)) if x == y)); pk.push(at.and_then(|i| all.get(i).cloned()).unwrap_or(Null)) } }
                 Ok(Some(0))
             })?;
             let Some(seen) = got else { break };
-            if covers {
+            if seen == usize::MAX {} else if covers {
                 if cluster { self.complete(l, &l.slots, t, seen, 0)? } else { if t.clustered.is_none() { self.regs[base + w] = Int(rowid); if let Some(a) = t.alias { self.regs[base + a] = Int(rowid) } } }
-                if !f(self)? { return Ok(false) }
-            } else if t.clustered.is_none() { if !self.fetch(l, &l.slots, t, rowid)? { return Err(Err { code: 11, message: format!("database disk image is malformed: index {} has a row that is not in the table", ix.name), how: None }) } if !f(self)? { return Ok(false) } }
+                if (open.is_empty() || self.settle_open(l, &open)?) && !f(self)? { return Ok(false) }
+            } else if t.clustered.is_none() { match self.fetch(l, &l.slots, t, rowid, &with)? { None => return Err(Err { code: 11, message: format!("database disk image is malformed: index {} has a row that is not in the table", ix.name), how: None }), Some(y) => if y && !f(self)? { return Ok(false) } } }
             else {
                 let c = t.clustered.as_ref().expect("checked");
                 let mut at = Cursor::new();
                 at.seek_key(&mut self.c.dbs[t.db].file, t.root, &pk, &c.parts, false)?;
                 if !at.valid() { break }
                 let regs = &mut self.regs;
-                let n = at.with(&self.c.dbs[t.db].file, |d| Self::unpack(&mut regs[base..], &l.slots, d))?;
-                self.complete(l, &l.slots, t, n, 0)?;
-                if !f(self)? { return Ok(false) }
+                let mut n = 0;
+                let ok = at.with(&self.c.dbs[t.db].file, |d| { n = layout(d, &mut lay)?; open.clear(); if !Self::passes(l, &with, case, d, &lay[..n], &mut open) { return Ok(false) } Self::unpack(&mut regs[base..], &l.slots, d, &lay[..n]); Ok(true) })?;
+                if ok { self.complete(l, &l.slots, t, n.min(l.slots.len()), 0)? }
+                if ok && self.settle_open(l, &open)? && !f(self)? { return Ok(false) }
             }
             let file = &mut self.c.dbs[t.db].file;
             if rev { cur.prev(file)? } else { cur.next(file)? }

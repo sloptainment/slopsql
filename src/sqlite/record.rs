@@ -66,7 +66,7 @@ pub fn decode(b: &[u8]) -> Res<Vec<Cell>> {
     }
     Ok(out)
 }
-#[inline]
+#[inline(always)]
 fn int(d: &[u8]) -> i64 {
     match *d { [a] => a as i8 as i64, [a, b] => i16::from_be_bytes([a, b]) as i64, [a, b, c] => (i32::from_be_bytes([a, b, c, 0]) >> 8) as i64, [a, b, c, d] => i32::from_be_bytes([a, b, c, d]) as i64, _ => d.iter().skip(1).fold(d[0] as i8 as i64, |v, c| v << 8 | *c as i64) }
 }
@@ -100,6 +100,34 @@ pub fn columns(b: &[u8], mut f: impl FnMut(usize, u64, &[u8]) -> bool) -> Res<()
     }
     Ok(())
 }
+/// Finds the first columns of a record, as many as `out` has room for: for each its type and where
+/// it is. Returns how many are there.
+#[inline(always)]
+pub fn layout(b: &[u8], out: &mut [(u64, u32)]) -> Res<usize> {
+    let (head, mut i) = match b.first() { Some(c) if *c < 128 => (*c as usize, 1), _ => { let (h, k) = varint(b)?; (h as usize, k) } };
+    if head > b.len() || head < i { return corrupt("a record's header is longer than the record") }
+    let (mut at, mut n) = (head, 0);
+    for o in out {
+        if i >= head { break }
+        let c = b[i];
+        let t = if c < 128 { i += 1; c as u64 } else { let (t, k) = varint(&b[i..head])?; i += k; t };
+        *o = (t, at as u32);
+        at += length(t);
+        n += 1;
+    }
+    if at > b.len() { return corrupt("a value runs past its record") }
+    Ok(n)
+}
+const SIZES: [u8; 12] = [0, 1, 2, 3, 4, 6, 8, 8, 0, 0, 0, 0];
+#[inline(always)]
+fn length(t: u64) -> usize { if t < 12 { SIZES[t as usize] as usize } else { ((t - 12) / 2).min(u32::MAX as u64) as usize } }
+/// The bytes of a column found by `layout`.
+#[inline(always)]
+pub fn body(b: &[u8], (t, at): (u64, u32)) -> &[u8] { &b[at as usize..at as usize + length(t)] }
+/// The integer in a column, if it is one.
+#[inline(always)]
+pub fn whole_number(t: u64, d: &[u8]) -> Option<i64> { match t { 1..=6 => Some(int(d)), 8 | 9 => Some(t as i64 - 8), _ => None } }
+
 /// Compares the first columns of a record with a key.
 pub fn compare_start(b: &[u8], key: &[Cell], parts: &[Part]) -> Res<Ordering> {
     let (mut o, mut n) = (Ordering::Equal, 0);
@@ -135,21 +163,39 @@ fn kind(c: &Cell, old: bool) -> (u64, usize) {
     }
 }
 /// Writes a record. `old` is for schema formats below 4, which have no 0 and 1 without a body.
-pub fn encode(v: &[Cell], old: bool) -> Vec<u8> { let mut o = vec![]; encode_into(v, old, &mut o); o }
+pub fn encode(v: &[Cell], old: bool) -> Vec<u8> { let mut o = vec![]; encode_into(v.iter(), old, &mut o); o }
 /// The same, after what is in `out`.
-pub fn encode_into(v: &[Cell], old: bool, out: &mut Vec<u8>) {
+#[inline]
+pub fn encode_into<'c>(v: impl Iterator<Item = &'c Cell> + Clone, old: bool, out: &mut Vec<u8>) {
     let (mut head, mut body) = (0, 0);
-    for c in v { let (t, n) = kind(c, old); head += varint_len(t); body += n }
-    // the header's length counts itself
-    let head = (1..10).map(|n| head + n).find(|h| varint_len(*h as u64) == *h - head).expect("some length fits");
-    let at = out.len();
-    out.resize(at + head, 0);
-    out.reserve(body);
-    let mut i = at + put_varint(head as u64, &mut out[at..]);
+    for c in v.clone() { let (t, n) = kind(c, old); head += varint_len(t); body += n }
+    let mut i = start(head, body, out);
     for c in v {
         let (t, n) = kind(c, old);
         i += put_varint(t, &mut out[i..]);
         match c { Null => {} Int(x) => out.extend_from_slice(&x.to_be_bytes()[8 - n..]), Real(f) => out.extend_from_slice(&f.to_be_bytes()), Text(s) | Blob(s) => out.extend_from_slice(s) }
+    }
+}
+/// Makes room for a header whose types take `head` bytes, and returns where they go.
+#[inline]
+fn start(head: usize, body: usize, out: &mut Vec<u8>) -> usize {
+    // the header's length counts itself
+    let head = if head < 127 { head + 1 } else { (1..10).map(|n| head + n).find(|h| varint_len(*h as u64) == *h - head).expect("some length fits") };
+    let at = out.len();
+    out.reserve(head + body);
+    out.resize(at + head, 0);
+    at + put_varint(head as u64, &mut out[at..])
+}
+/// Writes a record that is another but for some columns. `lay` is from `layout`, for all of them.
+pub fn patch<'c>(b: &[u8], lay: &[(u64, u32)], new: impl Fn(usize) -> Option<&'c Cell>, old: bool, out: &mut Vec<u8>) {
+    let (mut head, mut size) = (0, 0);
+    for (i, l) in lay.iter().enumerate() { let (t, n) = match new(i) { Some(c) => kind(c, old), None => (l.0, length(l.0)) }; head += varint_len(t); size += n }
+    let mut at = start(head, size, out);
+    for (i, l) in lay.iter().enumerate() {
+        match new(i) {
+            Some(c) => { let (t, n) = kind(c, old); at += put_varint(t, &mut out[at..]); match c { Null => {} Int(x) => out.extend_from_slice(&x.to_be_bytes()[8 - n..]), Real(f) => out.extend_from_slice(&f.to_be_bytes()), Text(s) | Blob(s) => out.extend_from_slice(s) } }
+            None => { at += put_varint(l.0, &mut out[at..]); out.extend_from_slice(body(b, *l)) }
+        }
     }
 }
 

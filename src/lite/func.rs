@@ -171,41 +171,68 @@ pub fn aggregate(name: &str, n: usize, star: bool) -> Option<Result<Agg, ()>> {
 pub enum Agg { Count, Sum, Total, Avg, Min, Max, Concat, JsonArray, JsonObject, Median }
 /// An aggregate being computed.
 #[derive(Clone)]
-pub struct Acc { kind: Agg, n: i64, int: i64, over: bool, real: f64, err: f64, is_real: bool, best: Cell, text: Option<Vec<u8>>, items: Vec<Cell>, json: Vec<bool>, seen: Option<HashSet<Vec<u8>>> }
+pub struct Acc { kind: Agg, /** floats were added, or integers that do not fit */ is_real: bool, over: bool, n: i64, int: i64, real: f64, err: f64, best: Cell, more: Option<Box<More>> }
+#[derive(Clone, Default)]
+struct More { text: Option<Vec<u8>>, items: Vec<Cell>, json: Vec<bool>, seen: Option<HashSet<Vec<u8>>> }
 impl Acc {
-    pub fn new(kind: Agg, distinct: bool) -> Acc { Acc { kind, n: 0, int: 0, over: false, real: 0.0, err: 0.0, is_real: false, best: Null, text: None, items: vec![], json: vec![], seen: distinct.then(HashSet::new) } }
-    /// Adds one row. Returns whether it is the best so far, for MIN and MAX.
-    pub fn add(&mut self, a: &[Cell], json: &[bool], coll: Collation) -> Result<bool, String> {
-        if let (Some(s), Some(c)) = (&mut self.seen, a.first()) { if matches!(c, Null) && self.kind != Agg::JsonArray { return Ok(false) } let mut k = vec![]; hash_key(c, coll, &mut k); if !s.insert(k) { return Ok(false) } }
-        let Some(x) = a.first() else { self.n += 1; return Ok(false) };
-        if matches!(x, Null) && !matches!(self.kind, Agg::JsonArray | Agg::JsonObject) { return Ok(false) }
+    pub fn new(kind: Agg, distinct: bool) -> Acc { Acc { kind, n: 0, int: 0, over: false, real: 0.0, err: 0.0, is_real: false, best: Null, more: (distinct || matches!(kind, Agg::Concat | Agg::JsonArray | Agg::JsonObject | Agg::Median)).then(|| Box::new(More { seen: distinct.then(HashSet::new), ..More::default() })) } }
+    /// Was there anything but NULLs?
+    pub fn any(&self) -> bool { self.n > 0 }
+    /// Counts a row that has nothing to look at.
+    #[inline]
+    pub fn tick(&mut self) { self.n += 1 }
+    /// Adds one value. Returns whether it is the best so far, for MIN and MAX.
+    #[inline]
+    pub fn one(&mut self, x: &Cell, coll: Collation) -> Result<bool, String> {
+        if self.more.is_some() { return self.add(std::slice::from_ref(x), &[], coll) }
+        if matches!(x, Null) { return Ok(false) }
         self.n += 1;
         match self.kind {
             Agg::Count => {}
-            Agg::Sum | Agg::Total | Agg::Avg => match if let Text(_) | Blob(_) = x { let (v, w) = read_number(&bytes(x)); if w && matches!(x, Text(_)) { v } else { Real(to_real(&v)) } } else { x.clone() } {
-                Int(i) => { match self.int.checked_add(i) { Some(n) => self.int = n, None => { self.over = true; self.int = self.int.wrapping_add(i) } } self.step(i as f64) }
-                v => { self.is_real = true; self.step(to_real(&v)) }
+            Agg::Sum | Agg::Total | Agg::Avg => match x {
+                Int(i) if !self.is_real => match self.int.checked_add(*i) { Some(n) => self.int = n, None => { self.start_real(); self.over = true; self.step(*i as f64) } },
+                Int(i) => self.step(*i as f64),
+                Real(f) => { self.start_real(); self.over = false; self.step(*f) }
+                x => { let (v, w) = read_number(&bytes(x)); return self.one(&if w && matches!(x, Text(_)) { v } else { Real(to_real(&v)) }, coll).inspect(|_| self.n -= 1) }
             },
-            Agg::Min | Agg::Max => if self.n == 1 || { let o = compare(x, &self.best, coll); if self.kind == Agg::Min { o.is_lt() } else { o.is_gt() } } { self.best = x.clone(); return Ok(true) },
-            Agg::Concat => { let sep = a.get(1).map_or(b",".to_vec(), |s| bytes(s).into_owned()); match &mut self.text { Some(t) => { t.extend(sep); t.extend(&bytes(x)[..]) } t => *t = Some(bytes(x).into_owned()) } }
-            Agg::JsonArray | Agg::JsonObject | Agg::Median => { self.items.extend(a.iter().cloned()); self.json = json.to_vec() }
+            _ => {
+                let better = self.n == 1 || { let o = if let (Int(a), Int(b)) = (x, &self.best) { a.cmp(b) } else { compare(x, &self.best, coll) }; if self.kind == Agg::Min { o.is_lt() } else { o.is_gt() } };
+                if better { self.best = x.clone(); return Ok(true) }
+            }
         }
+        Ok(false)
+    }
+    fn start_real(&mut self) { if !self.is_real { self.is_real = true; self.real = self.int as f64; self.err = (self.int - self.real as i64) as f64 } }
+    /// Adds one row.
+    pub fn add(&mut self, a: &[Cell], json: &[bool], coll: Collation) -> Result<bool, String> {
+        let Some(x) = a.first() else { self.n += 1; return Ok(false) };
+        let Some(m) = &mut self.more else { return self.one(x, coll) };
+        if matches!(x, Null) && !matches!(self.kind, Agg::JsonArray | Agg::JsonObject) { return Ok(false) }
+        if let Some(s) = &mut m.seen { let mut k = vec![]; hash_key(x, coll, &mut k); if !s.insert(k) { return Ok(false) } }
+        match self.kind {
+            Agg::Concat => { let sep = a.get(1).map_or(b",".to_vec(), |s| bytes(s).into_owned()); match &mut m.text { Some(t) => { t.extend(sep); t.extend(&bytes(x)[..]) } t => *t = Some(bytes(x).into_owned()) } }
+            Agg::JsonArray | Agg::JsonObject | Agg::Median => { m.items.extend(a.iter().cloned()); m.json = json.to_vec() }
+            _ => { let more = self.more.take(); let r = self.one(x, coll); self.more = more; return r }
+        }
+        self.n += 1;
         Ok(false)
     }
     /// Adds with a running correction, as SQLite does.
     fn step(&mut self, x: f64) { let t = self.real + x; if self.real.abs() > x.abs() { self.err += (self.real - t) + x } else { self.err += (x - t) + self.real } self.real = t }
     fn sum(&self) -> f64 { let s = self.real + self.err; if s.is_nan() { self.real } else { s } }
     pub fn finish(&self) -> Result<Cell, String> {
+        let none = More::default();
+        let more = self.more.as_deref().unwrap_or(&none);
         Ok(match self.kind {
             Agg::Count => Int(self.n),
-            Agg::Sum => if self.n == 0 { Null } else if self.is_real { real(self.sum()) } else if self.over { return Err("integer overflow".into()) } else { Int(self.int) },
-            Agg::Total => Real(if self.is_real || self.over { self.sum() } else { self.int as f64 }),
-            Agg::Avg => if self.n == 0 { Null } else { Real(if self.is_real || self.over { self.sum() } else { self.int as f64 } / self.n as f64) },
+            Agg::Sum => if self.n == 0 { Null } else if self.over { return Err("integer overflow".into()) } else if self.is_real { real(self.sum()) } else { Int(self.int) },
+            Agg::Total => Real(if self.is_real { self.sum() } else { self.int as f64 }),
+            Agg::Avg => if self.n == 0 { Null } else { Real(if self.is_real { self.sum() } else { self.int as f64 } / self.n as f64) },
             Agg::Min | Agg::Max => self.best.clone(),
-            Agg::Concat => self.text.as_ref().map_or(Null, |t| Text(t[..].into())),
-            Agg::JsonArray => text(json::J::Arr(self.items.iter().map(|c| json::J::of(c, self.json.first() == Some(&true))).collect::<Result<_, _>>()?).show()),
-            Agg::JsonObject => text(json::J::Obj(self.items.chunks(2).filter(|c| !matches!(c[0], Null)).map(|c| Ok((string(&c[0]), json::J::of(&c[1], self.json.get(1) == Some(&true))?))).collect::<Result<_, String>>()?).show()),
-            Agg::Median => { let mut v: Vec<f64> = self.items.iter().map(to_real).collect(); v.sort_by(f64::total_cmp); if v.is_empty() { Null } else { Real((v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0) } }
+            Agg::Concat => more.text.as_ref().map_or(Null, |t| Text(t[..].into())),
+            Agg::JsonArray => text(json::J::Arr(more.items.iter().map(|c| json::J::of(c, more.json.first() == Some(&true))).collect::<Result<_, _>>()?).show()),
+            Agg::JsonObject => text(json::J::Obj(more.items.chunks(2).filter(|c| !matches!(c[0], Null)).map(|c| Ok((string(&c[0]), json::J::of(&c[1], more.json.get(1) == Some(&true))?))).collect::<Result<_, String>>()?).show()),
+            Agg::Median => { let mut v: Vec<f64> = more.items.iter().map(to_real).collect(); v.sort_by(f64::total_cmp); if v.is_empty() { Null } else { Real((v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0) } }
         })
     }
 }

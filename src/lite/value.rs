@@ -102,7 +102,30 @@ pub fn cast(c: &Cell, ty: &str) -> Cell {
 /// Order for sorting and for DISTINCT: NULLs are equal and come first.
 pub fn order(a: &Cell, b: &Cell, c: Collation) -> Ordering { compare(a, b, c) }
 
+/// LIKE for patterns that are plain words between `%`s, without a look at characters. `None` for others.
+#[inline]
+pub fn like_plain(p: &[u8], s: &[u8]) -> Option<bool> {
+    if p.iter().any(|c| *c == b'_' || *c == 0) { return None }
+    let same = |a: &[u8], b: &[u8]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b || a.eq_ignore_ascii_case(b));
+    let Some(i) = p.iter().position(|c| *c == b'%') else { return Some(same(p, s)) };
+    let j = p.iter().rposition(|c| *c == b'%').expect("there is one");
+    let (a, z) = (&p[..i], &p[j + 1..]);
+    if s.len() < a.len() + z.len() || !same(a, &s[..a.len()]) || !same(z, &s[s.len() - z.len()..]) { return Some(false) }
+    let mut s = &s[a.len()..s.len() - z.len()];
+    for w in p[i..=j].split(|c| *c == b'%').filter(|w| !w.is_empty()) {
+        let (x, y) = (w[0].to_ascii_lowercase(), w[0].to_ascii_uppercase());
+        let mut k = 0;
+        loop {
+            if k + w.len() > s.len() { return Some(false) }
+            if (s[k] == x || s[k] == y) && same(w, &s[k..k + w.len()]) { break }
+            k += 1;
+        }
+        s = &s[k + w.len()..];
+    }
+    Some(true)
+}
 pub fn like(p: &[u8], s: &[u8], esc: Option<char>, glob: bool) -> bool {
+    if let (None, false) = (esc, glob) { if let Some(y) = like_plain(p, s) { return y } }
     let (Ok(p), Ok(s)) = (std::str::from_utf8(p), std::str::from_utf8(s)) else { let f = |b: &[u8]| String::from_utf8_lossy(b).into_owned(); return pattern(&f(p).chars().collect::<Vec<_>>(), &f(s).chars().collect::<Vec<_>>(), esc, glob) };
     // most patterns are plain words between `%`s
     pattern(&p.chars().collect::<Vec<_>>(), &s.chars().collect::<Vec<_>>(), esc, glob)

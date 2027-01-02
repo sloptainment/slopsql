@@ -46,7 +46,7 @@ impl Node {
         Ok(Node { table, leaf, right, room: room as u32, data, at: list, live: UNKNOWN, keys: OnceCell::new(), asked: Flag::new(0) })
     }
     pub fn len(&self) -> usize { self.at.len() }
-    #[inline]
+    #[inline(always)]
     fn raw(&self, i: usize) -> Res<Raw> {
         let start = self.at[i] as usize + if self.leaf { 0 } else { 4 };
         let d = &self.data[..];
@@ -55,7 +55,12 @@ impl Node {
         let (len, k) = match d.get(q) { Some(c) if *c < 128 => (*c as u64, 1), _ => varint(&d[q.min(d.len())..])? };
         q += k;
         let mut key = 0;
-        if self.table { let (r, k) = varint(&d[q..])?; key = r as i64; q += k }
+        if self.table {
+            // most row ids take one to three bytes
+            let (r, k) = match d.get(q..q + 3) { Some(&[a, ..]) if a < 128 => (a as u64, 1), Some(&[a, b, _]) if b < 128 => ((a as u64 & 127) << 7 | b as u64, 2), Some(&[a, b, c]) if c < 128 => ((a as u64 & 127) << 14 | (b as u64 & 127) << 7 | c as u64, 3), _ => varint(&d[q..])? };
+            key = r as i64;
+            q += k;
+        }
         if len > 0x7fff_ffff { return corrupt("a payload is too long") }
         let mut end = q + len as usize;
         if end - q > self.room as usize / 6 { let l = local(len, self.room as usize, self.table); end = q + l + if (l as u64) < len { 4 } else { 0 } }
@@ -394,7 +399,7 @@ impl File {
         if hit { return Ok(false) }
         let mut rec = std::mem::take(&mut self.scratch);
         rec.clear();
-        encode_into(key, self.old_records(), &mut rec);
+        encode_into(key.iter(), self.old_records(), &mut rec);
         let (p, i) = path.last();
         let h = key.first().map_or(0, |k| hint(k, parts.first().copied().unwrap_or_default()));
         self.add_key(p, i, h, &rec)?;
@@ -434,7 +439,7 @@ impl File {
         if !hit { return Ok(false) }
         let (p, i) = path.last();
         let n = self.known(p)?;
-        let (c, leaf, mut q) = (n.chain(i)?, n.leaf, n.child(i));
+        let (c, leaf, mut q) = (n.chain(i)?, n.leaf, if n.leaf { 0 } else { n.child(i) });
         if c > 0 { self.free_chain(c)? }
         if leaf { self.known(p)?.remove(i)?; self.thin(p, &path)?; return Ok(true) }
         // the key before it, which is in a leaf, takes its place
@@ -455,6 +460,7 @@ impl File {
     }
     /// Makes every page on the way to the root neither too full nor too empty.
     fn settle(&mut self, path: &Path) -> Res<()> {
+        self.shape += 1;
         if self.tail.is_some_and(|t| t.0 == path.v[0].0) { self.tail = None }
         let all = path.all();
         for d in (0..all.len()).rev() {
@@ -674,6 +680,21 @@ impl Cursor {
     /// Looks at the record or key here.
     #[inline]
     pub fn with<T>(&self, f: &File, g: impl FnOnce(&[u8]) -> Res<T>) -> Res<T> { let Some((n, i)) = self.at.last() else { return corrupt("a cursor is nowhere") }; f.show(n, *i, g) }
+    /// Shows the rows or keys from here on to `f`, until it says `false` or the end of this node
+    /// comes. Returns whether `f` stopped it. The cursor is then at the last one shown.
+    #[inline]
+    pub fn run(&mut self, f: &File, mut g: impl FnMut(i64, &[u8]) -> Res<bool>) -> Res<bool> {
+        let Some((n, i)) = self.at.last_mut() else { return Ok(false) };
+        let last = if n.leaf { n.len() } else { *i + 1 };
+        while *i < last {
+            let r = n.raw(*i)?;
+            let go = if r.spills() { g(r.key, &f.payload_of(n, *i)?)? } else { g(r.key, &n.data[r.body..r.end])? };
+            if !go { return Ok(true) }
+            *i += 1;
+        }
+        *i = last - 1;
+        Ok(false)
+    }
     /// Looks at the row id and the record here.
     #[inline]
     pub fn row<T>(&self, f: &File, g: impl FnOnce(i64, &[u8]) -> Res<T>) -> Res<T> {

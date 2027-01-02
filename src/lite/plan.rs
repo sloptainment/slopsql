@@ -52,8 +52,11 @@ pub struct Core_ {
     /// registers of this query that are looked at after grouping or windows
     pub keep: Vec<usize>, /** rows already come in order */ pub sorted: bool,
 }
+/// A condition on one column that can mostly be tested in the record, before anything is taken out of it.
 #[derive(Debug)]
-pub struct Group { pub keys: Vec<X>, pub colls: Vec<Collation>, pub aggs: Vec<AggPlan> }
+pub struct Quick { /** its place in the record */ pub at: usize, pub op: Option<Op>, /** what it is compared with, or the pattern of a LIKE; it does not depend on the row */ pub with: X, pub aff: Option<Aff>, /** the whole condition */ pub all: X }
+#[derive(Debug)]
+pub struct Group { /** the first value that is not NULL is the answer */ pub first: bool, pub keys: Vec<X>, pub colls: Vec<Collation>, pub aggs: Vec<AggPlan> }
 #[derive(Debug)]
 pub struct AggPlan { pub kind: Agg, pub distinct: bool, pub args: Vec<X>, pub json: Vec<bool>, pub coll: Collation, pub filter: Option<X>, pub order: Vec<(X, bool, bool, Collation)>, pub reg: usize, key: String }
 #[derive(Debug)]
@@ -63,7 +66,7 @@ pub enum End { Start, Before(X), Current, After(X), End }
 
 /// One source of a join, inside those before it.
 #[derive(Debug)]
-pub struct Level { pub id: usize, pub src: Source, pub base: usize, pub width: usize, pub access: Access, pub left: bool, pub right: bool, /** for outer joins: what makes a match */ pub on: Vec<X>, pub tests: Vec<X>, pub need: Vec<bool>, /** generated columns to compute after reading */ pub made: Vec<(usize, X)>, pub defaults: Vec<(usize, X)>, /** for each place in the record read: the column it fills, if it is needed, and whether that holds floats */ pub slots: Vec<(usize, bool)>, /** columns of a compound query that are floats whatever a part of it gives */ pub reals: Vec<usize> }
+pub struct Level { pub id: usize, pub src: Source, pub base: usize, pub width: usize, pub access: Access, pub left: bool, pub right: bool, /** for outer joins: what makes a match */ pub on: Vec<X>, pub tests: Vec<X>, pub need: Vec<bool>, /** generated columns to compute after reading */ pub made: Vec<(usize, X)>, pub defaults: Vec<(usize, X)>, /** for each place in the record read: the column it fills, if it is needed, and whether that holds floats */ pub slots: Vec<(usize, bool)>, /** columns of a compound query that are floats whatever a part of it gives */ pub reals: Vec<usize>, /** the conditions to test first */ pub quick: Vec<Quick> }
 #[derive(Debug, Clone)]
 pub enum Source { Table(Rc<Table>), Query(Rc<Sub>), /** the rows a WITH query has */ Cte(usize), Func(&'static str, Vec<X>) }
 #[derive(Debug)]
@@ -96,7 +99,7 @@ pub struct Scope<'u> {
     pub(super) aggs: RefCell<Vec<AggPlan>>, pub(super) agg_ok: Flag<bool>, pub(super) wins: RefCell<Vec<Win>>, pub(super) win_ok: Flag<bool>, pub(super) windows: Vec<(String, Window)>,
 }
 
-pub struct Planner<'c> { pub c: &'c mut Conn, pub regs: usize, pub ids: usize, ctes: Vec<CteName>, views: usize, /** the database whose names a view or trigger means */ pub home: Option<usize>, pub sql: Rc<str>, /** in views and triggers: no parameters */ pub pure: bool, /** WITH queries that were used */ pub cte_log: Vec<Rc<CtePlan>>, cte_hits: std::collections::HashSet<usize>, joins: Vec<(X, Option<usize>, usize)>, fixed: bool, /** aggregates of an outer query, used in an inner one: where the registers of the outer one start */ lifted: HashMap<usize, usize>, /** the outputs of the query do not matter */ exists: bool }
+pub struct Planner<'c> { pub c: &'c mut Conn, pub regs: usize, pub ids: usize, ctes: Vec<CteName>, views: usize, /** the database whose names a view or trigger means */ pub home: Option<usize>, pub sql: Rc<str>, /** in views and triggers: no parameters */ pub pure: bool, /** WITH queries that were used */ pub cte_log: Vec<Rc<CtePlan>>, cte_hits: std::collections::HashSet<usize>, joins: Vec<(X, Option<usize>, usize)>, fixed: bool, /** aggregates of an outer query, used in an inner one: where the registers of the outer one start */ lifted: HashMap<usize, usize>, /** the outputs of the query do not matter */ exists: bool, /** the tables that are read */ pub looked_at: Vec<(usize, u32)> }
 struct CteName { name: String, state: CteState }
 #[derive(Clone)]
 enum CteState { Ready(Rc<CtePlan>, Vec<Meta>), /** being made; its columns */ Open(usize, Vec<String>), Todo(Cte, usize) }
@@ -154,7 +157,7 @@ const INNER: usize = 1 << 20;
 const WAIT: usize = 1 << 30;
 
 impl<'c> Planner<'c> {
-    pub fn new(c: &'c mut Conn, sql: Rc<str>) -> Planner<'c> { Planner { c, regs: 0, ids: 0, ctes: vec![], views: 0, home: None, sql, pure: false, cte_log: vec![], cte_hits: Default::default(), joins: vec![], fixed: false, lifted: HashMap::new(), exists: false } }
+    pub fn new(c: &'c mut Conn, sql: Rc<str>) -> Planner<'c> { Planner { c, regs: 0, ids: 0, ctes: vec![], views: 0, home: None, sql, pure: false, cte_log: vec![], cte_hits: Default::default(), joins: vec![], fixed: false, lifted: HashMap::new(), exists: false, looked_at: vec![] } }
     pub fn take(&mut self, n: usize) -> usize { self.regs += n; self.regs - n }
     fn id(&mut self) -> usize { self.ids += 1; self.ids }
 
@@ -624,9 +627,10 @@ impl<'c> Planner<'c> {
         if matches!(sub.sel.body, Body::Compound(..)) { l.reals = (0..names.len()).filter(|i| meta[*i].aff == Some(Aff::Real)).collect() }
         levels.push(l);
     }
-    fn level(&mut self, src: Source, base: usize, width: usize) -> Level { Level { id: self.id(), src, base, width, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: vec![true; width], made: vec![], defaults: vec![], slots: vec![], reals: vec![] } }
+    fn level(&mut self, src: Source, base: usize, width: usize) -> Level { Level { id: self.id(), src, base, width, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: vec![true; width], made: vec![], defaults: vec![], slots: vec![], reals: vec![], quick: vec![] } }
     /// A table as a source, with what it takes to fill in columns that are not stored.
     pub fn table_level(&mut self, t: &Rc<Table>, base: usize) -> Res<Level> {
+        self.looked_at.push((t.db, t.root));
         let mut l = self.level(Source::Table(t.clone()), base, t.cols.len());
         l.made = self.generated(t, base, true)?;
         let none = Scope::default();
@@ -746,7 +750,7 @@ impl<'c> Planner<'c> {
                 keys.push(x);
                 colls.push(coll.or(m.coll.map(|c| c.0)).unwrap_or(Collation::Binary));
             }
-            group = Some(Group { keys, colls, aggs });
+            group = Some(Group { first: false, keys, colls, aggs });
         }
         let mut core = Core_ { values: None, levels, pre: vec![], group, having, wins, out, extra, distinct: q.distinct, colls: meta.iter().map(|m| m.coll.map_or(Collation::Binary, |c| c.0)).collect(), keep: after.iter().copied().filter(|r| s.srcs.iter().any(|x| (x.base..=x.base + x.cols.len()).contains(r))).collect(), sorted: false };
         // columns nobody looks at are not read
@@ -756,7 +760,17 @@ impl<'c> Planner<'c> {
         for l in &core.levels { for (i, x) in &l.made { if need.contains(&(l.base + i)) || core.levels.len() == 1 { reads(x, &mut |r| { need.insert(r); }) } } }
         for l in &core.levels { for (_, x) in &l.made { reads(x, &mut |r| { need.insert(r); }) } }
         for l in &mut core.levels { for i in 0..l.width { l.need[i] = need.contains(&(l.base + i)) } }
-        self.arrange(&mut core, tests, &sorts, limited, fixed)?;
+        // the highest or lowest value is the first in an index
+        let best = match &core.group { Some(Group { keys, aggs, .. }) if keys.is_empty() && core.wins.is_empty() && core.levels.len() == 1 => match &aggs[..] { [AggPlan { kind: k @ (Agg::Min | Agg::Max), args, filter: None, order, coll, .. }] if order.is_empty() && matches!(args[0], X::Reg(_)) => Some((args[0].clone(), Sort { x: 0, desc: *k == Agg::Max, first: *k == Agg::Min, coll: *coll })), _ => None }, _ => None };
+        if let Some((x, s)) = best {
+            let out = std::mem::replace(&mut core.out, vec![x]);
+            let group = core.group.take();
+            let r = self.arrange(&mut core, tests, &[s], true, fixed);
+            (core.out, core.group) = (out, group);
+            r?;
+            if let Some(g) = &mut core.group { g.first = core.sorted }
+            core.sorted = false;
+        } else { self.arrange(&mut core, tests, &sorts, limited, fixed)? }
         let names = outs.into_iter().map(|o| o.1).collect();
         Ok((core, names, meta, sorts))
     }
@@ -841,6 +855,21 @@ impl<'c> Planner<'c> {
                 }
             }
             tests = rest;
+            if !l.right && !matches!(l.access, Access::Hash(_)) {
+                let range = l.base..l.base + l.width + 1;
+                let places = l.slots.clone();
+                let quick = |x: X| -> Result<Quick, X> {
+                    let free = |x: &X| { let mut y = !shaky(x) && !matches!(x, X::Sub(..) | X::Row(_)); reads(x, &mut |r| y &= !range.contains(&r)); walk(x, &mut |x| y &= !matches!(x, X::Sub(..) | X::Exists(_) | X::InSel(..))); y };
+                    let place = |x: &X| if let X::Reg(r) = x { if *r >= range.start && *r + 1 < range.end { places.iter().position(|s| *s == (r - range.start, false)) } else { None } } else { None };
+                    let (at, op, with, aff) = match &x {
+                        X::Cmp(op @ (Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge), a, b, aff, Collation::Binary) => match (place(a), place(b)) { (Some(i), _) if free(b) => (i, Some(*op), (**b).clone(), *aff), (_, Some(i)) if free(a) => (i, Some(match op { Op::Lt => Op::Gt, Op::Le => Op::Ge, Op::Gt => Op::Lt, Op::Ge => Op::Le, o => *o }), (**a).clone(), *aff), _ => return Err(x) },
+                        X::Fn("like", v, ..) if v.len() == 2 && free(&v[0]) => match place(&v[1]) { Some(i) => (i, None, v[0].clone(), None), _ => return Err(x) },
+                        _ => return Err(x),
+                    };
+                    Ok(Quick { at, op, with, aff, all: x })
+                };
+                for v in if l.left { vec![&mut l.on] } else { vec![&mut l.on, &mut l.tests] } { for x in std::mem::take(v) { match quick(x) { Ok(q) => l.quick.push(q), Err(x) => v.push(x) } } }
+            }
             core.levels.push(l);
         }
         core.sorted = sorted;
@@ -983,6 +1012,8 @@ fn strip(e: &Expr) -> String {
     while let Some(i) = rest.find("at: (") { out += &rest[..i]; rest = rest[i..].split_once(')').map_or("", |r| r.1) }
     (out + rest).to_ascii_lowercase()
 }
+/// Does it run no query?
+pub fn simple(x: &X) -> bool { let mut y = true; walk(x, &mut |x| y &= !matches!(x, X::Sub(..) | X::Exists(_) | X::InSel(..))); y }
 fn split_x(x: X, out: &mut Vec<X>) { if let X::And(a, b) = x { split_x(*a, out); split_x(*b, out) } else { out.push(x) } }
 pub fn same_x(a: &X, b: &X) -> bool { let simple = |x: &X| { let mut y = true; walk(x, &mut |x| y &= !matches!(x, X::Sub(..) | X::Exists(_) | X::InSel(..))); y && !shaky(x) }; simple(a) && simple(b) && format!("{a:?}") == format!("{b:?}") }
 fn nth(n: usize) -> String { format!("{n}{}", match (n % 10, n % 100) { (1, k) if k != 11 => "st", (2, k) if k != 12 => "nd", (3, k) if k != 13 => "rd", _ => "th" }) }
@@ -1000,7 +1031,7 @@ fn core_reads(c: &Core_, f: &mut dyn FnMut(usize), steady: &mut bool) {
     {
         for r in c.values.iter().flatten().flatten().chain(&c.pre).chain(&c.out).chain(&c.extra).chain(&c.having) { x(r, f, steady) }
         for l in &c.levels {
-            for r in l.on.iter().chain(&l.tests) { x(r, f, steady) }
+            for r in l.on.iter().chain(&l.tests).chain(l.quick.iter().map(|q| &q.all)) { x(r, f, steady) }
             match &l.src { Source::Query(q) => { q.outer.iter().for_each(|r| f(*r)); *steady &= q.steady } Source::Func(_, a) => a.iter().for_each(|a| x(a, f, steady)), _ => {} }
             match &l.access { Access::Rowid(a) => x(a, f, steady), Access::RowidIn(v, _) => v.iter().for_each(|a| x(a, f, steady)), Access::RowidRange(a, b, _) => for a in a.iter().chain(b) { x(&a.0, f, steady) }, Access::Index { eq, lo, hi, .. } => { for p in eq { match p { Probe::One(a, ..) => x(a, f, steady), Probe::Many(v, ..) => v.iter().for_each(|a| x(a, f, steady)) } } for a in lo.iter().chain(hi) { x(&a.0, f, steady) } } Access::Hash(v) => for a in v { x(&a.1, f, steady) }, Access::Scan(_) => {} }
         }
