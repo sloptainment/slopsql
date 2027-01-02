@@ -268,6 +268,7 @@ impl Conn {
                     let (mut rows, mut kinds, mut last) = (0u64, vec![0u64; x.own], vec![]);
                     f.scan_index(if primary { t.root } else { x.root }, &mut |k| {
                         let v = decode(k)?;
+                        if v.len() < x.own { return Err(crate::sqlite::Error::Corrupt("an index entry is too short".into())) }
                         let same = if rows == 0 { 0 } else { (0..x.own).take_while(|i| crate::sqlite::compare(&v[*i], &last[*i], x.parts[*i].collation).is_eq()).count() };
                         for n in &mut kinds[same..] { *n += 1 }
                         rows += 1;

@@ -14,7 +14,48 @@ impl Aff {
     }
     pub fn is_num(self) -> bool { matches!(self, Aff::Numeric | Aff::Integer | Aff::Real) }
 }
-pub fn text(s: impl AsRef<str>) -> Cell { Text(s.as_ref().as_bytes().into()) }
+pub fn text(s: impl AsRef<str>) -> Cell { let b = s.as_ref().as_bytes(); if b.contains(&0xf4) { Text(plain(b).into()) } else { Text(b.into()) } }
+/// Text need not be valid UTF-8. In a `String`, a byte that is not stands as one of the last
+/// private characters, U+10FE80 to U+10FEFF, and so do the bytes of such a character itself.
+pub fn lossless(t: &[u8]) -> String {
+    let odd = |t: &[u8]| t.contains(&0xf4) && t.windows(3).any(|w| w[0] == 0xf4 && w[1] == 0x8f && matches!(w[2], 0xba | 0xbb));
+    if !odd(t) { if let Ok(s) = std::str::from_utf8(t) { return s.into() } }
+    let mut o = String::with_capacity(t.len() + 16);
+    let hide = |o: &mut String, b: &[u8]| for c in b { o.push(char::from_u32(0x10_fe00 + *c as u32).expect("private use")) };
+    for c in t.utf8_chunks() {
+        for c in c.valid().chars() { if (0x10_fe80..=0x10_feff).contains(&(c as u32)) { hide(&mut o, c.encode_utf8(&mut [0; 4]).as_bytes()) } else { o.push(c) } }
+        hide(&mut o, c.invalid());
+    }
+    o
+}
+/// Adds a character to such a string.
+pub fn push(o: &mut String, c: char) { if (0x10_fe80..=0x10_feff).contains(&(c as u32)) { *o += &lossless(c.encode_utf8(&mut [0; 4]).as_bytes()) } else { o.push(c) } }
+/// The bytes behind such a string.
+fn plain(b: &[u8]) -> Vec<u8> {
+    let (mut o, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() { if b.len() - i > 3 && b[i] == 0xf4 && b[i + 1] == 0x8f && matches!(b[i + 2], 0xba | 0xbb) { o.push((b[i + 2] - 0xba) * 64 + b[i + 3]); i += 4 } else { o.push(b[i]); i += 1 } }
+    o
+}
+/// Where the character that starts at `i` ends, by SQLite's rule: a first byte takes all that are not.
+#[inline]
+pub fn char_end(b: &[u8], i: usize) -> usize { let mut j = i + 1; if b[i] >= 0x80 { while b.get(j).is_some_and(|c| c & 0xc0 == 0x80) { j += 1 } } j }
+pub fn char_count(b: &[u8]) -> usize { let (mut i, mut n) = (0, 0); while i < b.len() { i = if b[i] < 0x80 { i + 1 } else { char_end(b, i) }; n += 1 } n }
+/// The number of each character, as SQLite reads them.
+pub fn codes(b: &[u8]) -> Vec<u32> {
+    let (mut v, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        let c = b[i];
+        // a stray one is a character of its own here
+        let e = if c < 0xc0 { i + 1 } else { char_end(b, i) };
+        v.push(if c < 0xc0 { c as u32 } else {
+            let first = match c { 0..0xe0 => c & 0x1f, 0xe0..0xf0 => c & 15, 0xf0..0xf8 => c & 7, 0xf8..0xfc => c & 3, 0xfc | 0xfd => c & 1, _ => 0 } as u32;
+            let n = b[i + 1..e].iter().fold(first, |n, c| n << 6 | (c & 0x3f) as u32);
+            if n < 0x80 || n & 0xffff_f800 == 0xd800 || n & 0xffff_fffe == 0xfffe { 0xfffd } else { n }
+        });
+        i = e;
+    }
+    v
+}
 pub fn int(b: bool) -> Cell { Int(b as i64) }
 
 pub fn real_text(f: f64) -> String {
@@ -35,7 +76,7 @@ fn place(neg: &str, d: &str, e: i32, most: i32) -> String {
 
 /// Text as SQLite sees it when asked for a string.
 pub fn to_text(c: &Cell) -> Cell { match c { Int(i) => text(i.to_string()), Real(f) => text(real_text(*f)), Blob(b) => Text(b.clone()), c => c.clone() } }
-pub fn string(c: &Cell) -> String { match c { Null => String::new(), Int(i) => i.to_string(), Real(f) => real_text(*f), Text(t) | Blob(t) => String::from_utf8_lossy(t).into_owned() } }
+pub fn string(c: &Cell) -> String { match c { Null => String::new(), Int(i) => i.to_string(), Real(f) => real_text(*f), Text(t) | Blob(t) => lossless(t) } }
 /// As a C string, which ends at the first NUL.
 pub fn short(c: &Cell) -> String { let mut s = string(c); if let Some(i) = s.find('\0') { s.truncate(i) } s }
 pub fn until_nul(b: &[u8]) -> &[u8] { &b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())] }
@@ -143,15 +184,15 @@ pub fn has_word(s: &[u8], w: &[u8]) -> bool {
     let last = w.len() - 1;
     (0..s.len() - last).any(|i| low(s[i]) == a && low(s[i + last]) == b && s[i..=i + last].iter().zip(w).all(|(x, y)| low(*x) == *y))
 }
-pub fn like(p: &[u8], s: &[u8], esc: Option<char>, glob: bool) -> bool {
-    if let (None, false) = (esc, glob) { if let Some(y) = like_plain(p, s) { return y } }
-    let (Ok(p), Ok(s)) = (std::str::from_utf8(p), std::str::from_utf8(s)) else { let f = |b: &[u8]| String::from_utf8_lossy(b).into_owned(); return pattern(&f(p).chars().collect::<Vec<_>>(), &f(s).chars().collect::<Vec<_>>(), esc, glob) };
+pub fn like(p: &[u8], s: &[u8], esc: Option<u32>, glob: bool, case: bool) -> bool {
     // most patterns are plain words between `%`s
-    pattern(&p.chars().collect::<Vec<_>>(), &s.chars().collect::<Vec<_>>(), esc, glob)
+    if let (None, false, false) = (esc, glob, case) { if let Some(y) = like_plain(p, s) { return y } }
+    pattern(&codes(p), &codes(s), esc, glob, case)
 }
-fn pattern(p: &[char], s: &[char], esc: Option<char>, glob: bool) -> bool {
-    let (many, one) = if glob { ('*', '?') } else { ('%', '_') };
-    let same = |a: char, b: char| a == b || (!glob && a.eq_ignore_ascii_case(&b));
+fn pattern(p: &[u32], s: &[u32], esc: Option<u32>, glob: bool, case: bool) -> bool {
+    let (many, one) = if glob { (b'*' as u32, b'?' as u32) } else { (b'%' as u32, b'_' as u32) };
+    let low = |c: u32| if (65..=90).contains(&c) { c | 32 } else { c };
+    let same = |a: u32, b: u32| a == b || (!glob && !case && low(a) == low(b));
     let (mut i, mut j) = (0, 0);
     // where to try again: after the last `many`, one character further
     let mut back: Option<(usize, usize)> = None;
@@ -162,7 +203,7 @@ fn pattern(p: &[char], s: &[char], esc: Option<char>, glob: bool) -> bool {
             else if c == many { i += 1; back = Some((i, j)); ok = true }
             else if let Some(&d) = s.get(j) {
                 if c == one { i += 1; j += 1; ok = true }
-                else if glob && c == '[' { if let Some((hit, e)) = class(&p[i + 1..], d) { if hit { i += 1 + e; j += 1; ok = true } } }
+                else if glob && c == b'[' as u32 { if let Some((hit, e)) = class(&p[i + 1..], d) { if hit { i += 1 + e; j += 1; ok = true } } }
                 else if same(c, d) { i += 1; j += 1; ok = true }
             }
         } else if j == s.len() { return true }
@@ -171,14 +212,14 @@ fn pattern(p: &[char], s: &[char], esc: Option<char>, glob: bool) -> bool {
     }
 }
 /// Is `d` in the set that starts here? And where the set ends.
-fn class(p: &[char], d: char) -> Option<(bool, usize)> {
+fn class(p: &[u32], d: u32) -> Option<(bool, usize)> {
     let mut i = 0;
-    let not = p.first() == Some(&'^');
+    let not = p.first() == Some(&(b'^' as u32));
     if not { i += 1 }
     let (mut hit, start) = (false, i);
     while let Some(&c) = p.get(i) {
-        if c == ']' && i > start { return Some((hit != not, i + 1)) }
-        if p.get(i + 1) == Some(&'-') && p.get(i + 2).is_some_and(|e| *e != ']') { hit |= c <= d && d <= p[i + 2]; i += 3 } else { hit |= c == d; i += 1 }
+        if c == b']' as u32 && i > start { return Some((hit != not, i + 1)) }
+        if p.get(i + 1) == Some(&(b'-' as u32)) && p.get(i + 2).is_some_and(|e| *e != b']' as u32) { hit |= c <= d && d <= p[i + 2]; i += 3 } else { hit |= c == d; i += 1 }
     }
     None
 }
@@ -242,6 +283,8 @@ pub fn printf(f: &str, args: &[Cell]) -> String {
         i += 1;
         let sign = |neg: bool| if neg { "-" } else if plus { "+" } else if space { " " } else { "" };
         let commas = |d: String| if comma { let n = d.len(); d.chars().enumerate().flat_map(|(i, c)| (i > 0 && (n - i) % 3 == 0).then_some(',').into_iter().chain([c])).collect() } else { d };
+        // the first so many bytes, or with `!` characters
+        let part = |s: String, n: Option<usize>| match n { None => s, Some(n) => { let b = plain(s.as_bytes()); let mut e = if alt2 { 0 } else { n.min(b.len()) }; if alt2 { for _ in 0..n { if e < b.len() { e = if b[e] < 0xc0 { e + 1 } else { char_end(&b, e) } } } } lossless(&b[..e]) } };
         // sign or prefix, and digits
         let mut number = None;
         let mut s = match k {
@@ -279,16 +322,17 @@ pub fn printf(f: &str, args: &[Cell]) -> String {
                     }
                 }
             }
-            'c' => { let s = args.next().map_or(String::new(), short); let c = s.chars().next().map_or(String::new(), |c| c.to_string()); c.repeat(prec.unwrap_or(1).max(1)) }
-            's' | 'z' => { let s = args.next().map_or(String::new(), short); match prec { Some(p) => s.chars().take(p).collect(), None => s } }
-            'q' | 'Q' | 'w' => { let a = args.next(); let q = if k == 'w' { '"' } else { '\'' }; match a { None | Some(Null) => if k == 'Q' { "NULL".into() } else { "(NULL)".into() }, Some(a) => { let s = short(a); let s: String = match prec { Some(p) => s.chars().take(p).collect(), None => s }; let s = s.replace(q, &format!("{q}{q}")); if k == 'Q' { format!("'{s}'") } else { s } } } }
+            'c' => { let s = args.next().map_or(String::new(), short); let b = plain(s.as_bytes()); let b = if b.is_empty() { vec![0] } else { b }; let e = if b[0] >= 0xc0 { char_end(&b, 0).min(4) } else { 1 }; lossless(&b[..e]).repeat(prec.unwrap_or(1).max(1)) }
+            's' | 'z' => part(args.next().map_or(String::new(), short), prec),
+            'q' | 'Q' | 'w' => { let a = args.next(); let q = if k == 'w' { '"' } else { '\'' }; match a { None | Some(Null) => if k == 'Q' { "NULL".into() } else { "(NULL)".into() }, Some(a) => { let s = part(short(a), prec).replace(q, &format!("{q}{q}")); if k == 'Q' { format!("'{s}'") } else { s } } } }
             _ => return out,
         };
         if let Some(pre) = number {
             if zero && !left { while s.chars().count() + pre.len() < width { s.insert(0, '0') } }
             s.insert_str(0, &pre);
         }
-        let n = s.chars().count();
+        let b = plain(s.as_bytes());
+        let n = if alt2 || k == 'c' { b.iter().filter(|c| **c & 0xc0 != 0x80).count() } else { b.len() };
         let pad = " ".repeat(width.saturating_sub(n));
         if left { out += &s; out += &pad } else { out += &pad; out += &s }
     }

@@ -345,8 +345,7 @@ impl File {
             }
         }
         let (mut at, mut first) = (0usize, None);
-        let mut done: BTreeSet<u32> = BTreeSet::new();
-        while at + 28 <= j.len() && j[at..at + 8] == JOURNAL {
+        'all: while at + 28 <= j.len() && j[at..at + 8] == JOURNAL {
             let (n, nonce, pages, sector, size) = (be(j, at + 8), be(j, at + 12), be(j, at + 16), be(j, at + 20) as usize, be(j, at + 24) as usize);
             if first.is_none() {
                 if !size.is_power_of_two() || !(512..=65536).contains(&size) || !sector.is_power_of_two() || !(32..=65536).contains(&sector) { return Ok(()) }
@@ -356,11 +355,16 @@ impl File {
             at += sector;
             let n = if n == u32::MAX { j.len().saturating_sub(at) / (size + 8) } else { n as usize };
             for _ in 0..n {
-                let Some(r) = j.get(at..at + size + 8) else { break };
+                // what comes after a record that is not whole does not count
+                let Some(r) = j.get(at..at + size + 8) else { break 'all };
                 let (p, data, sum) = (be(r, 0), &r[4..4 + size], be(r, 4 + size));
-                if p == 0 || checksum(nonce, data) != sum { break }
-                // only the first copy of a page is from before the transaction
-                if p <= first.expect("set").0 && done.insert(p) { write_at(self.disk(), data, (p as u64 - 1) * size as u64)? }
+                // no page is where the locks are
+                if p == 0 || p as u64 == LOCK_BYTE / size as u64 + 1 { break 'all }
+                // those past the end were added by the transaction
+                if p <= first.expect("set").0 {
+                    if checksum(nonce, data) != sum { break 'all }
+                    write_at(self.disk(), data, (p as u64 - 1) * size as u64)?
+                }
                 at += size + 8;
             }
             at = at.next_multiple_of(sector);
@@ -535,6 +539,7 @@ impl File {
             put(&mut self.head, 36, free - 1);
             if n == 0 { put(&mut self.head, 32, be(&t, 0)); trunk } else { put(&mut t, 4, n as u32 - 1); let p = be(&t, 4 + 4 * n); self.set_plain(trunk, t); p }
         } else {
+            if free > 0 { return corrupt("the free list is damaged") }
             loop { if self.count >= 0xffff_fffe { return Err(Error::Unsupported("a file with that many pages")) } self.count += 1; if !self.special(self.count) { break self.count } }
         };
         if p < 2 || p > self.count || self.special(p) || matches!(self.pages.get(p), Some(Slot { page: Page::Tree(_), dirty: true, .. })) { return corrupt("the free list has a page in use") }

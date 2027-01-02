@@ -261,7 +261,7 @@ fn journals(rounds: u64, seed: u64) -> bool {
     let dir = std::env::temp_dir().join(format!("torture{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (mut same, mut both, mut differ) = (0, 0, 0);
-    for round in 0..rounds {
+    for round in std::env::var("ROUND").ok().and_then(|r| r.parse().ok()).map_or(0..rounds, |r: u64| r..r + 1) {
         let mut r = Rng::new(seed * 1000 + round);
         let wal = r.n(2) == 0;
         let (a, x, y) = (dir.join("a.db"), dir.join("x.db"), dir.join("y.db"));
@@ -277,27 +277,43 @@ fn journals(rounds: u64, seed: u64) -> bool {
         let keep = dir.join("keep.db");
         copy(&x, &keep);
         let (p, q) = (all_rows("SQLite", &x), all_rows("slopsql", &y));
-        match (&p, &q) { (Ok(a), Ok(b)) if a == b => same += 1, (Err(_), Err(_)) => both += 1, _ => { differ += 1; if differ < 6 { println!("round {round} ({}): SQLite {p:?}\n   slopsql {q:?}", if wal { "WAL" } else { "journal" }); copy(&keep, &std::env::temp_dir().join(format!("bad-journal-{round}.db"))) } } }
+        match (&p, &q) { (Ok(a), Ok(b)) if a == b => same += 1, (Err(_), Err(_)) => both += 1,
+            // what they make of the same bytes is another matter
+            _ if std::fs::read(&x).unwrap() == std::fs::read(&y).unwrap() => same += 1,
+            _ => { differ += 1; if differ < 6 { println!("round {round} ({}): SQLite {p:?}\n   slopsql {q:?}", if wal { "WAL" } else { "journal" }); copy(&keep, &std::env::temp_dir().join(format!("bad-journal-{round}.db"))) } } }
     }
     println!("{rounds} damaged journals and WALs: {same} recovered the same, {both} refused by both, {differ} otherwise");
     let _ = std::fs::remove_dir_all(&dir);
     differ == 0
 }
+/// The first statement that leaves a sound file unsound.
+fn culprit(a: &Path, log: &[&str]) -> Option<String> {
+    let x = beside(a, "-again");
+    for n in 1..=log.len() {
+        copy(a, &x);
+        { let mut c = Conn::open(&x).ok()?; for q in &log[..n] { let _ = c.execute(q); } if c.in_transaction() { let _ = c.execute("COMMIT"); } }
+        let m: String = Connection::open(&x).and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get(0))).unwrap_or_else(|e| e.to_string());
+        if m != "ok" { return Some(format!("{:?}: {m}", &log[..n])) }
+    }
+    None
+}
 fn files(rounds: u64, seed: u64) -> bool {
     let dir = std::env::temp_dir().join(format!("torture{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::panic::set_hook(Box::new(|_| {}));
+    std::panic::set_hook(Box::new(|i| if std::env::var("BT").is_ok() { eprintln!("{i}\n{}", std::backtrace::Backtrace::force_capture()) }));
     let (mut n, mut told, mut crash, mut slow, mut wrong) = (0, 0, 0, 0, 0);
-    for round in 0..rounds {
+    for round in std::env::var("ROUND").ok().and_then(|r| r.parse().ok()).map_or(0..rounds, |r: u64| r..r + 1) {
         let mut r = Rng::new(seed * 1000 + round);
         let (a, x) = (dir.join("a.db"), dir.join("x.db"));
         make(&a, &mut r, false);
         { let c = Connection::open(&a).unwrap(); c.execute_batch("CREATE TABLE w (a, b, PRIMARY KEY (b, a)) WITHOUT ROWID; INSERT INTO w SELECT v, pad FROM t WHERE true ON CONFLICT DO NOTHING; CREATE TABLE g (x, y AS (x + 1) STORED); INSERT INTO g SELECT v FROM t; CREATE VIEW vv AS SELECT * FROM t; CREATE TRIGGER tr AFTER DELETE ON t BEGIN INSERT INTO g VALUES (old.v); END; CREATE UNIQUE INDEX ge ON g (x, abs(y), rowid) WHERE x > 5").or_else(|_| c.execute_batch("CREATE INDEX ge ON g (x, abs(y)) WHERE x > 5")).unwrap(); }
         let mut b = std::fs::read(&a).unwrap();
+        let head = b[..100].to_vec();
         spoil(&mut b, &mut r);
         std::fs::write(&a, &b).unwrap();
         copy(&a, &x);
-        let sound = check("SQLite", &a).is_ok();
+        // integrity_check says nothing of a header that is wrong about the kind of file
+        let sound = b.len() >= 100 && b[..100] == head && check("SQLite", &a).is_ok();
         let list = ["SELECT * FROM t", "SELECT v, count(*) FROM t GROUP BY v", "SELECT * FROM t ORDER BY pad", "SELECT * FROM t WHERE v = 77", "SELECT * FROM t a JOIN w b ON a.v = b.a LIMIT 1000", "SELECT * FROM g WHERE x > 5 AND y > 3", "SELECT * FROM sqlite_master", "PRAGMA integrity_check", "PRAGMA quick_check", "INSERT INTO t SELECT id + 5000, v, pad || 'x' FROM t WHERE id < 90", "UPDATE t SET v = v * 2 + 1, pad = pad || 'abc' WHERE id % 3 = 0", "DELETE FROM t WHERE id % 4 = 1", "UPDATE w SET a = a + 1", "DELETE FROM w WHERE a % 2", "INSERT INTO g VALUES (5), (6), (zeroblob(20000))", "DROP TABLE g", "CREATE INDEX nx ON t (v, pad)", "REINDEX", "ANALYZE", "VACUUM", "DROP INDEX tv", "DELETE FROM t", "ALTER TABLE t ADD COLUMN q DEFAULT 5", "ALTER TABLE t DROP COLUMN pad", "BEGIN", "COMMIT", "ROLLBACK", "PRAGMA foreign_key_check", "CREATE TABLE z AS SELECT * FROM t"];
         let mut log: Vec<&str> = vec![];
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -315,7 +331,7 @@ fn files(rounds: u64, seed: u64) -> bool {
         match got {
             Ok((e, s)) => { told += (e > 0) as u32; if s { slow += 1; if slow < 4 { println!("round {round}: over 20 s"); std::fs::write(std::env::temp_dir().join(format!("slow-{round}.db")), &b).unwrap() } }
                 // a file with nothing wrong in it must stay that way
-                else if sound { if let Err(m) = Connection::open(&x).and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))).map_err(|e| e.to_string()).and_then(|s| if s == "ok" { Ok(()) } else { Err(s) }) { let was: String = Connection::open(&a).and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get(0))).unwrap_or_else(|e| e.to_string()); if was == "ok" { wrong += 1; if wrong < 4 { println!("round {round}: a sound file is now: {m}\n   {log:?}") } } } } }
+                else if sound { if let Err(m) = Connection::open(&x).and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))).map_err(|e| e.to_string()).and_then(|s| if s == "ok" { Ok(()) } else { Err(s) }) { let was: String = Connection::open(&a).and_then(|c| c.query_row("PRAGMA integrity_check", [], |r| r.get(0))).unwrap_or_else(|e| e.to_string()); if was == "ok" { wrong += 1; if wrong < 4 { println!("round {round}: a sound file is now: {m}\n   {log:?}\n   {:?}", culprit(&a, &log)); std::fs::write(std::env::temp_dir().join(format!("wrong-{round}.db")), &b).unwrap() } } } } }
             Err(e) => { crash += 1; if crash < 6 { println!("round {round}: {}\n   {log:?}", e.downcast_ref::<String>().cloned().or(e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default()); std::fs::write(std::env::temp_dir().join(format!("crash-{round}.db")), &b).unwrap() } }
         }
     }

@@ -253,7 +253,7 @@ impl<'c> Planner<'c> {
                 None => {
                     if n.len() == 1 && !dq { if same(&n[0], "true") { return Ok((X::Lit(Int(1)), PLAIN)) } if same(&n[0], "false") { return Ok((X::Lit(Int(0)), PLAIN)) } }
                     // a name in double quotes that is no column is a string
-                    if *dq { return Ok((X::Lit(text(&n[0])), PLAIN)) }
+                    if *dq { return Ok((X::Lit(Text(n[0].as_bytes().into())), PLAIN)) }
                     return err(format!("no such column: {}", n.join(".")));
                 }
             },
@@ -405,7 +405,7 @@ impl<'c> Planner<'c> {
                 let args = c.args.iter().map(|e| self.expr(e, s)).collect::<Res<Vec<_>>>()?;
                 let order = self.terms(&c.order, s)?;
                 let filter = c.filter.as_ref().map(|e| self.x(e, s)).transpose()?;
-                Ok(AggPlan { kind, distinct: c.distinct, json: args.iter().map(|a| a.1.json).collect(), coll: args.first().and_then(|a| a.1.coll).map_or(Collation::Binary, |c| c.0), args: args.into_iter().map(|a| a.0).collect(), filter, order, reg: self.take(1), key })
+                Ok(AggPlan { kind, distinct: c.distinct, json: args.iter().map(|a| a.1.json).collect(), coll: args.first().and_then(|a| a.1.coll).map_or(Collation::Binary, |c| c.0), args: args.into_iter().enumerate().map(|(i, (mut x, _))| { if i == matches!(kind, Agg::JsonObject) as usize && matches!(kind, Agg::JsonArray | Agg::JsonObject) { as_json(&mut x) } x }).collect(), filter, order, reg: self.take(1), key })
             })();
             s.agg_ok.set(true);
             s.win_ok.set(win);
@@ -447,7 +447,7 @@ impl<'c> Planner<'c> {
             "coalesce" | "ifnull" => (X::Coalesce(v), m),
             "iif" | "if" => { let other = if v.len() % 2 > 0 { v.pop().map(Box::new) } else { None }; let mut it = v.into_iter(); let mut arms = vec![]; while let (Some(c), Some(r)) = (it.next(), it.next()) { arms.push((c, r)) } (X::Case(None, arms, other), m) }
             "likely" | "unlikely" | "likelihood" => (v.swap_remove(0), first.unwrap_or(PLAIN)),
-            n => { let n = FNS.with(|f| *f.borrow_mut().entry(n.to_string()).or_insert_with(|| Box::leak(n.to_string().into_boxed_str()))); (X::Fn(n, v, json, coll), m) }
+            n => { if matches!(n, "json_array" | "json_object" | "json_quote" | "json_set" | "json_insert" | "json_replace") { v.iter_mut().enumerate().filter(|(i, _)| match n { "json_array" | "json_quote" => true, "json_object" => i % 2 > 0, _ => *i > 0 && i % 2 == 0 }).for_each(|(_, x)| as_json(x)) } let n = FNS.with(|f| *f.borrow_mut().entry(n.to_string()).or_insert_with(|| Box::leak(n.to_string().into_boxed_str()))); (X::Fn(n, v, json, coll), m) }
         })
     }
 
@@ -1078,6 +1078,8 @@ impl<'c> Planner<'c> {
     }
 }
 thread_local! { static FNS: RefCell<std::collections::HashMap<String, &'static str>> = RefCell::default() }
+/// What json_extract gives other JSON is not always text that is JSON.
+fn as_json(x: &mut X) { if let X::Fn(n @ "json_extract", ..) = x { *n = "\0json_extract" } }
 fn func_json(n: &str) -> bool { super::json::makes(n) }
 pub fn affine(x: X, a: Aff) -> X { X::Fn(match a { Aff::Blob => return x, Aff::Text => "\0text", Aff::Numeric => "\0numeric", Aff::Integer => "\0integer", Aff::Real => "\0real" }, vec![x], vec![], Collation::Binary) }
 pub fn table_src(t: &Table, base: usize, name: String, db: Option<String>) -> Src { Src { alias: t.alias.map(|a| t.cols[a].name.clone()), name, db, base, rowid: t.clustered.is_none() && t.view.is_none(), cols: t.cols.iter().map(|c| SCol { name: c.name.clone(), aff: Some(c.aff), coll: c.coll, hide: false, hidden: false }).collect() } }
