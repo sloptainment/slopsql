@@ -227,25 +227,41 @@ pub fn rows(a: &[Cell], tree: bool) -> Result<Vec<Vec<Cell>>, String> {
     let at = p.map_or("$".into(), string);
     let steps = path(&at)?;
     let Some(x) = get(&j, &steps) else { return Ok(vec![]) };
-    let (mut out, mut id) = (vec![], 0i64);
+    let mut out = vec![];
+    // SQLite numbers the parts by where they are in its binary form of the JSON
+    fn body(j: &J) -> i64 { match j { J::Null | J::Bool(_) => 0, J::Num(n) => n.len() as i64, J::Str(_) => j.show().len() as i64 - 2, J::Arr(v) => v.iter().map(size).sum(), J::Obj(v) => v.iter().map(|(k, x)| name(k) + size(x)).sum() } }
+    fn head(n: i64) -> i64 { match n { ..=11 => 1, ..=0xff => 2, ..=0xffff => 3, _ => 5 } }
+    fn size(j: &J) -> i64 { let b = body(j); b + head(b) }
+    fn name(k: &str) -> i64 { size(&J::Str(k.into())) }
     fn key(k: &str) -> String { if k.chars().all(|c| c.is_ascii_alphanumeric()) && k.starts_with(|c: char| c.is_ascii_alphabetic()) { format!(".{k}") } else { format!(".\"{k}\"") } }
+    struct Walk { deep: bool, out: Vec<Vec<Cell>> }
+    /// `id` is where the part starts, with its name, and `at` where its value does.
     #[allow(clippy::too_many_arguments)]
-    fn walk(j: &J, k: Cell, full: String, up: &str, parent: Option<i64>, deep: bool, id: &mut i64, out: &mut Vec<Vec<Cell>>, show: bool) {
-        let me = *id;
-        *id += 1;
+    fn walk(w: &mut Walk, j: &J, k: Cell, full: String, up: &str, parent: Option<i64>, (id, at): (i64, i64), show: bool) {
         let leaf = !matches!(j, J::Arr(_) | J::Obj(_));
-        if show { out.push(vec![k, j.cell(), text(j.kind()), if leaf { j.cell() } else { Null }, Int(me), parent.filter(|_| deep).map_or(Null, Int), text(&full), text(up)]) }
-        if !deep && show { let mut n = 0; count(j, &mut n); *id += n; return }
+        if show { w.out.push(vec![k, j.cell(), text(j.kind()), if leaf { j.cell() } else { Null }, Int(id), parent.filter(|_| w.deep).map_or(Null, Int), text(&full), text(up)]) }
+        if !w.deep && show { return }
+        let mut at = at + head(body(j));
         match j {
-            J::Arr(v) => for (i, x) in v.iter().enumerate() { walk(x, Int(i as i64), format!("{full}[{i}]"), &full, Some(me), deep, id, out, true) },
-            J::Obj(v) => for (n, x) in v { *id += 1; walk(x, text(n), format!("{full}{}", key(n)), &full, Some(me), deep, id, out, true) },
+            J::Arr(v) => for (i, x) in v.iter().enumerate() { walk(w, x, Int(i as i64), format!("{full}[{i}]"), &full, Some(id), (at, at), true); at += size(x) },
+            J::Obj(v) => for (n, x) in v { let (a, b) = (at, at + name(n)); walk(w, x, text(n), format!("{full}{}", key(n)), &full, Some(id), (a, b), true); at = b + size(x) },
             _ => {}
         }
     }
-    fn count(j: &J, n: &mut i64) { match j { J::Arr(v) => for x in v { *n += 1; count(x, n) }, J::Obj(v) => for x in v { *n += 2; count(&x.1, n) }, _ => {} } }
+    let (mut id, mut start, mut here) = (0, 0, &j);
+    for s in &steps {
+        start += head(body(here));
+        match (here, s) {
+            (J::Obj(v), Step::Key(k)) => for (n, x) in v { id = start; start += name(n); if n == k { here = x; break } start += size(x) },
+            (J::Arr(v), s) => { let i = match s { Step::At(i) => *i, Step::Back(i) => v.len() - *i, _ => 0 }; for y in v.iter().take(i) { start += size(y) } id = start; if let Some(y) = v.get(i) { here = y } }
+            _ => {}
+        }
+    }
     let k = match steps.last() { Some(Step::Key(k)) => text(k), Some(Step::At(i)) => Int(*i as i64), _ => Null };
     let up = match steps.last() { None => "$".to_string(), Some(_) => at[..at.rfind(['.', '[']).unwrap_or(1)].to_string() };
     let scalar = !matches!(x, J::Arr(_) | J::Obj(_));
-    walk(x, k, at.clone(), &up, None, tree, &mut id, &mut out, tree || scalar);
+    let mut w = Walk { deep: tree, out: vec![] };
+    walk(&mut w, x, k, at.clone(), &up, None, (id, start), tree || scalar);
+    out.append(&mut w.out);
     Ok(out)
 }

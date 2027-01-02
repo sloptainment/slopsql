@@ -125,7 +125,7 @@ impl Conn {
                 self.turn(None, |c| {
                     if let Some((db, t)) = w { let d = c.table(db.as_deref(), &t)?.db; c.writing(d)? }
                     c.data(&s, sql, text, binds)
-                })
+                }).inspect_err(|e| if e.code == 19 && !matches!(e.how, Some(Conflict::Fail)) { self.world.changes = 0 })
             }
             Stmt::Explain(_, s) => self.turn(None, |c| c.explain(&s, sql)),
             Stmt::Pragma(db, n, v) => self.pragma(db, &n, v),
@@ -167,7 +167,7 @@ impl Conn {
     fn reload(&mut self, i: usize) -> Res<()> {
         let d = &mut self.dbs[i];
         let e = d.file.schema()?;
-        d.schema = Rc::new(load(&e, i)?);
+        d.schema = Rc::new(load(&e, i, d.file.old_records())?);
         d.seen = Some((d.file.cookie(), d.file.epoch));
         self.gen += 1;
         self.programs.clear();
@@ -225,13 +225,14 @@ impl Conn {
     }
     fn run(&mut self, p: &Prog, binds: &[Cell]) -> Res<Outcome> {
         let mut o = Outcome { names: p.names.clone(), rows: vec![], is_query: !p.names.is_empty() };
-        let n = self.start(p, vec![], binds.into(), &mut |_, r| { o.rows.push(r.into()); Ok(true) })?;
+        let n = self.start(p, vec![], binds.into(), &mut |_, r| { o.rows.push(r.into()); Ok(true) }).inspect_err(|e| if !matches!(p.kind, Kind::Select(_)) && !matches!(e.how, Some(Conflict::Fail)) { self.world.changes = 0 })?;
         if !matches!(p.kind, Kind::Select(_)) { self.world.changes = n; }
         Ok(o)
     }
     /// Runs a program whose first registers are given, and returns how many rows it changed.
     fn start(&mut self, p: &Prog, frame: Vec<Cell>, binds: Rc<[Cell]>, sink: exec::Sink) -> Res<i64> {
         let mut run = Run::new(self, p.regs, binds, p.plans.clone());
+        run.changing = !matches!(p.kind, Kind::Select(_));
         for (r, v) in run.regs.iter_mut().zip(frame) { *r = v }
         match &p.kind { Kind::Select(s) => { run.select(s, sink)?; Ok(0) } Kind::Insert(i) => run.insert(i, sink), Kind::Change(c) => run.change(c, sink) }
     }

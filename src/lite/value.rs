@@ -20,14 +20,9 @@ pub fn int(b: bool) -> Cell { Int(b as i64) }
 pub fn real_text(f: f64) -> String {
     if f.is_infinite() { return if f > 0.0 { "Inf" } else { "-Inf" }.into() }
     if f == 0.0 { return "0.0".into() }
-    // the shortest digits that read back as the same number
-    // but the smallest numbers, which have few good digits, with seventeen all the same
-    let s = if f.abs() < f64::MIN_POSITIVE { let s = format!("{f:.16e}"); let (m, e) = s.split_once('e').expect("an exponent"); format!("{}e{e}", m.trim_end_matches('0')) } else { format!("{f:e}") };
-    let (m, e) = s.split_once('e').expect("an exponent");
-    let e: i32 = e.parse().expect("a number");
-    let (neg, m) = match m.strip_prefix('-') { Some(m) => ("-", m), None => ("", m) };
-    let d: String = m.chars().filter(|c| *c != '.').collect();
-    place(neg, &d, e, 17)
+    let (d, e) = decimal(f.abs(), 17, 17);
+    let d = d.trim_end_matches('0');
+    place(if f < 0.0 { "-" } else { "" }, d, e, 17)
 }
 /// Puts digits `d`, the first worth 10^e, in plain form, or with an exponent if that is above `most`.
 fn place(neg: &str, d: &str, e: i32, most: i32) -> String {
@@ -41,6 +36,9 @@ fn place(neg: &str, d: &str, e: i32, most: i32) -> String {
 /// Text as SQLite sees it when asked for a string.
 pub fn to_text(c: &Cell) -> Cell { match c { Int(i) => text(i.to_string()), Real(f) => text(real_text(*f)), Blob(b) => Text(b.clone()), c => c.clone() } }
 pub fn string(c: &Cell) -> String { match c { Null => String::new(), Int(i) => i.to_string(), Real(f) => real_text(*f), Text(t) | Blob(t) => String::from_utf8_lossy(t).into_owned() } }
+/// As a C string, which ends at the first NUL.
+pub fn short(c: &Cell) -> String { let mut s = string(c); if let Some(i) = s.find('\0') { s.truncate(i) } s }
+pub fn until_nul(b: &[u8]) -> &[u8] { &b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())] }
 pub fn bytes(c: &Cell) -> std::borrow::Cow<'_, [u8]> { match c { Text(t) | Blob(t) => (&t[..]).into(), c => string(c).into_bytes().into() } }
 
 /// The number at the start of a text, and whether it is all there is but for spaces.
@@ -56,10 +54,12 @@ pub fn read_number(b: &[u8]) -> (Cell, bool) {
     if matches!(b.get(i), Some(b'e' | b'E')) { let k = i + 1 + matches!(b.get(i + 1), Some(b'-' | b'+')) as usize; let j = digits(k); if j > k { real = true; i = j } }
     let t = std::str::from_utf8(&b[a..i]).expect("ASCII");
     let whole = b[i..].iter().all(space);
-    (match t.parse::<i64>() { Ok(n) if !real => Int(n), _ => Real(t.parse().unwrap_or(0.0)) }, whole)
+    (match t.parse::<i64>() { Ok(n) if !real && b.get(i) != Some(&0) => Int(n), _ => Real(t.parse().unwrap_or(0.0)) }, whole)
 }
 /// The integer a float stands for, if it is one that SQLite stores as such.
-pub fn whole(f: f64) -> Option<i64> { let i = f as i64; (i as f64 == f && i > i64::MIN && i < i64::MAX).then_some(i) }
+pub fn whole(f: f64) -> Option<i64> { let i = f as i64; (i as f64 == f && i > i64::MIN && i < i64::MAX && (i != 0 || !f.is_sign_negative())).then_some(i) }
+/// The integer that a float compares equal to.
+pub fn equal_int(f: f64) -> Option<i64> { (f as i64 as f64 == f && f < 9223372036854775808.0).then_some(f as i64) }
 fn close(i: i64) -> bool { (-2251799813685248..2251799813685248).contains(&i) }
 /// For arithmetic: a number from anything.
 pub fn to_num(c: &Cell) -> Cell { match c { Text(t) | Blob(t) => read_number(t).0, c => c.clone() } }
@@ -79,8 +79,8 @@ pub fn truth(c: &Cell) -> Option<bool> { match c { Null => None, Int(i) => Some(
 pub fn apply(c: Cell, a: Aff) -> Cell {
     match (a, &c) {
         (Aff::Text, Int(_) | Real(_)) => to_text(&c),
-        (Aff::Numeric | Aff::Integer, Real(f)) => match whole(*f) { Some(i) if close(i) || a == Aff::Integer => Int(i), _ => c },
-        (Aff::Numeric | Aff::Integer | Aff::Real, Text(t)) => match read_number(t) { (n, true) => match n { Real(f) if a != Aff::Real => match whole(f) { Some(i) if close(i) => Int(i), _ => Real(f) }, Int(i) if a == Aff::Real => Real(i as f64), n => n }, _ => c },
+        (Aff::Numeric | Aff::Integer, Real(f)) => whole(*f).map_or(c, Int),
+        (Aff::Numeric | Aff::Integer | Aff::Real, Text(t)) => match read_number(t) { (n, true) => match n { Real(f) if f == i64::MIN as f64 && a != Aff::Real => Int(i64::MIN), Real(f) if a != Aff::Real => whole(f).map_or(n, Int), Int(i) if a == Aff::Real => Real(i as f64), n => n }, _ => c },
         (Aff::Real, Int(i)) => Real(*i as f64),
         _ => c,
     }
@@ -140,6 +140,43 @@ fn class(p: &[char], d: char) -> Option<(bool, usize)> {
     None
 }
 
+/// The first `n` decimal digits of a positive number, at most `most`, rounded half up, and the
+/// power of ten of the first one. No digits if it rounds to 0. As in SQLite, 18 or 19 digits are
+/// worked out first: 18 for the power of two below the number.
+fn decimal(a: f64, n: i32, most: i32) -> (String, i32) {
+    if a == 0.0 { return ("0".into(), 0) }
+    let (d, e) = digits_of(a);
+    if n == 17 && most >= 17 && d.len() > 16 {
+        // seventeen digits always read back as the same number, but fifteen are nicer if they do too
+        let (x, y) = cut(d.clone(), e, 17);
+        if x.len() == 17 && (x.as_bytes()[13..16] == *b"000" || x.as_bytes()[14..16] == *b"99") { let (x, y) = cut(d.clone(), e, 15); if format!("{}.{}e{y}", &x[..1], &x[1..]).parse() == Ok(a) { return (x, y) } }
+        return (x, y);
+    }
+    cut(d, e, n.min(most))
+}
+fn digits_of(a: f64) -> (Vec<u8>, i32) {
+    let s = format!("{a:.17e}");
+    let top: i32 = s.split_once('e').expect("an exponent").1.parse().expect("a number");
+    let bits = a.to_bits();
+    // the power of two at or below it
+    let two = match (bits >> 52) as i32 { 0 => 63 - bits.leading_zeros() as i32 - 1074, x => x - 1023 };
+    let s = if top > (two as f64 * std::f64::consts::LOG10_2).floor() as i32 { format!("{a:.18e}") } else { s };
+    let (m, e) = s.split_once('e').expect("an exponent");
+    (m.bytes().filter(|c| *c != b'.').collect(), e.parse().expect("a number"))
+}
+fn cut(mut d: Vec<u8>, mut e: i32, n: i32) -> (String, i32) {
+    if n < 0 { return (String::new(), e) }
+    if (n as usize) < d.len() {
+        let up = d[n as usize] >= b'5';
+        d.truncate(n as usize);
+        if up {
+            let mut i = d.len();
+            loop { if i == 0 { d.insert(0, b'1'); e += 1; if d.len() > 1 { d.pop(); } break } i -= 1; if d[i] == b'9' { d[i] = b'0' } else { d[i] += 1; break } }
+        }
+    }
+    (String::from_utf8(d).expect("ASCII"), e)
+}
+
 /// SQLite's printf, also called format.
 pub fn printf(f: &str, args: &[Cell]) -> String {
     let (mut out, mut args, c) = (String::new(), args.iter(), f.chars().collect::<Vec<_>>());
@@ -176,32 +213,32 @@ pub fn printf(f: &str, args: &[Cell]) -> String {
                 if v.is_nan() { number = None; "NaN".into() } else if v.is_infinite() { if zero { "9.0e+999".into() } else { "Inf".into() } } else {
                     // no more digits than a float really has
                     let most = if alt2 { 26 } else { 16 };
-                    let sci = |p: usize| -> String { let s = format!("{a:.*e}", p.min(most - 1)); let (m, e) = s.split_once('e').expect("an exponent"); let e: i32 = e.parse().expect("a number"); let m = if p > most - 1 { format!("{m}{}", "0".repeat(p - most + 1)) } else { m.to_string() }; format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs()) };
+                    let sci = |n: i32| -> (String, i32) { let (mut d, e) = decimal(a, n, most); while (d.len() as i32) < n { d.push('0') } (d, e) };
+                    let point = |d: &str, e: i32| -> String { let n = d.len() as i32 - 1 - e; if n <= 0 { format!("{d}{}", "0".repeat(-n as usize)) } else if e < 0 { format!("0.{}{d}", "0".repeat((-e - 1) as usize)) } else { format!("{}.{}", &d[..e as usize + 1], &d[e as usize + 1..]) } };
+                    let trim = |s: String| if s.contains('.') { let t = s.trim_end_matches('0').trim_end_matches('.').to_string(); if alt2 && !t.contains('.') { t + ".0" } else { t } } else if alt2 { s + ".0" } else { s };
                     match k {
                         'f' => {
-                            let e = if a == 0.0 { 0 } else { a.log10().floor() as i32 + 1 };
-                            let keep = (most as i32 - e).max(0) as usize;
-                            let d = if e > most as i32 { let s = format!("{a:.*e}", most - 1); let (m, x) = s.split_once('e').expect("an exponent"); let x: usize = x.parse().expect("a number"); let m: String = m.chars().filter(|c| *c != '.').collect(); format!("{m}{}{}{}", "0".repeat((x + 1).saturating_sub(m.len())), if p > 0 { "." } else { "" }, "0".repeat(p)) }
-                                else if p > keep { format!("{a:.keep$}{}{}", if keep == 0 { "." } else { "" }, "0".repeat(p - keep)) } else { format!("{a:.p$}") };
-                            let d = if alt2 && d.contains('.') { let t = d.trim_end_matches('0'); if t.ends_with('.') { format!("{t}0") } else { t.into() } } else if (alt2 || alt) && !d.contains('.') { format!("{d}.{}", if alt2 { "0" } else { "" }) } else { d };
+                            let top = decimal(a, 19, 19).1;
+                            let (d, e) = decimal(a, top + 1 + p as i32, most);
+                            let d = if d.is_empty() { "0".into() } else { point(&d, e) };
+                            let have = d.split_once('.').map_or(0, |x| x.1.len());
+                            let d = if p > have { format!("{d}{}{}", if have == 0 { "." } else { "" }, "0".repeat(p - have)) } else if p == 0 { d.split('.').next().unwrap_or("0").to_string() } else { d };
+                            let d = if alt2 { trim(d) } else if alt && !d.contains('.') { d + "." } else { d };
                             match d.split_once('.') { Some((a, b)) => format!("{}.{b}", commas(a.into())), None => commas(d) }
                         }
-                        'e' | 'E' => { let s = sci(p); if k == 'E' { s.to_uppercase() } else { s } }
+                        'e' | 'E' => { let (d, e) = sci(p as i32 + 1); let m = point(&d, 0); let m = if alt2 { trim(m) } else if alt && !m.contains('.') { m + "." } else { m }; format!("{m}{}{}{:02}", if k == 'E' { 'E' } else { 'e' }, if e < 0 { '-' } else { '+' }, e.abs()) }
                         _ => {
-                            let p = p.max(1);
-                            let s = sci(p - 1);
-                            let (m, e) = s.split_once('e').expect("an exponent");
-                            let e: i32 = e.parse().expect("a number");
-                            let trim = |s: String| if s.contains('.') && !alt { let t = s.trim_end_matches('0').trim_end_matches('.').to_string(); if alt2 && !t.contains('.') { t + ".0" } else { t } } else { s };
-                            let s = if e < -4 || e >= p as i32 { let m = trim(m.into()); format!("{m}e{}{:02}", if e < 0 { '-' } else { '+' }, e.abs()) } else { trim(format!("{a:.*}", (p as i32 - 1 - e).max(0) as usize)) };
-                            if k == 'G' { s.to_uppercase() } else { s }
+                            let p = p.max(1) as i32;
+                            let (d, e) = sci(p);
+                            let cut = |s: String| if alt { s } else { trim(s) };
+                            if e < -4 || e >= p { format!("{}{}{}{:02}", cut(point(&d, 0)), if k == 'G' { 'E' } else { 'e' }, if e < 0 { '-' } else { '+' }, e.abs()) } else { cut(point(&d, e)) }
                         }
                     }
                 }
             }
-            'c' => { let s = args.next().map_or(String::new(), string); let c = s.chars().next().map_or(String::new(), |c| c.to_string()); c.repeat(prec.unwrap_or(1).max(1)) }
-            's' | 'z' => { let s = args.next().map_or(String::new(), string); match prec { Some(p) => s.chars().take(p).collect(), None => s } }
-            'q' | 'Q' | 'w' => { let a = args.next(); let q = if k == 'w' { '"' } else { '\'' }; match a { None | Some(Null) => if k == 'Q' { "NULL".into() } else { "(NULL)".into() }, Some(a) => { let s = string(a); let s: String = match prec { Some(p) => s.chars().take(p).collect(), None => s }; let s = s.replace(q, &format!("{q}{q}")); if k == 'Q' { format!("'{s}'") } else { s } } } }
+            'c' => { let s = args.next().map_or(String::new(), short); let c = s.chars().next().map_or(String::new(), |c| c.to_string()); c.repeat(prec.unwrap_or(1).max(1)) }
+            's' | 'z' => { let s = args.next().map_or(String::new(), short); match prec { Some(p) => s.chars().take(p).collect(), None => s } }
+            'q' | 'Q' | 'w' => { let a = args.next(); let q = if k == 'w' { '"' } else { '\'' }; match a { None | Some(Null) => if k == 'Q' { "NULL".into() } else { "(NULL)".into() }, Some(a) => { let s = short(a); let s: String = match prec { Some(p) => s.chars().take(p).collect(), None => s }; let s = s.replace(q, &format!("{q}{q}")); if k == 'Q' { format!("'{s}'") } else { s } } } }
             _ => return out,
         };
         if let Some(pre) = number {
@@ -219,7 +256,7 @@ pub fn quote(c: &Cell) -> String {
         Null => "NULL".into(),
         Real(f) if f.is_infinite() => if *f > 0.0 { "9.0e+999" } else { "-9.0e+999" }.into(),
         Int(_) | Real(_) => string(c),
-        Text(_) => { let s = string(c); format!("'{}'", s.split('\0').next().unwrap_or("").replace('\'', "''")) }
+        Text(_) => format!("'{}'", short(c).replace('\'', "''")),
         Blob(b) => format!("X'{}'", b.iter().map(|c| format!("{c:02X}")).collect::<String>()),
     }
 }

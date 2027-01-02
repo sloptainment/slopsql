@@ -8,9 +8,9 @@ use std::rc::Rc;
 
 #[derive(Debug)]
 pub struct Col { pub name: String, pub ty: String, pub aff: Aff, pub coll: Collation, pub not_null: Option<Conflict>, /** and its text */ pub default: Option<(Expr, String)>, /** stored? */ pub gen: Option<(Expr, bool)>, /** place in the primary key, from 1 */ pub pk: usize }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Key { Col(usize), Expr(Expr), Rowid }
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Index { pub name: String, pub root: u32, pub cols: Vec<(Key, Part)>, /** how many of them were asked for; the rest say which row it is */ pub own: usize, pub parts: Rc<[Part]>, pub unique: Option<Conflict>, pub filter: Option<Expr>, /** c, u or pk */ pub origin: &'static str, pub sql: Option<String> }
 #[derive(Debug)]
 pub struct Fk { pub f: Foreign, pub cols: Vec<usize> }
@@ -53,7 +53,7 @@ fn finish(name: String, root: u32, mut cols: Vec<(Key, Part)>, unique: Option<Co
     let own = cols.len();
     match cluster {
         None => cols.push((Key::Rowid, Part::default())),
-        Some(c) => for (k, p) in &c.cols[..c.own] { if let Key::Col(i) = k { if !cols.iter().any(|(k, q)| matches!(k, Key::Col(j) if j == i) && q.collation == p.collation) { cols.push((Key::Col(*i), *p)) } } },
+        Some(c) => for (k, p) in &c.cols[..c.own] { if let Key::Col(i) = k { if !cols.iter().any(|(k, q)| matches!(k, Key::Col(j) if j == i) && q.collation == p.collation) { cols.push((Key::Col(*i), Part { desc: p.desc && origin == "c", ..*p })) } } }, // in the indexes that come with a table SQLite leaves DESC out
     }
     Index { name, root, parts: cols.iter().map(|c| c.1).collect(), own, cols, unique, filter, origin, sql }
 }
@@ -144,7 +144,8 @@ pub fn index(c: &CreateIndex, text: &str, root: u32, t: &Table) -> Res<Index> {
 }
 
 /// Reads a whole schema. `db` is its number, and `strict` refuses entries that make no sense.
-pub fn load(entries: &[crate::sqlite::Entry], db: usize) -> Res<Schema> {
+/// `plain`: a file so old that DESC in its indexes means nothing.
+pub fn load(entries: &[crate::sqlite::Entry], db: usize, plain: bool) -> Res<Schema> {
     let mut s = Schema::default();
     let roots = |n: &str| entries.iter().find(|e| e.kind == "index" && same(&e.name, n)).map_or(0, |e| e.root);
     let bad = |e: &crate::sqlite::Entry, m: String| super::Err { code: 11, message: format!("malformed database schema ({}) - {m}", e.name), how: None };
@@ -163,6 +164,14 @@ pub fn load(entries: &[crate::sqlite::Entry], db: usize) -> Res<Schema> {
         let Some((_, t)) = build.iter_mut().find(|t| t.0 == e.table.to_lowercase()) else { continue };
         match (&e.kind[..], read(e)?) { ("index", Some(Stmt::CreateIndex(c))) => { let i = index(&c, e.sql.as_deref().unwrap_or(""), e.root, t).map_err(|x| bad(e, x.message))?; t.indexes.push(Rc::new(i)) } ("trigger", Some(Stmt::CreateTrigger { t: g, .. })) => t.triggers.push(Rc::new(*g)), _ => {} }
     }
-    for (n, t) in build { s.names.push(n.clone()); s.tables.insert(n, Rc::new(t)); }
+    for (n, mut t) in build {
+        if plain {
+            let up = |ix: &Rc<Index>| { let mut ix = (**ix).clone(); for c in &mut ix.cols { c.1.desc = false } ix.parts = ix.cols.iter().map(|c| c.1).collect(); Rc::new(ix) };
+            t.indexes = t.indexes.iter().map(up).collect();
+            t.clustered = t.clustered.as_ref().map(up);
+        }
+        s.names.push(n.clone());
+        s.tables.insert(n, Rc::new(t));
+    }
     Ok(s)
 }

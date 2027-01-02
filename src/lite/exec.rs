@@ -16,8 +16,8 @@ type Go<'s> = &'s mut dyn FnMut(&mut Run) -> Res<bool>;
 type Map<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<crate::earley::Fx>>;
 
 /// Everything one statement needs while it runs.
-pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, partners: HashMap<usize, HashSet<usize>>, spare: Cursor }
-struct Hash { rows: Vec<Row>, index: HashMap<Vec<u8>, Vec<u32>> }
+pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, partners: HashMap<usize, HashSet<usize>>, spare: Cursor }
+struct Hash { /** the table it is from */ table: Option<(usize, u32)>, rows: Vec<Row>, index: HashMap<Vec<u8>, Vec<u32>> }
 
 pub fn sort_cmp(a: &Cell, b: &Cell, desc: bool, first: bool, c: Collation) -> Ordering {
     match (matches!(a, Null), matches!(b, Null)) { (true, true) => Ordering::Equal, (true, _) => if first { Ordering::Less } else { Ordering::Greater }, (_, true) => if first { Ordering::Greater } else { Ordering::Less }, _ => { let o = compare(a, b, c); if desc { o.reverse() } else { o } } }
@@ -28,7 +28,7 @@ fn logic(b: Option<bool>) -> Cell { b.map_or(Null, int) }
 pub fn as_rowid(c: &Cell) -> Option<i64> { match soften(c.clone(), Some(Aff::Numeric)) { Int(i) => Some(i), Real(f) => whole(f), _ => None } }
 
 impl<'c> Run<'c> {
-    pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { Run { c, regs: vec![Null; regs], binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), partners: HashMap::new(), spare: Cursor::new() } }
+    pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { Run { c, regs: vec![Null; regs], binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, partners: HashMap::new(), spare: Cursor::new() } }
 
     // ---- expressions ----
 
@@ -56,7 +56,7 @@ impl<'c> Run<'c> {
             X::Cmp(op, a, b, aff, c) => { let (a, b) = (self.eval(a)?, self.eval(b)?); logic(Self::cmp(*op, a, b, *aff, *c)) }
             X::And(a, b) => { let p = truth(&self.eval(a)?); if p == Some(false) { return Ok(Int(0)) } let q = truth(&self.eval(b)?); if q == Some(false) { Int(0) } else { logic(p.and(q)) } }
             X::Or(a, b) => { let p = truth(&self.eval(a)?); if p == Some(true) { return Ok(Int(1)) } let q = truth(&self.eval(b)?); if q == Some(true) { Int(1) } else { logic(p.and(q)) } }
-            X::Un(u, a) => { let v = self.eval(a)?; match u { Un::Plus => v, Un::Not => logic(truth(&v).map(|b| !b)), Un::BitNot => if matches!(v, Null) { Null } else { Int(!to_int(&to_num(&v))) }, Un::Neg => match to_num(&v) { Int(i) => i.checked_neg().map_or_else(|| Real(-(i as f64)), Int), Real(f) => Real(-f), c => c } } }
+            X::Un(u, a) => { let v = self.eval(a)?; match u { Un::Plus => v, Un::Not => logic(truth(&v).map(|b| !b)), Un::BitNot => if matches!(v, Null) { Null } else { Int(!to_int(&v)) }, Un::Neg => match to_num(&v) { Int(i) => i.checked_neg().map_or_else(|| Real(-(i as f64)), Int), Real(f) => Real(0.0 - f), c => c } } }
             X::Bin(op, a, b) => { let (a, b) = (self.eval(a)?, self.eval(b)?); binary(*op, &a, &b) }
             X::Truth(a, want, not) => { let t = truth(&self.eval(a)?); int((t == Some(*want)) != *not) }
             X::Null(not, a) => { let n = match self.peek(a) { Some(v) => matches!(v, Null), None => matches!(self.eval(a)?, Null) }; int(n != *not) }
@@ -209,13 +209,14 @@ impl<'c> Run<'c> {
             if c.distinct { let mut k = vec![]; for (v, l) in buf[..n].iter().zip(&c.colls) { hash_key(v, *l, &mut k) } if !seen.insert(k) { return Ok(true) } }
             sink(run, &buf)
         };
-        for x in &c.pre { if !self.holds(x)? { if c.group.as_ref().is_some_and(|g| g.keys.is_empty()) { return self.groups(c, c.group.as_ref().expect("checked"), true, &mut |r| emit(r)) } return Ok(true) } }
-        if c.wins.is_empty() { return match &c.group { Some(g) => self.groups(c, g, false, &mut emit), None => self.level(c, 0, &mut emit) } }
+        let mut none = false;
+        for x in &c.pre { if !self.holds(x)? { if c.group.as_ref().is_some_and(|g| g.keys.is_empty()) { none = true; break } return Ok(true) } }
+        if c.wins.is_empty() { return match &c.group { Some(g) => self.groups(c, g, none, &mut emit), None => self.level(c, 0, &mut emit) } }
         // windows look at all rows at once
         let keep: Vec<usize> = c.keep.iter().copied().chain(c.group.iter().flat_map(|g| g.aggs.iter().map(|a| a.reg))).collect();
         let mut rows: Vec<Vec<Cell>> = vec![];
         let mut save = |run: &mut Run| -> Res<bool> { rows.push(keep.iter().map(|r| run.regs[*r].clone()).collect()); Ok(true) };
-        match &c.group { Some(g) => self.groups(c, g, false, &mut save)?, None => self.level(c, 0, &mut save)? };
+        match &c.group { Some(g) => self.groups(c, g, none, &mut save)?, None => self.level(c, 0, &mut save)? };
         let mut vals: Vec<Vec<Cell>> = vec![vec![]; rows.len()];
         let mut order: Vec<usize> = (0..rows.len()).collect();
         for (k, w) in c.wins.iter().enumerate() { let (v, o) = self.window(w, &keep, &rows)?; for (a, b) in vals.iter_mut().zip(v) { a.push(b) } if k == 0 { order = o } }
@@ -239,8 +240,9 @@ impl<'c> Run<'c> {
         let mut all: Vec<One> = vec![];
         let (mut index, mut ints): (HashMap<Vec<u8>, usize>, Map<u64, usize>) = (HashMap::new(), Map::default());
         if g.keys.is_empty() { all.push(fresh(vec![])) }
-        // columns beside a lone MIN or MAX come from the row that has it
-        let best = { let mut v = g.aggs.iter().enumerate().filter(|(_, a)| matches!(a.kind, Agg::Min | Agg::Max)); match (v.next(), v.next()) { (Some((i, _)), None) => Some(i), _ => None } };
+        // columns beside a MIN or MAX come from the row that has it, the last of them if there are
+        // more, and otherwise from the first row
+        let best = g.aggs.iter().rposition(|a| matches!(a.kind, Agg::Min | Agg::Max));
         let mut args: Vec<Cell> = vec![];
         let mut first = g.keys.is_empty();
         if !none {
@@ -252,7 +254,7 @@ impl<'c> Run<'c> {
                     let i = if let Some(k) = lone { *ints.entry(k as u64).or_insert(n) } else {
                         let (mut key, mut b) = (Vec::with_capacity(g.keys.len()), vec![]);
                         for (x, l) in g.keys.iter().zip(&g.colls) { let v = run.eval(x)?; hash_key(&v, *l, &mut b); key.push(v) }
-                        let i = if let [Int(k)] = key[..] { *ints.entry(k as u64).or_insert(n) } else if let [Real(f)] = key[..] { match whole(f) { Some(k) => *ints.entry(k as u64).or_insert(n), None => *index.entry(b).or_insert(n) } } else { *index.entry(b).or_insert(n) };
+                        let i = if let [Int(k)] = key[..] { *ints.entry(k as u64).or_insert(n) } else if let [Real(f)] = key[..] { match equal_int(f) { Some(k) => *ints.entry(k as u64).or_insert(n), None => *index.entry(b).or_insert(n) } } else { *index.entry(b).or_insert(n) };
                         if i == n { all.push(fresh(key)); new = true }
                         i
                     };
@@ -269,7 +271,7 @@ impl<'c> Run<'c> {
                     let b = o.accs[k].add(&args, &a.json, a.coll).or_else(fail)?;
                     if best == Some(k) { take = b || new }
                 }
-                if take || (best.is_none() && g.keys.is_empty()) { for (s, r) in o.saved.iter_mut().zip(&c.keep) { *s = run.regs[*r].clone() } }
+                if take { for (s, r) in o.saved.iter_mut().zip(&c.keep) { *s = run.regs[*r].clone() } }
                 Ok(true)
             })?;
         }
@@ -294,6 +296,8 @@ impl<'c> Run<'c> {
 
     pub fn level(&mut self, c: &Core_, k: usize, go: Go) -> Res<bool> {
         let Some(l) = c.levels.get(k) else { return go(self) };
+        // a run that was stopped early may have left some
+        if k == 0 { for l in c.levels.iter().filter(|l| l.right) { self.partners.remove(&l.id); } }
         let mut matched = false;
         let mut hits: HashSet<usize> = HashSet::new();
         let mut at = 0;
@@ -339,6 +343,9 @@ impl<'c> Run<'c> {
         }
         Ok(true)
     }
+    /// A table was written: what was gathered from it is out of date.
+    pub fn wrote(&mut self, t: &Table) { if !self.hashes.is_empty() { self.hashes.retain(|_, h| h.table != Some((t.db, t.root))) } }
+    fn to_reals(&mut self, l: &Level) { for i in &l.reals { let r = &mut self.regs[l.base + i]; if let Int(i) = r { *r = Real(*i as f64) } } }
     /// Puts each row of a source into its registers in turn, by the way the plan chose.
     pub fn read(&mut self, l: &Level, f: Go) -> Res<bool> {
         if let Access::Hash(keys) = &l.access { return self.read_hash(l, keys, f) }
@@ -350,10 +357,10 @@ impl<'c> Run<'c> {
                     let Source::Query(q) = &l.src else { unreachable!() };
                     let (b, w) = (l.base, l.width);
                     let mut more = true;
-                    self.select(&q.sel, &mut |run, r| { run.regs[b..b + w].clone_from_slice(r); more = f(run)?; Ok(more) })?;
+                    self.select(&q.sel, &mut |run, r| { run.regs[b..b + w].clone_from_slice(r); run.to_reals(l); more = f(run)?; Ok(more) })?;
                     return Ok(more);
                 } };
-                for (i, r) in rows.iter().enumerate() { self.regs[l.base..l.base + l.width].clone_from_slice(r); self.regs[l.base + l.width] = Int(i as i64 + 1); if !f(self)? { return Ok(false) } }
+                for (i, r) in rows.iter().enumerate() { self.regs[l.base..l.base + l.width].clone_from_slice(r); self.to_reals(l); self.regs[l.base + l.width] = Int(i as i64 + 1); if !f(self)? { return Ok(false) } }
                 Ok(true)
             }
         }
@@ -361,7 +368,7 @@ impl<'c> Run<'c> {
     /// The rows of a source that is not a table. `None` if it should be run on the spot.
     fn stored(&mut self, l: &Level) -> Res<Option<Rc<Vec<Row>>>> {
         Ok(Some(match &l.src {
-            Source::Query(q) => { if q.steady && q.outer.is_empty() && !self.subs.contains_key(&q.id) && !self.seen.insert(q.id) || self.subs.contains_key(&q.id) { self.rows(q, None)? } else { return Ok(None) } }
+            Source::Query(q) => { if q.steady && q.outer.is_empty() && !self.subs.contains_key(&q.id) && (!self.seen.insert(q.id) || self.changing) || self.subs.contains_key(&q.id) { self.rows(q, None)? } else { return Ok(None) } }
             Source::Cte(id) => self.cte(*id)?,
             Source::Func(n, a) => { let mut v = vec![]; for x in a { v.push(self.eval(x)?) } Rc::new(match *n { "json_each" | "json_tree" => json::rows(&v, *n == "json_tree").or_else(fail)?.into_iter().map(|mut r| { r.push(v.first().cloned().unwrap_or(Null)); r.push(v.get(1).cloned().unwrap_or(Null)); r.into() }).collect(), n => super::pragma::rows(self.c, n, &v)?.into_iter().map(Row::from).collect() }) }
             Source::Table(_) => unreachable!(),
@@ -401,9 +408,9 @@ impl<'c> Run<'c> {
     }
     fn read_hash(&mut self, l: &Level, keys: &[(usize, X, Option<Aff>, Collation)], f: Go) -> Res<bool> {
         let h = match self.hashes.get(&l.id) { Some(h) => h.clone(), None => {
-            let mut h = Hash { rows: vec![], index: HashMap::new() };
+            let mut h = Hash { table: if let Source::Table(t) = &l.src { Some((t.db, t.root)) } else { None }, rows: vec![], index: HashMap::new() };
             let (b, w) = (l.base, l.width);
-            let plain = Level { id: l.id, src: l.src.clone(), base: b, width: w, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: l.need.clone(), made: vec![], defaults: vec![], slots: vec![] };
+            let plain = Level { id: l.id, src: l.src.clone(), base: b, width: w, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: l.need.clone(), made: vec![], defaults: vec![], slots: vec![], reals: l.reals.clone() };
             let mut plain = plain;
             plain.fill_slots();
             let keep = self.regs[b..=b + w].to_vec();
@@ -520,6 +527,7 @@ impl<'c> Run<'c> {
                             m.sort_by(|a, b| compare(a, b, coll));
                             m.dedup_by(|a, b| compare(a, b, coll).is_eq());
                             keys = keys.iter().flat_map(|k| m.iter().map(move |c| { let mut k = k.clone(); k.push(c.clone()); k })).collect();
+                            if keys.is_empty() { return Ok(true) }
                         }
                     }
                 }
@@ -638,6 +646,8 @@ impl<'c> Run<'c> {
                 Ok(if w.unit == Unit::Rows { if fwd { i.saturating_add(k).saturating_add(last as usize).min(m) } else { (i + last as usize).saturating_sub(k) } } else { let g = if fwd { group[i].saturating_add(k).saturating_add(last as usize) } else if group[i] + last as usize >= k { group[i] + last as usize - k } else { 0 }; if g >= groups { m } else { first[g] } })
             };
             let grows = matches!(w.from, End::Start) && w.exclude == Exclude::None;
+            // a frame that moves keeps its values sorted, and takes the last of the largest
+            let sorts = !grows && w.exclude == Exclude::None && matches!(w.agg, Some(Agg::Min | Agg::Max));
             let (mut acc, mut done) = (w.agg.map(|a| Acc::new(a, false)), 0);
             let mut last: Option<(usize, usize, Cell)> = None;
             for i in 0..m {
@@ -658,7 +668,7 @@ impl<'c> Run<'c> {
                             "nth_value" => { let k = match apply(arg(1), Aff::Numeric) { Int(k) if k > 0 => k as usize, _ => return fail("second argument to nth_value must be a positive integer") }; (a..b).filter(inside).nth(k - 1).map_or(Null, |j| args[p[j]][0].clone()) }
                             _ => {
                                 if let Some((x, y, v)) = &last { if (*x, *y) == (a, b) && w.exclude == Exclude::None { out[me] = v.clone(); continue } }
-                                let v = if grows { let acc = acc.as_mut().expect("an aggregate"); while done < b { if pass[p[done]] { acc.add(&args[p[done]], &w.json, w.coll).or_else(fail)?; } done += 1 } acc.finish() } else { let mut acc = Acc::new(w.agg.expect("an aggregate"), false); for j in (a..b).filter(inside) { if pass[p[j]] { acc.add(&args[p[j]], &w.json, w.coll).or_else(fail)?; } } acc.finish() }.or_else(fail)?;
+                                let v = if grows { let acc = acc.as_mut().expect("an aggregate"); while done < b { if pass[p[done]] { acc.add(&args[p[done]], &w.json, w.coll).or_else(fail)?; } done += 1 } acc.finish() } else { let mut acc = Acc::new(w.agg.expect("an aggregate"), false); for j in (a..b).filter(inside).map(|j| if sorts { a + b - 1 - j } else { j }) { if pass[p[j]] { acc.add(&args[p[j]], &w.json, w.coll).or_else(fail)?; } } acc.finish() }.or_else(fail)?;
                                 last = Some((a, b, v.clone()));
                                 v
                             }
@@ -676,12 +686,12 @@ fn last(b: &[u8]) -> crate::sqlite::Res<Option<Cell>> { let mut v = None; let mu
 pub fn binary(op: Op, a: &Cell, b: &Cell) -> Cell {
     if matches!(a, Null) || matches!(b, Null) { return Null }
     match op {
-        Op::Concat => { let mut v = bytes(a).into_owned(); v.extend(&bytes(b)[..]); if matches!((a, b), (Blob(_), Blob(_))) { Blob(v.into()) } else { Text(v.into()) } }
+        Op::Concat => { let mut v = bytes(a).into_owned(); v.extend(&bytes(b)[..]); Text(v.into()) }
         Op::BitAnd | Op::BitOr | Op::Shl | Op::Shr => {
-            let (x, mut n) = (to_int(&to_num(a)), to_int(&to_num(b)));
+            let (x, mut n) = (to_int(a), to_int(b));
             Int(match op { Op::BitAnd => x & n, Op::BitOr => x | n, _ => { let mut left = op == Op::Shl; if n < 0 { left = !left; n = n.saturating_neg() } if n >= 64 { if left || x >= 0 { 0 } else { -1 } } else if left { ((x as u64) << n) as i64 } else { x >> n } } })
         }
-        Op::Rem => { let (a, b) = (to_num(a), to_num(b)); let (x, y) = (to_int(&a), to_int(&b)); if y == 0 { return Null } let r = x.wrapping_rem(y); if matches!((&a, &b), (Int(_), Int(_))) { Int(r) } else { Real(r as f64) } }
+        Op::Rem => { let (x, y) = (to_int(a), to_int(b)); let (a, b) = (to_num(a), to_num(b)); if y == 0 { return Null } let r = x.wrapping_rem(y); if matches!((&a, &b), (Int(_), Int(_))) { Int(r) } else { Real(r as f64) } }
         _ => {
             let (a, b) = (to_num(a), to_num(b));
             if let (Int(x), Int(y)) = (&a, &b) {

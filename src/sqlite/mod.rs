@@ -53,6 +53,8 @@ impl File {
     }
     /// Adds a table or index with a new, empty b-tree, and returns its root page.
     pub fn create(&mut self, kind: &str, name: &str, table: &str, sql: Option<&str>) -> Res<u32> {
+        // another program may have made the file and left these to the first table
+        for (at, v) in [(44, 4), (56, 1)] { if self.field(at) == 0 { self.set_field(at, v) } }
         let root = match kind { "table" | "index" => self.new_tree(kind == "table" && !sql.is_some_and(|s| super::lite::without_rowid(s)))?, _ => 0 };
         let t = |s: &str| Cell::Text(s.as_bytes().into());
         let r = encode(&[t(kind), t(name), t(table), Cell::Int(root as i64), sql.map_or(Cell::Null, t)], self.old_records());

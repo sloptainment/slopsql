@@ -589,8 +589,7 @@ impl P<'_> {
             if self.eat(w) {
                 if u == Un::Neg && matches!(self.v[self.i].t, T::Real(f) if f == 9223372036854775808.0) && self.s[self.v[self.i].a..self.v[self.i].b].bytes().all(|c| c.is_ascii_digit() || c == b'_') { self.i += 1; return Ok(Expr { k: Ex::Lit(Cell::Int(i64::MIN)), at: (a, self.v[self.i - 1].b) }) }
                 self.deeper()?;
-                let mut e = self.unary()?;
-                while self.is("COLLATE") { self.i += 1; let c = self.name()?; e = Expr { at: (e.at.0, self.v[self.i - 1].b), k: Ex::Collate(Box::new(e), c) } }
+                let e = self.unary()?;
                 self.depth -= 1;
                 return Ok(Expr { at: (a, e.at.1), k: Ex::Un(u, Box::new(e)) });
             }

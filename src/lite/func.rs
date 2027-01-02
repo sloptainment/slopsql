@@ -22,7 +22,7 @@ pub fn known(name: &str) -> Option<(usize, usize)> { ARGS.iter().find(|f| f.0 ==
 pub fn steady(name: &str) -> bool { !matches!(name, "random" | "randomblob" | "changes" | "total_changes" | "last_insert_rowid") }
 
 pub fn call(name: &str, a: &[Cell], json: &[bool], coll: Collation, w: &mut World) -> Result<Cell, String> {
-    let chars = |c: &Cell| string(c).chars().collect::<Vec<_>>();
+    let chars = |c: &Cell| short(c).chars().collect::<Vec<_>>();
     let real = |f: fn(f64) -> f64| match &a[0] { Null => Null, c => match to_num(c) { Null => Null, n => { if let Text(t) = c { if !read_number(t).1 { return Null } } let r = f(to_real(&n)); if r.is_nan() { Null } else { Real(r) } } } };
     Ok(match name {
         "abs" => match a[0].clone() { Null => Null, Text(_) | Blob(_) => Real(to_real(&a[0]).abs()), Int(i) => Int(i.checked_abs().ok_or("integer overflow")?), Real(f) => Real(f.abs()) },
@@ -35,8 +35,8 @@ pub fn call(name: &str, a: &[Cell], json: &[bool], coll: Collation, w: &mut Worl
         "glob" | "like" => {
             if a.iter().any(|c| matches!(c, Null)) { return Ok(Null) }
             let esc = if a.len() > 2 { let e = chars(&a[2]); if e.len() != 1 { return Err("ESCAPE expression must be a single character".into()) } Some(e[0]) } else { None };
-            if name == "like" && w.case { return Ok(int(like_case(&string(&a[0]), &string(&a[1]), esc))) }
-            int(like(&bytes(&a[0]), &bytes(&a[1]), esc, name == "glob"))
+            if name == "like" && w.case { return Ok(int(like_case(&short(&a[0]), &short(&a[1]), esc))) }
+            int(like(until_nul(&bytes(&a[0])), until_nul(&bytes(&a[1])), esc, name == "glob"))
         }
         "hex" => text(bytes(&a[0]).iter().map(|c| format!("{c:02X}")).collect::<String>()),
         "instr" => match (&a[0], &a[1]) {
@@ -48,18 +48,23 @@ pub fn call(name: &str, a: &[Cell], json: &[bool], coll: Collation, w: &mut Worl
         "length" => match &a[0] { Null => Null, Blob(b) => Int(b.len() as i64), Text(t) => { let t = &t[..t.iter().position(|c| *c == 0).unwrap_or(t.len())]; Int(t.iter().filter(|c| **c & 0xc0 != 0x80).count() as i64) } c => Int(string(c).len() as i64) },
         "octet_length" => match &a[0] { Null => Null, c => Int(bytes(c).len() as i64) },
         "likelihood" | "likely" | "unlikely" => a[0].clone(),
-        "lower" | "upper" => match &a[0] { Null => Null, c => { let s = string(c); text(if name == "lower" { s.to_ascii_lowercase() } else { s.to_ascii_uppercase() }) } },
+        "lower" | "upper" => match &a[0] { Null => Null, c => { let mut b = bytes(c).into_owned(); if name == "lower" { b.make_ascii_lowercase() } else { b.make_ascii_uppercase() } Text(b.into()) } },
         "ltrim" | "rtrim" | "trim" => {
             if a.iter().any(|c| matches!(c, Null)) { return Ok(Null) }
-            let set = if a.len() > 1 { chars(&a[1]) } else { vec![' '] };
-            let s = string(&a[0]);
-            let f = |c: char| set.contains(&c);
-            text(match name { "ltrim" => s.trim_start_matches(f), "rtrim" => s.trim_end_matches(f), _ => s.trim_matches(f) })
+            let of = if a.len() > 1 { bytes(&a[1]).into_owned() } else { vec![b' '] };
+            let mut set: Vec<&[u8]> = vec![];
+            let mut i = 0;
+            while i < of.len() { let mut j = i + 1; if of[i] >= 0xc0 { while of.get(j).is_some_and(|c| c & 0xc0 == 0x80) { j += 1 } } set.push(&of[i..j]); i = j }
+            let b = bytes(&a[0]);
+            let mut s = &b[..];
+            if name != "rtrim" { while let Some(c) = set.iter().find(|c| s.starts_with(c)) { s = &s[c.len()..] } }
+            if name != "ltrim" { while let Some(c) = set.iter().find(|c| s.ends_with(c)) { s = &s[..s.len() - c.len()] } }
+            Text(s.into())
         }
         "max" | "min" => {
             if a.iter().any(|c| matches!(c, Null)) { return Ok(Null) }
             let mut b = &a[0];
-            for c in &a[1..] { let o = compare(c, b, coll); if if name == "max" { o.is_gt() } else { o.is_lt() } { b = c } }
+            for c in &a[1..] { let o = compare(c, b, coll); if if name == "max" { o.is_gt() } else { o.is_le() } { b = c } }
             b.clone()
         }
         "nullif" => if compare(&a[0], &a[1], coll).is_eq() { Null } else { a[0].clone() },
@@ -68,14 +73,18 @@ pub fn call(name: &str, a: &[Cell], json: &[bool], coll: Collation, w: &mut Worl
         "randomblob" => { let n = to_int(&a[0]).clamp(1, 1_000_000_000) as usize; let mut b = Vec::with_capacity(n + 8); while b.len() < n { b.extend(w.random().to_ne_bytes()) } b.truncate(n); Blob(b.into()) }
         "zeroblob" => { let n = to_int(&a[0]).max(0); if n > 1_000_000_000 { return Err("string or blob too big".into()) } Blob(vec![0; n as usize].into()) }
         "replace" => {
-            if a.iter().any(|c| matches!(c, Null)) { return Ok(Null) }
-            let (s, p, r) = (string(&a[0]), string(&a[1]), string(&a[2]));
-            text(if p.is_empty() { s } else { s.replace(&p, &r) })
+            if a[..2].iter().any(|c| matches!(c, Null)) { return Ok(Null) }
+            let (s, p, r) = (bytes(&a[0]), bytes(&a[1]), bytes(&a[2]));
+            if p.is_empty() || p[0] == 0 { return Ok(Text(s[..].into())) }
+            if matches!(a[2], Null) { return Ok(Null) }
+            let (mut o, mut i) = (Vec::with_capacity(s.len()), 0);
+            while i < s.len() { if s[i..].starts_with(&p) { o.extend(&r[..]); i += p.len() } else { o.push(s[i]); i += 1 } }
+            Text(o.into())
         }
         "round" => {
             if a.iter().any(|c| matches!(c, Null)) { return Ok(Null) }
             let (f, n) = (to_real(&a[0]), a.get(1).map_or(0, to_int).clamp(0, 30) as usize);
-            Real(if !(-4503599627370496.0..=4503599627370496.0).contains(&f) { f } else if n == 0 { (f.abs() + 0.5).trunc().copysign(f) } else { printf(&format!("%!.{n}f"), &[Real(f)]).parse().unwrap_or(f) })
+            Real(if !(-4503599627370496.0..=4503599627370496.0).contains(&f) { f } else if n == 0 { (f + if f < 0.0 { -0.5 } else { 0.5 }).trunc() + 0.0 } else { printf(&format!("%!.{n}f"), &[Real(f)]).parse().unwrap_or(f) + 0.0 })
         }
         "sign" => match &a[0] { Int(_) | Real(_) => { let f = to_real(&a[0]); Int((f > 0.0) as i64 - (f < 0.0) as i64) } Text(t) if read_number(t).1 => { let f = to_real(&a[0]); Int((f > 0.0) as i64 - (f < 0.0) as i64) } _ => Null },
         "soundex" => {
@@ -94,12 +103,14 @@ pub fn call(name: &str, a: &[Cell], json: &[bool], coll: Collation, w: &mut Worl
             if a.iter().any(|c| matches!(c, Null)) { return Ok(Null) }
             let (blob, c, b) = match &a[0] { Blob(b) => (true, vec![], b.to_vec()), c => (false, chars(c), vec![]) };
             let n = if blob { b.len() } else { c.len() } as i64;
-            let (mut p, mut k) = (to_int(&a[1]), a.get(2).map_or(i64::MAX / 2, to_int).clamp(-(i64::MAX / 2), i64::MAX / 2));
+            let n = n as i128;
+            // without a length, up to the end wherever it starts
+            let (mut p, mut k) = (to_int(&a[1]) as i128, a.get(2).map_or(1 << 70, |c| to_int(c) as i128));
             let neg = k < 0;
             if neg { k = -k }
-            if p < 0 { p = p.saturating_add(n); if p < 0 { k = (k + p).max(0); p = 0 } } else if p > 0 { p -= 1 } else if k > 0 { k -= 1 }
+            if p < 0 { p += n; if p < 0 { k = (k + p).max(0); p = 0 } } else if p > 0 { p -= 1 } else if k > 0 { k -= 1 }
             if neg { p -= k; if p < 0 { k += p; p = 0 } }
-            let (s, e) = (p.clamp(0, n) as usize, p.saturating_add(k).clamp(0, n).max(p.clamp(0, n)) as usize);
+            let (s, e) = (p.clamp(0, n) as usize, (p + k).clamp(0, n).max(p.clamp(0, n)) as usize);
             if blob { Blob(b[s..e].into()) } else { text(c[s..e].iter().collect::<String>()) }
         }
         "typeof" => text(match &a[0] { Null => "null", Int(_) => "integer", Real(_) => "real", Text(_) => "text", Blob(_) => "blob" }),
@@ -202,7 +213,7 @@ pub fn hash_key(c: &Cell, coll: Collation, out: &mut Vec<u8>) {
     match c {
         Null => out.push(0),
         Int(i) => { out.push(1); out.extend(i.to_le_bytes()) }
-        Real(f) => match whole(*f) { Some(i) => { out.push(1); out.extend(i.to_le_bytes()) } None => { out.push(2); out.extend(f.to_le_bytes()) } },
+        Real(f) => match equal_int(*f) { Some(i) => { out.push(1); out.extend(i.to_le_bytes()) } None => { out.push(2); out.extend(f.to_le_bytes()) } },
         Text(t) => { out.push(3); let t: std::borrow::Cow<[u8]> = match coll { Collation::Binary => (&t[..]).into(), Collation::NoCase => t.to_ascii_lowercase().into(), Collation::Rtrim => t[..t.len() - t.iter().rev().take_while(|c| **c == b' ').count()].into() }; out.extend((t.len() as u32).to_le_bytes()); out.extend(&t[..]) }
         Blob(t) => { out.push(4); out.extend((t.len() as u32).to_le_bytes()); out.extend(&t[..]) }
     }

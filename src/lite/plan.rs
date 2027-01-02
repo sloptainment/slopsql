@@ -6,7 +6,7 @@ use super::value::*;
 use super::{fail, Conn, Res};
 use crate::sqlite::{Cell, Collation, Part};
 use std::cell::{Cell as Flag, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 /// An expression ready to run. All rows live in one array of registers.
@@ -63,7 +63,7 @@ pub enum End { Start, Before(X), Current, After(X), End }
 
 /// One source of a join, inside those before it.
 #[derive(Debug)]
-pub struct Level { pub id: usize, pub src: Source, pub base: usize, pub width: usize, pub access: Access, pub left: bool, pub right: bool, /** for outer joins: what makes a match */ pub on: Vec<X>, pub tests: Vec<X>, pub need: Vec<bool>, /** generated columns to compute after reading */ pub made: Vec<(usize, X)>, pub defaults: Vec<(usize, X)>, /** for each place in the record read: the column it fills, if it is needed, and whether that holds floats */ pub slots: Vec<(usize, bool)> }
+pub struct Level { pub id: usize, pub src: Source, pub base: usize, pub width: usize, pub access: Access, pub left: bool, pub right: bool, /** for outer joins: what makes a match */ pub on: Vec<X>, pub tests: Vec<X>, pub need: Vec<bool>, /** generated columns to compute after reading */ pub made: Vec<(usize, X)>, pub defaults: Vec<(usize, X)>, /** for each place in the record read: the column it fills, if it is needed, and whether that holds floats */ pub slots: Vec<(usize, bool)>, /** columns of a compound query that are floats whatever a part of it gives */ pub reals: Vec<usize> }
 #[derive(Debug, Clone)]
 pub enum Source { Table(Rc<Table>), Query(Rc<Sub>), /** the rows a WITH query has */ Cte(usize), Func(&'static str, Vec<X>) }
 #[derive(Debug)]
@@ -84,7 +84,7 @@ pub enum Probe { One(X, Option<Aff>, /** NULL matches NULL */ bool), Many(Vec<X>
 pub struct Meta { pub aff: Option<Aff>, pub coll: Option<(Collation, bool)>, pub json: bool }
 const PLAIN: Meta = Meta { aff: None, coll: None, json: false };
 
-pub struct SCol { pub name: String, pub aff: Aff, pub coll: Collation, /** the right side of USING */ pub hide: bool, /** not in `*` */ pub hidden: bool }
+pub struct SCol { pub name: String, /** none for what is worked out */ pub aff: Option<Aff>, pub coll: Collation, /** the right side of USING */ pub hide: bool, /** not in `*` */ pub hidden: bool }
 pub struct Src { /** the column that is the row id */ pub alias: Option<String>, pub name: String, pub db: Option<String>, pub cols: Vec<SCol>, pub base: usize, pub rowid: bool }
 #[derive(Default)]
 pub struct Scope<'u> {
@@ -96,12 +96,16 @@ pub struct Scope<'u> {
     pub(super) aggs: RefCell<Vec<AggPlan>>, pub(super) agg_ok: Flag<bool>, pub(super) wins: RefCell<Vec<Win>>, pub(super) win_ok: Flag<bool>, pub(super) windows: Vec<(String, Window)>,
 }
 
-pub struct Planner<'c> { pub c: &'c mut Conn, pub regs: usize, pub ids: usize, ctes: Vec<CteName>, views: usize, /** the database whose names a view or trigger means */ pub home: Option<usize>, pub sql: Rc<str>, /** in views and triggers: no parameters */ pub pure: bool, /** WITH queries that were used */ pub cte_log: Vec<Rc<CtePlan>>, cte_hits: std::collections::HashSet<usize>, joins: Vec<(X, Option<usize>, usize)>, fixed: bool }
+pub struct Planner<'c> { pub c: &'c mut Conn, pub regs: usize, pub ids: usize, ctes: Vec<CteName>, views: usize, /** the database whose names a view or trigger means */ pub home: Option<usize>, pub sql: Rc<str>, /** in views and triggers: no parameters */ pub pure: bool, /** WITH queries that were used */ pub cte_log: Vec<Rc<CtePlan>>, cte_hits: std::collections::HashSet<usize>, joins: Vec<(X, Option<usize>, usize)>, fixed: bool, /** aggregates of an outer query, used in an inner one: where the registers of the outer one start */ lifted: HashMap<usize, usize>, /** the outputs of the query do not matter */ exists: bool }
 struct CteName { name: String, state: CteState }
 #[derive(Clone)]
 enum CteState { Ready(Rc<CtePlan>, Vec<Meta>), /** being made; its columns */ Open(usize, Vec<String>), Todo(Cte, usize) }
 
-fn split(e: &Expr, out: &mut Vec<Expr>) { if let Ex::Bin(Op::And, a, b) = &e.k { split(a, out); split(b, out) } else { out.push(e.clone()) } }
+/// What SQLite's parser already turns into 0, so that names in it need not exist.
+fn never(e: &Expr) -> bool { match &e.k { Ex::Lit(Int(0)) => true, Ex::In(false, _, Set::List(v)) => v.is_empty(), Ex::Bin(Op::And, a, b) => never(a) || never(b), _ => false } }
+/// A number that stands for an output in ORDER BY or GROUP BY.
+fn ordinal(e: &Expr) -> Option<i64> { match &e.k { Ex::Lit(Int(n)) => i32::try_from(*n).ok().map(i64::from), Ex::Un(Un::Neg, a) => ordinal(a).map(|n| -n), Ex::Un(Un::Plus, a) | Ex::Collate(a, _) => ordinal(a), _ => None } }
+fn split(e: &Expr, out: &mut Vec<Expr>) { if never(e) { return out.push(Expr { k: Ex::Lit(Int(0)), at: e.at }) } if let Ex::Bin(Op::And, a, b) = &e.k { split(a, out); split(b, out) } else { out.push(e.clone()) } }
 pub fn walk(x: &X, f: &mut dyn FnMut(&X)) {
     f(x);
     match x {
@@ -116,6 +120,20 @@ pub fn walk(x: &X, f: &mut dyn FnMut(&X)) {
 }
 /// Every register an expression reads, also inside its queries.
 pub fn reads(x: &X, f: &mut dyn FnMut(usize)) { walk(x, &mut |x| match x { X::Reg(r) => f(*r), X::Sub(s, _) | X::Exists(s) | X::InSel(_, _, s, _) => s.outer.iter().for_each(|r| f(*r)), _ => {} }) }
+/// Is it NULL if all of these registers are?
+fn nullish(x: &X, r: &std::ops::Range<usize>) -> bool {
+    match x {
+        X::Reg(k) => r.contains(k),
+        X::Un(_, a) | X::Cast(a, _) => nullish(a, r),
+        X::Bin(_, a, b) => nullish(a, r) || nullish(b, r),
+        X::Cmp(op, a, b, ..) if !matches!(op, Op::Is | Op::IsNot) => nullish(a, r) || nullish(b, r),
+        X::And(a, b) | X::Or(a, b) => nullish(a, r) && nullish(b, r),
+        X::In(_, a, v, ..) => !v.is_empty() && nullish(a, r),
+        _ => false,
+    }
+}
+/// Is it never true if all of these registers are NULL?
+fn drops(x: &X, r: &std::ops::Range<usize>) -> bool { match x { X::And(a, b) => drops(a, r) || drops(b, r), X::Or(a, b) => drops(a, r) && drops(b, r), X::Null(true, a) => nullish(a, r), x => nullish(x, r) } }
 /// Could it give another answer next time, or none at all?
 fn shaky(x: &X) -> bool { let mut y = false; walk(x, &mut |x| match x { X::Fn(n, ..) => y |= !func::steady(n), X::Sub(s, _) | X::Exists(s) | X::InSel(_, _, s, _) => y |= !s.steady, X::Raise(..) => y = true, _ => {} }); y }
 
@@ -130,8 +148,13 @@ impl Level {
     }
 }
 
+/// Added to the number of a source: an ON condition of an inner join, or one of WHERE that has to
+/// wait for a RIGHT JOIN.
+const INNER: usize = 1 << 20;
+const WAIT: usize = 1 << 30;
+
 impl<'c> Planner<'c> {
-    pub fn new(c: &'c mut Conn, sql: Rc<str>) -> Planner<'c> { Planner { c, regs: 0, ids: 0, ctes: vec![], views: 0, home: None, sql, pure: false, cte_log: vec![], cte_hits: Default::default(), joins: vec![], fixed: false } }
+    pub fn new(c: &'c mut Conn, sql: Rc<str>) -> Planner<'c> { Planner { c, regs: 0, ids: 0, ctes: vec![], views: 0, home: None, sql, pure: false, cte_log: vec![], cte_hits: Default::default(), joins: vec![], fixed: false, lifted: HashMap::new(), exists: false } }
     pub fn take(&mut self, n: usize) -> usize { self.regs += n; self.regs - n }
     fn id(&mut self) -> usize { self.ids += 1; self.ids }
 
@@ -148,7 +171,7 @@ impl<'c> Planner<'c> {
             for src in &s.srcs {
                 if table.is_some_and(|t| !same(t, &src.name)) || db.is_some_and(|d| src.db.as_ref().is_some_and(|x| !same(x, d))) { continue }
                 for (i, c) in src.cols.iter().enumerate() {
-                    if same(&c.name, col) && !(c.hide && table.is_none()) { if found.is_some() { twice = true } else { found = Some((X::Reg(src.base + i), Meta { aff: Some(c.aff), coll: Some((c.coll, false)), json: false })) } }
+                    if same(&c.name, col) && !(c.hide && table.is_none()) { if found.is_some() { twice = true } else { found = Some((X::Reg(src.base + i), Meta { aff: c.aff, coll: Some((c.coll, false)), json: false })) } }
                 }
             }
             if found.is_none() && ["rowid", "oid", "_rowid_"].iter().any(|w| same(w, col)) {
@@ -208,6 +231,7 @@ impl<'c> Planner<'c> {
             Ex::Collate(a, c) => { let (x, m) = self.expr(a, s)?; (x, Meta { coll: Some((collation(c)?, true)), ..m }) }
             Ex::Cast(a, t) => { let x = self.x(a, s)?; (X::Cast(b(x), t.clone()), Meta { aff: Some(Aff::of(t)), ..PLAIN }) }
             Ex::Null(not, a) => { let x = self.expr(a, s)?.0; if matches!(x, X::Row(_)) { return err("row value misused") } (X::Null(*not, b(x)), PLAIN) }
+            Ex::Bin(Op::And, ..) if never(e) => (X::Lit(Int(0)), PLAIN),
             Ex::Bin(op @ (Op::And | Op::Or), l, r) => { let (l, r) = (self.x(l, s)?, self.x(r, s)?); (if *op == Op::And { X::And(b(l), b(r)) } else { X::Or(b(l), b(r)) }, PLAIN) }
             Ex::Bin(op @ (Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Is | Op::IsNot), l, r) => {
                 if let (Op::Is | Op::IsNot, Ex::Id(n, false)) = (op, &r.k) { if n.len() == 1 && (same(&n[0], "true") || same(&n[0], "false")) && self.find(n, s)?.is_none() { return Ok((X::Truth(b(self.x(l, s)?), same(&n[0], "true"), *op == Op::IsNot), PLAIN)) } }
@@ -234,6 +258,8 @@ impl<'c> Planner<'c> {
                 (if *not { X::Un(Un::Not, b(x)) } else { x }, PLAIN)
             }
             Ex::In(not, a, set) => {
+                // not even the left side matters
+                if matches!(set, Set::List(v) if v.is_empty()) { return Ok((X::Lit(Int(*not as i64)), PLAIN)) }
                 let l = self.row_of(a, s)?;
                 match set {
                     Set::List(v) => {
@@ -271,7 +297,7 @@ impl<'c> Planner<'c> {
                 (X::Case(None, arms, other.as_ref().map(|e| self.x(e, s)).transpose()?.map(b)), PLAIN)
             }
             Ex::Sub(q) => { let q = self.sub(q, s)?; let m = q.sel.meta[0]; (X::Sub(q, 0), Meta { json: false, ..m }) }
-            Ex::Exists(q) => (X::Exists(self.sub(q, s)?), PLAIN),
+            Ex::Exists(q) => { let was = std::mem::replace(&mut self.exists, true); let q = self.sub(q, s); self.exists = was; (X::Exists(q?), PLAIN) }
             Ex::Row(v) => (X::Row(self.exprs(v, s)?), PLAIN),
             Ex::Raise(k, m) => (X::Raise(*k, m.as_ref().map(|m| self.x(m, s)).transpose()?.map(b)), PLAIN),
             Ex::Call(c) => return self.call(c, s),
@@ -326,7 +352,9 @@ impl<'c> Planner<'c> {
             if let Some(a) = s.aggs.borrow().iter().find(|a| a.key == key) { return Ok((X::Reg(a.reg), Meta { json: func_json(&c.name), ..PLAIN })) }
             let win = s.win_ok.replace(false);
             s.agg_ok.set(false);
-            let used = s.used.borrow().clone();
+            let mut before = vec![];
+            let mut at = Some(s);
+            while let Some(x) = at { before.push(x.used.borrow().clone()); at = x.up }
             let r = (|| -> Res<AggPlan> {
                 let args = c.args.iter().map(|e| self.expr(e, s)).collect::<Res<Vec<_>>>()?;
                 let order = self.terms(&c.order, s)?;
@@ -335,12 +363,26 @@ impl<'c> Planner<'c> {
             })();
             s.agg_ok.set(true);
             s.win_ok.set(win);
-            // what only the aggregate reads need not be kept for after the grouping
-            *s.used.borrow_mut() = used;
             let a = r?;
-            let m = Meta { json: func_json(&c.name), aff: if matches!(kind, Agg::Min | Agg::Max) { None } else { None }, coll: None };
+            if a.args.iter().any(|a| matches!(a, X::Row(_))) { return err("row value misused") }
+            // it belongs to the innermost query whose columns it reads
+            let mut regs = BTreeSet::new();
+            a.args.iter().chain(&a.filter).chain(a.order.iter().map(|o| &o.0)).for_each(|x| reads(x, &mut |r| { regs.insert(r); }));
+            let (mut own, mut up) = (s, 0);
+            if !regs.is_empty() {
+                let (mut at, mut i) = (Some(s), 0);
+                while let Some(x) = at { if x.srcs.iter().any(|y| regs.range(y.base..=y.base + y.cols.len()).next().is_some()) { (own, up) = (x, i); break } at = x.up; i += 1 }
+            }
+            if !own.agg_ok.get() { return err(format!("misuse of aggregate: {}()", c.name)) }
+            // what only the aggregate reads need not be kept for after the grouping
+            *own.used.borrow_mut() = before.swap_remove(up);
+            let m = Meta { json: func_json(&c.name), ..PLAIN };
+            if up > 0 {
+                if let Some(x) = own.aggs.borrow().iter().find(|x| x.key == a.key) { return Ok((X::Reg(x.reg), m)) }
+                self.lifted.insert(a.reg, own.srcs[0].base);
+            }
             let reg = a.reg;
-            s.aggs.borrow_mut().push(a);
+            own.aggs.borrow_mut().push(a);
             return Ok((X::Reg(reg), m));
         }
         if c.filter.is_some() { return err(format!("FILTER may not be used with non-aggregate {}()", c.name)) }
@@ -374,7 +416,7 @@ impl<'c> Planner<'c> {
     fn as_sub(&mut self, sel: Sel, from: usize) -> Sub {
         // registers made before it are somebody else's
         let (mut outer, mut steady) = (BTreeSet::new(), true);
-        sel_reads(&sel, &mut |r| if r < from { outer.insert(r); }, &mut steady);
+        sel_reads(&sel, &mut |r| if r < from || self.lifted.get(&r).is_some_and(|b| *b < from) { outer.insert(r); }, &mut steady);
         Sub { id: self.id(), sel, outer: outer.into_iter().collect(), steady }
     }
     pub fn select(&mut self, q: &Select, up: Option<&Scope>) -> Res<Sel> {
@@ -411,7 +453,7 @@ impl<'c> Planner<'c> {
             let (mut e, mut coll) = (&t.e, None);
             while let Ex::Collate(x, c) = &e.k { coll = Some(collation(c)?); e = x }
             let at = match &e.k {
-                Ex::Lit(Int(n)) => { if *n < 1 || *n as usize > names.len() { return err(format!("{} ORDER BY term out of range - should be between 1 and {}", nth(i + 1), names.len())) } Some(*n as usize - 1) }
+                _ if ordinal(e).is_some() => { let n = &ordinal(e).expect("checked"); if *n < 1 || *n as usize > names.len() { return err(format!("{} ORDER BY term out of range - should be between 1 and {}", nth(i + 1), names.len())) } Some(*n as usize - 1) }
                 Ex::Id(n, _) => all_names.iter().find_map(|v| v.iter().position(|x| same(x, &n[n.len() - 1]))),
                 _ => None,
             }.or_else(|| std::iter::once(&q.first).chain(q.rest.iter().map(|r| &r.1)).find_map(|c| if let Core::Query(c) = c { c.cols.iter().position(|o| matches!(o, Out::Expr(x, _) if strip(x) == strip(e))) } else { None }));
@@ -486,7 +528,7 @@ impl<'c> Planner<'c> {
                     if let Some(i) = self.ctes.iter().rposition(|c| same(&c.name, name) && !matches!(&c.state, CteState::Open(_, v) if v.is_empty() && false)) {
                         let (id, names, meta) = self.cte(i)?;
                         let base = self.take(names.len() + 1);
-                        s.srcs.push(Src { alias: None, name: shown, db: None, base, rowid: false, cols: names.iter().zip(&meta).map(|(n, m)| SCol { name: n.clone(), aff: m.aff.unwrap_or(Aff::Blob), coll: m.coll.map_or(Collation::Binary, |c| c.0), hide: false, hidden: false }).collect() });
+                        s.srcs.push(Src { alias: None, name: shown, db: None, base, rowid: false, cols: names.iter().zip(&meta).map(|(n, m)| SCol { name: n.clone(), aff: m.aff, coll: m.coll.map_or(Collation::Binary, |c| c.0), hide: false, hidden: false }).collect() });
                         levels.push(self.level(Source::Cte(id), base, names.len()));
                         return Ok(());
                     }
@@ -496,7 +538,7 @@ impl<'c> Planner<'c> {
                     let cols = super::pragma::columns(f);
                     let a = args.iter().flatten().map(|e| { let t = Scope { srcs: vec![], up: Some(s), ..Scope::default() }; self.x(e, &t) }).collect::<Res<Vec<_>>>()?;
                     let base = self.take(cols.len() + 1);
-                    s.srcs.push(Src { alias: None, name: shown, db: None, base, rowid: true, cols: cols.iter().map(|(n, h)| SCol { name: n.to_string(), aff: Aff::Blob, coll: Collation::Binary, hide: false, hidden: *h }).collect() });
+                    s.srcs.push(Src { alias: None, name: shown, db: None, base, rowid: true, cols: cols.iter().map(|(n, h)| SCol { name: n.to_string(), aff: None, coll: Collation::Binary, hide: false, hidden: *h }).collect() });
                     levels.push(self.level(Source::Func(f, a), base, cols.len()));
                     return Ok(());
                 }
@@ -544,7 +586,7 @@ impl<'c> Planner<'c> {
                 if matches!(kind, Join::Left | Join::Full) { levels[me].left = true }
                 if matches!(kind, Join::Right | Join::Full) { levels[me].right = true }
                 let _ = mark;
-                let tag = outer.then_some(me);
+                let tag = Some(if outer { me } else { me + INNER });
                 let names = match on {
                     On::Expr(e) => { let mut v = vec![]; split(e, &mut v); conds.extend(v.into_iter().map(|e| (e, tag))); vec![] }
                     On::Using(v) => v.clone(),
@@ -557,11 +599,11 @@ impl<'c> Planner<'c> {
                     let (i, j) = (i + a, j + b);
                     let (x, y) = (s.srcs[i].base + k, s.srcs[j].base + m);
                     s.srcs[j].cols[m].hide = true;
-                    let meta = Meta { aff: Some(s.srcs[i].cols[k].aff), coll: Some((s.srcs[i].cols[k].coll, false)), json: false };
+                    let meta = Meta { aff: s.srcs[i].cols[k].aff, coll: Some((s.srcs[i].cols[k].coll, false)), json: false };
                     let old = s.merged.iter().position(|z| same(&z.0, &n));
                     let left = old.map_or(X::Reg(x), |i| s.merged[i].1.clone());
                     if matches!(kind, Join::Right | Join::Full) { if let Some(i) = old { s.merged.remove(i); } let mut v = if let X::Coalesce(v) = left.clone() { v } else { vec![left.clone()] }; v.push(X::Reg(y)); s.merged.push((n.clone(), X::Coalesce(v), meta)) }
-                    let m2 = Meta { aff: Some(s.srcs[j].cols[m].aff), coll: Some((s.srcs[j].cols[m].coll, false)), json: false };
+                    let m2 = Meta { aff: s.srcs[j].cols[m].aff, coll: Some((s.srcs[j].cols[m].coll, false)), json: false };
                     let (aff, coll) = Self::joint(meta, m2);
                     s.used.borrow_mut().extend([x, y]);
                     let c = X::Cmp(Op::Eq, Box::new(left), Box::new(X::Reg(y)), aff, coll);
@@ -577,10 +619,12 @@ impl<'c> Planner<'c> {
         let meta = sel.meta.clone();
         let sub = Rc::new(self.as_sub(sel, from));
         let base = self.take(names.len() + 1);
-        s.srcs.push(Src { alias: None, name: shown, db, base, rowid: false, cols: names.iter().zip(&meta).map(|(n, m)| SCol { name: n.clone(), aff: m.aff.unwrap_or(Aff::Blob), coll: m.coll.map_or(Collation::Binary, |c| c.0), hide: false, hidden: false }).collect() });
-        levels.push(self.level(Source::Query(sub), base, names.len()));
+        s.srcs.push(Src { alias: None, name: shown, db, base, rowid: false, cols: names.iter().zip(&meta).map(|(n, m)| SCol { name: n.clone(), aff: m.aff, coll: m.coll.map_or(Collation::Binary, |c| c.0), hide: false, hidden: false }).collect() });
+        let mut l = self.level(Source::Query(sub.clone()), base, names.len());
+        if matches!(sub.sel.body, Body::Compound(..)) { l.reals = (0..names.len()).filter(|i| meta[*i].aff == Some(Aff::Real)).collect() }
+        levels.push(l);
     }
-    fn level(&mut self, src: Source, base: usize, width: usize) -> Level { Level { id: self.id(), src, base, width, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: vec![true; width], made: vec![], defaults: vec![], slots: vec![] } }
+    fn level(&mut self, src: Source, base: usize, width: usize) -> Level { Level { id: self.id(), src, base, width, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: vec![true; width], made: vec![], defaults: vec![], slots: vec![], reals: vec![] } }
     /// A table as a source, with what it takes to fill in columns that are not stored.
     pub fn table_level(&mut self, t: &Rc<Table>, base: usize) -> Res<Level> {
         let mut l = self.level(Source::Table(t.clone()), base, t.cols.len());
@@ -620,6 +664,7 @@ impl<'c> Planner<'c> {
             }
             Core::Query(q) => q,
         };
+        let exists = std::mem::replace(&mut self.exists, false);
         let mut s = Scope { up, windows: q.windows.clone(), ..Scope::default() };
         let (mut levels, mut conds) = (vec![], vec![]);
         let (joins, fixed) = (std::mem::take(&mut self.joins), std::mem::replace(&mut self.fixed, false));
@@ -636,7 +681,7 @@ impl<'c> Planner<'c> {
                     any = true;
                     for (i, c) in src.cols.iter().enumerate() {
                         if c.hidden || (c.hide && of.is_none()) { continue }
-                        let m = Meta { aff: Some(c.aff), coll: Some((c.coll, false)), json: false };
+                        let m = Meta { aff: c.aff, coll: Some((c.coll, false)), json: false };
                         let x = s.merged.iter().find(|m| of.is_none() && same(&m.0, &c.name)).map_or(X::Reg(src.base + i), |m| m.1.clone());
                         reads(&x, &mut |r| { s.used.borrow_mut().insert(r); });
                         outs.push((blank.clone(), c.name.clone(), Some((x, m))));
@@ -649,7 +694,7 @@ impl<'c> Planner<'c> {
                 Out::Star => star(None)?,
                 Out::Of(n) => star(Some(n))?,
                 Out::Expr(e, n) => {
-                    let name = n.clone().unwrap_or_else(|| match &e.k { Ex::Id(v, _) => { let last = &v[v.len() - 1]; s.srcs.iter().find_map(|x| x.cols.iter().find(|c| same(&c.name, last)).map(|c| c.name.clone())).unwrap_or_else(|| if ["rowid", "oid", "_rowid_"].iter().any(|w| same(w, last)) { s.srcs.iter().find_map(|x| x.alias.clone()).unwrap_or(last.clone()) } else { self.sql.get(e.at.0..e.at.1).unwrap_or(last).to_string() }) } _ => self.sql.get(e.at.0..e.at.1).unwrap_or("").trim().to_string() });
+                    let name = n.clone().unwrap_or_else(|| match &e.k { Ex::Id(v, _) => { let last = &v[v.len() - 1]; s.srcs.iter().find_map(|x| x.cols.iter().find(|c| same(&c.name, last)).map(|c| c.name.clone())).unwrap_or_else(|| if ["rowid", "oid", "_rowid_"].iter().any(|w| same(w, last)) { s.srcs.iter().filter(|x| v.len() < 2 || same(&x.name, &v[v.len() - 2])).find_map(|x| x.alias.clone()).unwrap_or(last.clone()) } else { self.sql.get(e.at.0..e.at.1).unwrap_or(last).to_string() }) } _ => self.sql.get(e.at.0..e.at.1).unwrap_or("").trim().to_string() });
                     outs.push((e.clone(), name, None));
                 }
             }
@@ -667,14 +712,14 @@ impl<'c> Planner<'c> {
         s.used.take();
         let mut out = vec![];
         let mut meta = vec![];
-        for (e, _, x) in &outs { let (x, m) = match x { Some((x, m)) => { reads(x, &mut |r| { s.used.borrow_mut().insert(r); }); (x.clone(), *m) } None => self.expr(e, &s)? }; if matches!(x, X::Row(_)) || (Self::width(&x) > 1) { return err(format!("sub-select returns {} columns - expected 1", Self::width(&x))) } out.push(x); meta.push(m) }
+        for (e, _, x) in &outs { let (x, m) = match x { Some((x, m)) => { reads(x, &mut |r| { s.used.borrow_mut().insert(r); }); (x.clone(), *m) } None => match self.expr(e, &s) { Err(e) if exists && e.message.starts_with("misuse of aggregate: ") => { s.agg_ok.set(true); s.win_ok.set(true); (X::Lit(Null), PLAIN) } r => r? } }; if matches!(x, X::Row(_)) || (Self::width(&x) > 1) { return err(format!("sub-select returns {} columns - expected 1", Self::width(&x))) } out.push(x); meta.push(m) }
         let having = match &q.having { Some(h) => { s.win_ok.set(false); let x = self.x(h, &s)?; s.win_ok.set(true); Some(x) } None => None };
         let (mut extra, mut sorts) = (vec![], vec![]);
         for (i, t) in order.iter().enumerate() {
             let (mut e, mut coll) = (&t.e, None);
             while let Ex::Collate(x, c) = &e.k { coll = Some(collation(c)?); e = x }
             let at = match &e.k {
-                Ex::Lit(Int(n)) => { if *n < 1 || *n as usize > out.len() { return err(format!("{} ORDER BY term out of range - should be between 1 and {}", nth(i + 1), out.len())) } Some(*n as usize - 1) }
+                _ if ordinal(e).is_some() => { let n = &ordinal(e).expect("checked"); if *n < 1 || *n as usize > out.len() { return err(format!("{} ORDER BY term out of range - should be between 1 and {}", nth(i + 1), out.len())) } Some(*n as usize - 1) }
                 Ex::Id(n, _) if n.len() == 1 => q.cols.iter().any(|o| matches!(o, Out::Expr(_, Some(a)) if same(a, &n[0]))).then(|| outs.iter().position(|o| same(&o.1, &n[0]) && o.2.is_none())).flatten(),
                 _ => None,
             };
@@ -697,7 +742,7 @@ impl<'c> Planner<'c> {
             for (i, e) in q.group.iter().enumerate() {
                 let (mut g, mut coll) = (e, None);
                 while let Ex::Collate(x, c) = &g.k { coll = Some(collation(c)?); g = x }
-                let (x, m) = match &g.k { Ex::Lit(Int(n)) => { if *n < 1 || *n as usize > outs.len() { return err(format!("{} GROUP BY term out of range - should be between 1 and {}", nth(i + 1), outs.len())) } let o = &outs[*n as usize - 1]; match &o.2 { Some(x) => x.clone(), None => self.expr(&o.0, &s).map_err(|e| if e.message.starts_with("misuse of aggregate") { super::Err { message: "aggregate functions are not allowed in the GROUP BY clause".into(), ..e } } else { e })? } } _ => self.expr(g, &s)? };
+                let (x, m) = match &g.k { _ if ordinal(g).is_some() => { let n = &ordinal(g).expect("checked"); if *n < 1 || *n as usize > outs.len() { return err(format!("{} GROUP BY term out of range - should be between 1 and {}", nth(i + 1), outs.len())) } let o = &outs[*n as usize - 1]; match &o.2 { Some(x) => x.clone(), None => self.expr(&o.0, &s).map_err(|e| if e.message.starts_with("misuse of aggregate") { super::Err { message: "aggregate functions are not allowed in the GROUP BY clause".into(), ..e } } else { e })? } } _ => self.expr(g, &s)? };
                 keys.push(x);
                 colls.push(coll.or(m.coll.map(|c| c.0)).unwrap_or(Collation::Binary));
             }
@@ -727,6 +772,23 @@ impl<'c> Planner<'c> {
         let mask = |x: &X| { let mut m = 0u128; reads(x, &mut |r| if let Some(i) = ranges.iter().position(|a| a.contains(&r)) { m |= 1 << i }); m };
         if n > 100 { return err("at most 64 tables in a join") }
         let mut tests: Vec<(X, Option<usize>, u128)> = tests.into_iter().map(|(x, t)| { let m = mask(&x); (x, t, m) }).collect();
+        // rows that a RIGHT JOIN finds no partner for went through no other join, and for the others
+        // WHERE may not drop a partner before it was counted
+        let last = core.levels.iter().rposition(|l| l.right);
+        for (_, tag, m) in &mut tests {
+            *tag = match (*tag, last) { (Some(t), None) if t >= INNER => None, (Some(t), Some(_)) if t >= INNER => Some(t - INNER), (None, Some(r)) if *m != 0 && *m >> (r + 1) == 0 => Some(r + WAIT), (t, _) => t };
+        }
+        // an outer join whose blank rows WHERE would drop anyway is an inner one
+        if last.is_none() {
+            loop {
+                let Some(i) = (0..n).find(|i| core.levels[*i].left && tests.iter().any(|(x, tag, _)| tag.is_none() && drops(x, &ranges[*i]))) else { break };
+                core.levels[i].left = false;
+                for t in &mut tests { if t.1 == Some(i) { t.1 = None } }
+            }
+        }
+        // what needs a query is tested last
+        let dear = |x: &X| { let mut y = false; walk(x, &mut |x| y |= matches!(x, X::Sub(..) | X::Exists(_) | X::InSel(..))); y };
+        tests.sort_by_cached_key(|t| dear(&t.0));
         // equal columns are equal to the same constants
         let mut more = vec![];
         for (x, t, _) in &tests { if let (X::Cmp(Op::Eq, a, b, aff, c), None) = (x, t) { if let (X::Reg(p), X::Reg(q)) = (&**a, &**b) { for (y, u, m) in &tests { if let (X::Cmp(Op::Eq, d, e, aff2, c2), None) = (y, u) { if m.count_ones() == 1 && matches!(**e, X::Lit(_) | X::Bind(_)) && aff == aff2 && c == c2 { if let X::Reg(r) = **d { let o = if r == *p { *q } else if r == *q { *p } else { continue }; more.push(X::Cmp(Op::Eq, Box::new(X::Reg(o)), e.clone(), *aff, *c)) } } } } } } }
@@ -763,7 +825,7 @@ impl<'c> Planner<'c> {
         core.pre = tests.iter().filter(|t| t.2 == 0 && t.1.is_none()).map(|t| t.0.clone()).collect();
         for (k, i) in place.iter().enumerate() {
             let mut l = old[*i].take().expect("once");
-            let ask: Vec<(usize, bool, Collation)> = if k == 0 && want.len() == sorts.len() { want.iter().zip(&want_coll).map(|(w, c)| (w.0, w.1, *c)).collect() } else { vec![] };
+            let ask: Vec<(usize, bool, Collation)> = if k == 0 && want.len() == sorts.len() && last.is_none() { want.iter().zip(&want_coll).map(|(w, c)| (w.0, w.1, *c)).collect() } else { vec![] };
             let (a, _) = self.access(&l, *i, &tests, done, sizes[*i], &ask, limited);
             l.access = a.0;
             l.fill_slots();
@@ -772,6 +834,7 @@ impl<'c> Planner<'c> {
             let mut rest = vec![];
             for (x, t, m) in std::mem::take(&mut tests) {
                 match t {
+                    Some(j) if j == *i + WAIT => l.tests.push(x),
                     Some(j) if j == *i => if m & !done == 0 { l.on.push(x) } else { return err("ON clause references tables to its right") },
                     None if m & !done == 0 && m != 0 => l.tests.push(x),
                     _ => rest.push((x, t, m)),
@@ -911,7 +974,7 @@ impl<'c> Planner<'c> {
 thread_local! { static FNS: RefCell<std::collections::HashMap<String, &'static str>> = RefCell::default() }
 fn func_json(n: &str) -> bool { super::json::makes(n) }
 pub fn affine(x: X, a: Aff) -> X { X::Fn(match a { Aff::Blob => return x, Aff::Text => "\0text", Aff::Numeric => "\0numeric", Aff::Integer => "\0integer", Aff::Real => "\0real" }, vec![x], vec![], Collation::Binary) }
-pub fn table_src(t: &Table, base: usize, name: String, db: Option<String>) -> Src { Src { alias: t.alias.map(|a| t.cols[a].name.clone()), name, db, base, rowid: t.clustered.is_none() && t.view.is_none(), cols: t.cols.iter().map(|c| SCol { name: c.name.clone(), aff: c.aff, coll: c.coll, hide: false, hidden: false }).collect() } }
+pub fn table_src(t: &Table, base: usize, name: String, db: Option<String>) -> Src { Src { alias: t.alias.map(|a| t.cols[a].name.clone()), name, db, base, rowid: t.clustered.is_none() && t.view.is_none(), cols: t.cols.iter().map(|c| SCol { name: c.name.clone(), aff: Some(c.aff), coll: c.coll, hide: false, hidden: false }).collect() } }
 /// The text of an expression without places in the source, to compare two.
 fn strip(e: &Expr) -> String {
     let s = format!("{e:?}");

@@ -245,12 +245,13 @@ impl Run<'_> {
     /// Types, NOT NULL and CHECK for the row in `new`. `false`: leave the row out.
     fn check(&mut self, to: &Target, or: Option<Conflict>) -> Res<bool> {
         let t = &to.t;
+        let mut fresh = false;
         for (i, c) in t.cols.iter().enumerate() {
             let v = &self.regs[to.new + i];
             if matches!(v, Null) && Some(i) != t.alias {
                 let Some(own) = c.not_null else { continue };
                 let mut how = or.unwrap_or(own);
-                if how == Conflict::Replace { match &to.defaults[i] { Some(x) => { let v = self.eval(x)?; let v = apply(v, c.aff); if !matches!(v, Null) { self.regs[to.new + i] = v; continue } how = Conflict::Abort } None => how = Conflict::Abort } }
+                if how == Conflict::Replace { match &to.defaults[i] { Some(x) => { let v = self.eval(x)?; let v = apply(v, c.aff); if !matches!(v, Null) { self.regs[to.new + i] = v; fresh = true; continue } how = Conflict::Abort } None => how = Conflict::Abort } }
                 if how == Conflict::Ignore { return Ok(false) }
                 return Err(constraint(1299, format!("NOT NULL constraint failed: {}.{}", t.name, c.name), how));
             }
@@ -261,6 +262,7 @@ impl Run<'_> {
             }
         }
         if self.c.no_check { return Ok(true) }
+        if fresh { self.make(to)? }
         for (n, x) in &to.checks {
             if truth(&self.eval(x)?) == Some(false) {
                 let how = or.filter(|o| *o != Conflict::Replace).unwrap_or(Conflict::Abort);
@@ -310,11 +312,24 @@ impl Run<'_> {
             let _ = run;
             match or.unwrap_or(own) { Conflict::Ignore => Ok(Some(Added::Skipped)), Conflict::Replace => { if !victims.iter().any(|v| same_id(v, &twin)) { victims.push(twin) } Ok(None) } how => Err(Self::unique_error(t, match ix { Some(i) => Some(&t.indexes[i]), None => t.clustered.as_deref() }, how)) }
         };
-        if moved {
-            let there = match &id { Id::Row(i) => self.c.dbs[t.db].file.has(t.root, *i)?, Id::Key(k) => { let c = t.clustered.clone().expect("a key"); self.twin(t, &c, k)?.is_some() } };
-            if there { if let Some(a) = clash(self, None, id.clone())? { return Ok(a) } }
+        // what ON CONFLICT names comes first, then the newest index, and last those that replace
+        let mut order: Vec<Option<usize>> = upserts.iter().filter_map(|u| u.on).collect();
+        let replaces = |i: &usize| t.indexes[*i].unique == Some(Conflict::Replace);
+        let list: Vec<Option<usize>> = (0..t.indexes.len()).rev().filter(|i| !replaces(i)).chain((0..t.indexes.len()).filter(replaces)).map(Some).collect();
+        // the primary key of a table without row ids is one of the indexes, made in its turn
+        let nth = |n: &str| n.rsplit('_').next().and_then(|n| n.parse::<usize>().ok());
+        let turn = match &t.clustered { None => 0, Some(c) => list.iter().position(|i| { let x = &t.indexes[i.expect("an index")]; x.origin != "c" && nth(&x.name) < nth(&c.name) || replaces(&i.expect("an index")) }).unwrap_or(list.len()) };
+        order.extend(&list[..turn]);
+        order.push(None);
+        order.extend(&list[turn..]);
+        for (n, w) in order.iter().enumerate() {
+            if order[..n].contains(w) { continue }
+            let twin = match w {
+                None => { if !moved { continue } match &id { Id::Row(i) => self.c.dbs[t.db].file.has(t.root, *i)?, Id::Key(k) => { let c = t.clustered.clone().expect("a key"); self.twin(t, &c, k)?.is_some() } }.then(|| id.clone()) }
+                Some(i) => match (t.indexes[*i].unique, &keys[*i]) { (Some(_), Some(k)) => self.twin(t, &t.indexes[*i], k)?, _ => None },
+            };
+            if let Some(x) = twin { if let Some(a) = clash(self, *w, x)? { return Ok(a) } }
         }
-        for (i, ix) in t.indexes.iter().enumerate() { if let (Some(_), Some(k)) = (ix.unique, &keys[i]) { if let Some(w) = self.twin(t, ix, k)? { if let Some(a) = clash(self, Some(i), w)? { return Ok(a) } } } }
         let keep = if victims.is_empty() && mine.is_none() { None } else { Some(self.regs[to.old..to.old + t.cols.len() + 1].to_vec()) };
         for v in &victims { if self.load(to, v)? { let fire = self.c.recursive; if !self.delete_row(to, v, fire)? { return Ok(Added::Skipped) } } }
         if let (Some(k), false) = (&keep, victims.is_empty()) { self.regs[to.old..to.old + t.cols.len() + 1].clone_from_slice(k) }
@@ -333,6 +348,7 @@ impl Run<'_> {
             Id::Row(i) => { let f = &mut self.c.dbs[t.db].file; let old = if mine.is_some() && !moved { f.get(t.root, *i)? } else { None }; let b = encode(&rec, f.old_records()); self.put(t, *i, &b, old)? }
             Id::Key(_) => { let c = t.clustered.clone().expect("a key"); self.key(t, &c, rec, true)?; }
         }
+        self.wrote(t);
         for (i, k) in keys.into_iter().enumerate() { if let (Some(k), false) = (k, kept[i]) { self.key(t, &t.indexes[i].clone(), k, true)?; } }
         Ok(Added::Yes)
     }
@@ -348,7 +364,7 @@ impl Run<'_> {
             let m = last.unwrap_or(0).max(seq);
             return if m == i64::MAX { Err(Err { code: 13, message: "database or disk is full".into(), how: None }) } else { Ok(m + 1) };
         }
-        match last { None => Ok(1), Some(i64::MAX) => { for _ in 0..100 { let i = self.c.world.random() & (i64::MAX >> 1); if i > 0 && !self.c.dbs[t.db].file.has(t.root, i)? { return Ok(i) } } Err(Err { code: 13, message: "database or disk is full".into(), how: None }) } Some(i) => Ok(i.max(0) + 1) }
+        match last { None => Ok(1), Some(i64::MAX) => { for _ in 0..100 { let i = self.c.world.random() & (i64::MAX >> 1); if i > 0 && !self.c.dbs[t.db].file.has(t.root, i)? { return Ok(i) } } Err(Err { code: 13, message: "database or disk is full".into(), how: None }) } Some(i) => Ok(i + 1) }
     }
     /// The row of sqlite_sequence for a table, and its number.
     fn sequence(&mut self, t: &Table) -> Res<Option<(i64, i64)>> {

@@ -40,6 +40,12 @@ fn run() {
                 let a: Answer = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.step(sql, 0, &[]).1)) { Ok(Some(Ok(o))) => Ok((o.names, o.rows.iter().map(|r| r.iter().map(show).collect::<Vec<_>>().join("|")).collect())), Ok(Some(Err(e))) => Err(e.message), Ok(None) => Ok((vec![], vec![])), Err(_) => { s = Conn::memory(); Err("PANIC".into()) } };
                 let ok = match (&a, &b) { (Ok(x), Ok(y)) => x == y && (x.0.is_empty().then(|| (s.changes(), s.last_insert_rowid())) == x.0.is_empty().then(|| (c.changes() as i64, c.last_insert_rowid()))), (Err(x), Err(y)) => { if x != y { text += 1; if !quiet { println!("~ {sql}\n    slopsql: {x}\n    SQLite:  {y}") } } x != "PANIC" } _ => false };
                 if ok { same += 1; continue }
+                if let (Ok((n, x)), Ok((_, y))) = (&a, &b) { if n.len() > 3 && x.len() == y.len() {
+                    // only the columns that differ
+                    println!("! {}", &sql[..sql.len().min(160)]);
+                    for (x, y) in x.iter().zip(y) { let (x, y): (Vec<_>, Vec<_>) = (x.split('|').collect(), y.split('|').collect()); for (i, (p, q)) in x.iter().zip(&y).enumerate() { if p != q { println!("    {}: {p}  SQLite: {q}", if x.len() == n.len() { &n[i] } else { "?" }) } } }
+                    continue;
+                } }
                 let p = |a: &Answer| match a { Ok((n, r)) => format!("[{}] {}", n.join(","), r.iter().take(12).cloned().collect::<Vec<_>>().join(" / ")), Err(e) => format!("ERROR {e}") };
                 println!("! {sql}\n    slopsql: {}  ({} changes, last {})\n    SQLite:  {}  ({} changes, last {})", p(&a), s.changes(), s.last_insert_rowid(), p(&b), c.changes(), c.last_insert_rowid());
             }
