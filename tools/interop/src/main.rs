@@ -291,20 +291,21 @@ fn damage(dir: &Path, files: u64, seed: u64) {
 fn main() {
     let word = |i: usize| std::env::args().nth(i).unwrap_or_default();
     let num = |i: usize, d: u64| word(i).parse().unwrap_or(d);
-    let dir = PathBuf::from("target/interop");
+    let dir = std::env::temp_dir().join(format!("interop{}", std::process::id()));
     match &word(1)[..] {
         "writer" => return writer(&word(2), &word(3), num(4, 1)),
         "adder" => return adder(&word(2), &word(3), num(4, 1)),
         _ => std::fs::create_dir_all(&dir).unwrap(),
     }
     match &word(1)[..] {
-        "crash" => return crash(&dir, num(2, 200), num(3, 1)),
-        "share" => return share(&dir, num(2, 200)),
-        "damage" => return damage(&dir, num(2, 1000), num(3, 1)),
+        "crash" => { crash(&dir, num(2, 200), num(3, 1)); let _ = std::fs::remove_dir_all(&dir); return }
+        "share" => { share(&dir, num(2, 200)); let _ = std::fs::remove_dir_all(&dir); return }
+        "damage" => { damage(&dir, num(2, 1000), num(3, 1)); let _ = std::fs::remove_dir_all(&dir); return }
         _ => {}
     }
     let (files, seed) = (num(1, 200), num(2, 1));
     let path = dir.join(format!("{seed}.db"));
     for i in 0..files { one(&path, &mut Rng((seed * 1_000_003 + i).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), &format!("file {i} of seed {seed}")) }
     println!("{files} files: same rows on both sides, integrity ok");
+    let _ = std::fs::remove_dir_all(&dir);
 }

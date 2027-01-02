@@ -107,6 +107,7 @@ fn check(dir: &Path, n: usize, id: Option<usize>, seen: Option<&Path>, scratch: 
     ];
     let sql = dir.join("tools/interop/sql");
     let c = cmds[n].replace("$S", sql.to_str().unwrap());
+    let _ = std::fs::remove_dir_all(scratch);
     std::fs::create_dir_all(scratch).unwrap();
     let out = scratch.join("out");
     let mut p = Command::new("sh");
@@ -201,6 +202,10 @@ fn main() {
     let mut pick = hit.clone();
     for i in (1..pick.len()).rev() { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; pick.swap(i, (rng >> 9) as usize % (i + 1)) }
     pick.truncate(want);
+    // first some runs with no mutant on, side by side like the others: if any is noticed, the count means nothing
+    let control = all.len()..all.len() + 24;
+    let mut pick: Vec<usize> = control.clone().chain(pick).collect();
+    pick.shrink_to_fit();
     let (pick, all, base, times, dir, tmp) = (Arc::new(Mutex::new(pick.into_iter())), Arc::new(all), Arc::new(base), Arc::new(times), Arc::new(dir), Arc::new(tmp));
     let found: Arc<Mutex<(usize, Vec<usize>, BTreeMap<String, usize>)>> = Arc::default();
     let jobs = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -213,6 +218,7 @@ fn main() {
                 let Some(b) = &base[n] else { continue };
                 match check(&dir, n, Some(i), None, &tmp.join(format!("j{j}")), times[n] * 6 + Duration::from_secs(4)) { Ok(x) if x == *b => {} Ok(_) => { by = Some(format!("check {n}")); break } Err(e) => { by = Some(format!("check {n} {e}")); break } }
             }
+            if i >= all.len() { if let Some(b) = by { println!("nothing was wrong, but {b} says so: the checks get in each other's way"); std::process::exit(1) } continue }
             let mut f = found.lock().unwrap();
             f.0 += 1;
             match by { Some(b) => *f.2.entry(b).or_default() += 1, None => { f.1.push(i); let m = &all[i]; println!("survives: {}:{} {} [{i}]", m.file, m.line, m.what) } }
