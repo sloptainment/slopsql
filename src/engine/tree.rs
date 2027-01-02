@@ -26,6 +26,7 @@ impl Item for Entry {
 }
 
 /// Up to `CAP + 1` items in place, so that reading a node follows one pointer and not two.
+#[repr(C)]
 struct Arr<T> { n: usize, a: [MaybeUninit<T>; CAP + 1] }
 impl<T> Arr<T> {
     fn new() -> Self { Arr { n: 0, a: [const { MaybeUninit::uninit() }; CAP + 1] } }
@@ -81,8 +82,10 @@ impl<T: Clone> Clone for Arr<T> { fn clone(&self) -> Self { self.iter().cloned()
 impl<T> FromIterator<T> for Arr<T> { fn from_iter<I: IntoIterator<Item = T>>(i: I) -> Self { let mut a = Self::new(); for x in i { a.push(x) } a } }
 
 #[derive(Clone)]
+#[repr(C)]
 struct Node<E> { /** of the items, or of `seps` */ hints: Arr<u64>, body: Body<E> }
 #[derive(Clone)]
+#[repr(C)]
 enum Body<E> {
     Leaf(Arr<E>),
     /// `seps[i]` is at most the first item of `kids[i]` and above everything before it; `seps[0]`
@@ -126,25 +129,46 @@ pub fn release(mut rows: Vec<Entry>) {
         rows[i].0 = none.clone();
     }
 }
-/// How many hints are below `h`. Looks first where `h` would be if they were evenly spaced, which
-/// for keys that count up is the right place.
+/// A place in a node to look at first. Anything will do; a good one saves time.
+type Guess = usize;
+/// How many hints are below `h`. Looks first at the guess, then where `h` would be if the hints
+/// were evenly spaced, which for keys that count up is the right place.
 #[inline]
-fn below(v: &[u64], h: u64) -> usize {
+fn below(v: &[u64], h: u64, g: Guess) -> usize {
+    if g < v.len() && v[g] >= h && (g == 0 || v[g - 1] < h) { return g }
+    spread(v, h)
+}
+fn spread(v: &[u64], h: u64) -> usize {
     let (Some(a), Some(z)) = (v.first(), v.last()) else { return 0 };
     if h <= *a { return 0 }
     if h > *z { return v.len() }
     // so `a < h <= z`, and the answer is from 1 to `len - 1`
-    // halved to fit `i64`, which converts faster
-    let g = (((h - a) >> 1) as i64 as f64 / (((z - a) >> 1) + 1) as i64 as f64 * (v.len() - 1) as f64) as i64 as usize;
-    let g = g.clamp(1, v.len() - 1);
+    let g = part(h - a, z - a, v.len() - 1).clamp(1, v.len() - 1);
     if v[g] >= h { if v[g - 1] < h { g } else { v[..g].partition_point(|x| *x < h) } }
     else if v[g + 1] >= h { g + 1 } else { g + 1 + v[g + 1..].partition_point(|x| *x < h) }
+}
+/// About `n * a / b`. The differences are halved to fit `i64`, which converts faster.
+#[inline]
+fn part(a: u64, b: u64, n: usize) -> usize { ((a >> 1) as i64 as f64 / ((b >> 1) + 1) as i64 as f64 * n as f64) as i64 as usize }
+/// Where `h` probably is in child `i`, going by where the child starts and ends. If that is a
+/// leaf, starts bringing in what a look there will read, `more` lines on for who wants to change it.
+#[inline]
+fn aim<E>(hints: &[u64], kids: &[Rc<Node<E>>], sizes: &[usize], i: usize, h: u64, more: usize) -> Guess {
+    let n = sizes[i];
+    if n > CAP { return usize::MAX }
+    let g = match (hints.get(i), hints.get(i + 1)) { (Some(a), Some(z)) if i > 0 && *a <= h && h <= *z => part(h - a, z - a, n).min(n - 1), _ => n - 1 };
+    let p = Rc::as_ptr(&kids[i]);
+    fetch(p.cast::<u64>().wrapping_sub(2), 1);
+    fetch(p.cast::<u64>().wrapping_add(1 + g), 1 + more);
+    // the items follow the hints, a tag and a count; were that wrong, it would only be slower
+    fetch(p.cast::<u8>().wrapping_add(std::mem::offset_of!(Node<E>, body) + 16).cast::<E>().wrapping_add(g), 1 + more);
+    g
 }
 /// How many leading items satisfy `f`, which those with a hint below `h.0` do and those above
 /// `h.1` do not.
 #[inline]
-fn rank<E>(hints: &[u64], items: &[E], (lo, hi): (u64, u64), f: impl Fn(&E) -> bool) -> usize {
-    let i = below(hints, lo);
+fn rank<E>(hints: &[u64], items: &[E], (lo, hi): (u64, u64), g: Guess, f: impl Fn(&E) -> bool) -> usize {
+    let i = below(hints, lo, g);
     if hints.get(i).is_none_or(|x| *x > hi) { return i }
     // usually there are few; look nearby before going far
     let near = hints[i..].iter().take(4).take_while(|x| **x <= hi).count();
@@ -157,10 +181,10 @@ impl<E: Item> Node<E> {
     fn width(&self) -> usize { self.hints.len() }
     fn count(&self) -> usize { match &self.body { Leaf(v) => v.len(), Inner { sizes, .. } => sizes.iter().sum() } }
     /// Adds an item; if the node overflows, returns its new right sibling and where that starts.
-    fn insert(&mut self, h: u64, x: E, cmp: &impl Fn(&E, &E) -> Ordering) -> Option<(E, Rc<Node<E>>)> {
+    fn insert(&mut self, h: u64, g: Guess, x: E, cmp: &impl Fn(&E, &E) -> Ordering) -> Option<(E, Rc<Node<E>>)> {
         match &mut self.body {
             Leaf(v) => {
-                let i = rank(&self.hints, v, (h, h), |y| cmp(y, &x).is_lt());
+                let i = rank(&self.hints, v, (h, h), g, |y| cmp(y, &x).is_lt());
                 v.insert(i, x);
                 self.hints.insert(i, h);
                 if v.len() <= CAP { return None }
@@ -170,9 +194,10 @@ impl<E: Item> Node<E> {
                 Some((r[0].mark(), Rc::new(Node { hints: self.hints.split_off(at), body: Leaf(r) })))
             }
             Inner { seps, kids, sizes } => {
-                let i = rank(&self.hints[1..], &seps[1..], (h, h), |y| cmp(y, &x).is_le());
+                let i = rank(&self.hints[1..], &seps[1..], (h, h), usize::MAX, |y| cmp(y, &x).is_le());
+                let g = aim(&self.hints, kids, sizes, i, h, 2);
                 sizes[i] += 1;
-                let (sep, new) = Rc::make_mut(&mut kids[i]).insert(h, x, cmp)?;
+                let (sep, new) = Rc::make_mut(&mut kids[i]).insert(h, g, x, cmp)?;
                 let n = new.count();
                 sizes[i] -= n;
                 self.hints.insert(i + 1, sep.hint());
@@ -186,17 +211,18 @@ impl<E: Item> Node<E> {
             }
         }
     }
-    fn remove(&mut self, h: u64, x: &E, cmp: &impl Fn(&E, &E) -> Ordering) -> Option<E> {
+    fn remove(&mut self, h: u64, g: Guess, x: &E, cmp: &impl Fn(&E, &E) -> Ordering) -> Option<E> {
         match &mut self.body {
             Leaf(v) => {
-                let i = rank(&self.hints, v, (h, h), |y| cmp(y, x).is_lt());
+                let i = rank(&self.hints, v, (h, h), g, |y| cmp(y, x).is_lt());
                 if self.hints.get(i) != Some(&h) || cmp(&v[i], x).is_ne() { return None }
                 self.hints.remove(i);
                 Some(v.remove(i))
             }
             Inner { seps, kids, sizes } => {
-                let i = rank(&self.hints[1..], &seps[1..], (h, h), |y| cmp(y, x).is_le());
-                let gone = Rc::make_mut(&mut kids[i]).remove(h, x, cmp)?;
+                let i = rank(&self.hints[1..], &seps[1..], (h, h), usize::MAX, |y| cmp(y, x).is_le());
+                let g = aim(&self.hints, kids, sizes, i, h, 2);
+                let gone = Rc::make_mut(&mut kids[i]).remove(h, g, x, cmp)?;
                 sizes[i] -= 1;
                 if sizes[i] == 0 { self.hints.remove(i); seps.remove(i); kids.remove(i); sizes.remove(i); return Some(gone) }
                 if kids[i].width() >= CAP / 4 { return Some(gone) }
@@ -270,14 +296,14 @@ impl<E: Item> Tree<E> {
     pub fn insert(&mut self, x: E, cmp: impl Fn(&E, &E) -> Ordering) {
         self.len += 1;
         let Some(root) = &mut self.root else { self.root = Some(Node::leaf([x].into_iter().collect())); return };
-        if let Some((sep, right)) = Rc::make_mut(root).insert(x.hint(), x, &cmp) {
+        if let Some((sep, right)) = Rc::make_mut(root).insert(x.hint(), usize::MAX, x, &cmp) {
             let (n, left) = (right.count(), root.clone());
             self.root = Some(Rc::new(Node { hints: [sep.hint(); 2].into_iter().collect(), body: Inner { seps: vec![sep.clone(), sep], kids: [left, right].into_iter().collect(), sizes: [self.len - n, n].into_iter().collect() } }));
         }
     }
     pub fn remove(&mut self, x: &E, cmp: impl Fn(&E, &E) -> Ordering) -> Option<E> {
         let root = self.root.as_mut()?;
-        let gone = Rc::make_mut(root).remove(x.hint(), x, &cmp)?;
+        let gone = Rc::make_mut(root).remove(x.hint(), usize::MAX, x, &cmp)?;
         self.len -= 1;
         if self.len == 0 { self.root = None; return Some(gone) }
         self.trim();
@@ -302,11 +328,11 @@ impl<E: Item> Tree<E> {
     pub fn walk(&mut self, mut f: impl FnMut(&mut E)) { if let Some(r) = &mut self.root { Rc::make_mut(r).walk(&mut f) } }
     /// The item that `at` calls equal, to be changed in ways that do not move it. `h` is its hint.
     pub fn find_mut(&mut self, h: u64, at: impl Fn(&E) -> Ordering) -> Option<&mut E> {
-        let mut node = Rc::make_mut(self.root.as_mut()?);
+        let (mut node, mut g) = (Rc::make_mut(self.root.as_mut()?), usize::MAX);
         loop {
             match &mut node.body {
-                Leaf(v) => { let i = rank(&node.hints, v, (h, h), |y| at(y).is_lt()); return v.get_mut(i).filter(|y| at(y).is_eq()) }
-                Inner { seps, kids, .. } => { let i = rank(&node.hints[1..], &seps[1..], (h, h), |y| at(y).is_le()); node = Rc::make_mut(&mut kids[i]) }
+                Leaf(v) => { let i = rank(&node.hints, v, (h, h), g, |y| at(y).is_lt()); return v.get_mut(i).filter(|y| at(y).is_eq()) }
+                Inner { seps, kids, sizes } => { let i = rank(&node.hints[1..], &seps[1..], (h, h), usize::MAX, |y| at(y).is_le()); g = aim(&node.hints, kids, sizes, i, h, 1); node = Rc::make_mut(&mut kids[i]) }
             }
         }
     }
@@ -315,26 +341,25 @@ impl<E: Item> Tree<E> {
     pub fn hurry(&self, h: u64) {
         let Some(mut node) = self.root.as_ref() else { return };
         while let Inner { kids, sizes, .. } = &node.body {
-            let i = below(&node.hints[1..], h);
+            let i = below(&node.hints[1..], h, usize::MAX);
+            if aim(&node.hints, kids, sizes, i, h, 2) != usize::MAX { fetch(Rc::as_ptr(&kids[i]).cast::<u8>(), 9); return }
             node = &kids[i];
-            // few enough for a leaf: stop here, as looking at it is what takes long
-            if sizes[i] <= CAP { fetch(Rc::as_ptr(node).cast::<u64>().wrapping_sub(2), 1); fetch(&raw const node.hints, 9); return }
         }
     }
     /// Gives the item that `at` calls equal a new hint with `f`, if it clearly stays where it is.
     pub fn nudge(&mut self, h: u64, at: impl Fn(&E) -> Ordering, new: u64, f: impl FnOnce(&mut E)) -> bool {
         let Some(root) = self.root.as_mut() else { return false };
-        let mut node = Rc::make_mut(root);
+        let (mut node, mut g) = (Rc::make_mut(root), usize::MAX);
         loop {
             match &mut node.body {
                 Leaf(v) => {
-                    let i = rank(&node.hints, v, (h, h), |y| at(y).is_lt());
+                    let i = rank(&node.hints, v, (h, h), g, |y| at(y).is_lt());
                     if i == 0 || i + 1 >= v.len() || at(&v[i]).is_ne() || node.hints[i - 1] >= new || node.hints[i + 1] <= new { return false }
                     node.hints[i] = new;
                     f(&mut v[i]);
                     return true;
                 }
-                Inner { seps, kids, .. } => { let i = rank(&node.hints[1..], &seps[1..], (h, h), |y| at(y).is_le()); node = Rc::make_mut(&mut kids[i]) }
+                Inner { seps, kids, sizes } => { let i = rank(&node.hints[1..], &seps[1..], (h, h), usize::MAX, |y| at(y).is_le()); g = aim(&node.hints, kids, sizes, i, h, 1); node = Rc::make_mut(&mut kids[i]) }
             }
         }
     }
@@ -342,33 +367,33 @@ impl<E: Item> Tree<E> {
     /// `h.1`, and must be true up to some point and false after; lower hints count as true, higher
     /// as false.
     pub fn rank(&self, h: (u64, u64), f: impl Fn(&E) -> bool) -> usize {
-        let (mut n, Some(mut node)) = (0, self.root.as_deref()) else { return 0 };
+        let (mut n, mut g, Some(mut node)) = (0, usize::MAX, self.root.as_deref()) else { return 0 };
         loop {
             match &node.body {
-                Leaf(v) => return n + rank(&node.hints, v, h, &f),
-                Inner { seps, kids, sizes } => { let i = rank(&node.hints[1..], &seps[1..], h, &f); n += sizes[..i].iter().sum::<usize>(); node = &kids[i] }
+                Leaf(v) => return n + rank(&node.hints, v, h, g, &f),
+                Inner { seps, kids, sizes } => { let i = rank(&node.hints[1..], &seps[1..], h, usize::MAX, &f); n += sizes[..i].iter().sum::<usize>(); g = aim(&node.hints, kids, sizes, i, h.0, 0); node = &kids[i] }
             }
         }
     }
     /// The items from the first for which `f` is false; `h` and `f` are as for `rank`.
     pub fn from(&self, h: (u64, u64), f: impl Fn(&E) -> bool) -> Iter<'_, E> {
         let mut it = Iter::new(self.len, false);
-        let Some(mut node) = self.root.as_deref() else { return it };
+        let (Some(mut node), mut g) = (self.root.as_deref(), usize::MAX) else { return it };
         loop {
             match &node.body {
-                Leaf(v) => { it.leaf = v[rank(&node.hints, v, h, &f)..].iter(); return it }
-                Inner { seps, kids, .. } => { let i = rank(&node.hints[1..], &seps[1..], h, &f); it.down(&kids[i + 1..]); node = &kids[i] }
+                Leaf(v) => { it.leaf = v[rank(&node.hints, v, h, g, &f)..].iter(); return it }
+                Inner { seps, kids, sizes } => { let i = rank(&node.hints[1..], &seps[1..], h, usize::MAX, &f); g = aim(&node.hints, kids, sizes, i, h.0, 1); it.down(&kids[i + 1..]); node = &kids[i] }
             }
         }
     }
     /// The first of those.
     pub fn after(&self, h: (u64, u64), f: impl Fn(&E) -> bool) -> Option<&E> {
         // if the leaf has none, it is the first of the next subtree
-        let (mut next, mut node) = (None, self.root.as_deref()?);
+        let (mut next, mut node, mut g) = (None, self.root.as_deref()?, usize::MAX);
         loop {
             match &node.body {
-                Leaf(v) => if let Some(x) = v.get(rank(&node.hints, v, h, &f)) { return Some(x) } else { break },
-                Inner { seps, kids, .. } => { let i = rank(&node.hints[1..], &seps[1..], h, &f); next = kids.get(i + 1).or(next); node = &kids[i] }
+                Leaf(v) => if let Some(x) = v.get(rank(&node.hints, v, h, g, &f)) { return Some(x) } else { break },
+                Inner { seps, kids, sizes } => { let i = rank(&node.hints[1..], &seps[1..], h, usize::MAX, &f); g = aim(&node.hints, kids, sizes, i, h.0, 0); next = kids.get(i + 1).or(next); node = &kids[i] }
             }
         }
         node = next?;
