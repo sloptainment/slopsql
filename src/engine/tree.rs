@@ -118,6 +118,14 @@ pub fn ahead<'a, E: Item + 'a, X>(mut it: impl Iterator<Item = &'a E>, row: impl
         if n < next.len() { return Ok(()) }
     }
 }
+/// Lets go of many rows, which are all over memory.
+pub fn release(mut rows: Vec<Entry>) {
+    let none = Row::from([]);
+    for i in 0..rows.len() {
+        if let Some(x) = rows.get(i + 12) { fetch(Rc::as_ptr(&x.0).cast::<u8>().wrapping_sub(16), 2) }
+        rows[i].0 = none.clone();
+    }
+}
 /// How many hints are below `h`. Looks first where `h` would be if they were evenly spaced, which
 /// for keys that count up is the right place.
 #[inline]
@@ -126,7 +134,8 @@ fn below(v: &[u64], h: u64) -> usize {
     if h <= *a { return 0 }
     if h > *z { return v.len() }
     // so `a < h <= z`, and the answer is from 1 to `len - 1`
-    let g = ((h - a) as f64 / (z - a) as f64 * (v.len() - 1) as f64) as usize;
+    // halved to fit `i64`, which converts faster
+    let g = (((h - a) >> 1) as i64 as f64 / (((z - a) >> 1) + 1) as i64 as f64 * (v.len() - 1) as f64) as i64 as usize;
     let g = g.clamp(1, v.len() - 1);
     if v[g] >= h { if v[g - 1] < h { g } else { v[..g].partition_point(|x| *x < h) } }
     else if v[g + 1] >= h { g + 1 } else { g + 1 + v[g + 1..].partition_point(|x| *x < h) }
@@ -137,7 +146,9 @@ fn below(v: &[u64], h: u64) -> usize {
 fn rank<E>(hints: &[u64], items: &[E], (lo, hi): (u64, u64), f: impl Fn(&E) -> bool) -> usize {
     let i = below(hints, lo);
     if hints.get(i).is_none_or(|x| *x > hi) { return i }
-    let ties = hints[i..].partition_point(|x| *x <= hi);
+    // usually there are few; look nearby before going far
+    let near = hints[i..].iter().take(4).take_while(|x| **x <= hi).count();
+    let ties = if near < 4 { near } else { 4 + hints[i + 4..].partition_point(|x| *x <= hi) };
     i + items[i..i + ties].partition_point(f)
 }
 

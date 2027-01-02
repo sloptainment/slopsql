@@ -444,6 +444,7 @@ impl std::hash::Hash for Key {
 }
 
 fn bad<T>(t: Type, s: &str) -> Res<T> { err("22P02", format!("invalid {t} value: '{s}'")) }
+#[inline]
 fn fit(i: i64, t: Type) -> Res<Value> {
     let ok = match t { Type::SmallInt => i16::try_from(i).is_ok(), Type::Int => i32::try_from(i).is_ok(), _ => true };
     if ok { Ok(Int(i)) } else { err("22003", format!("{t} out of range")) }

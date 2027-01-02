@@ -77,8 +77,12 @@ pub fn sort_cmp(a: &[Value], b: &[Value], how: &[(bool, bool)]) -> Ordering {
     Ordering::Equal
 }
 
+#[inline(always)]
 fn peek<'x>(b: &'x B, env: &Env<'x>, params: &'x [Value]) -> Option<&'x Value> {
-    match &b.k { BK::Const(v) => Some(v), BK::Param(i, _) => Some(&params[*i]), BK::Ref(0, Src::Row, i) => Some(&env.row[*i]),
+    match &b.k { BK::Ref(0, Src::Row, i) => Some(&env.row[*i]), BK::Const(v) => Some(v), BK::Param(i, _) => Some(&params[*i]), BK::Cast(..) => below(b, env, params), _ => None }
+}
+fn below<'x>(b: &'x B, env: &Env<'x>, params: &'x [Value]) -> Option<&'x Value> {
+    match &b.k {
         // these casts leave the value as it is
         BK::Cast(x, _) if matches!((x.ty, b.ty), (Type::Varchar(_), Type::Text) | (Type::SmallInt, Type::Int | Type::BigInt) | (Type::Int, Type::BigInt)) => peek(x, env, params),
         _ => None,
@@ -126,7 +130,12 @@ impl<'a> Ctx<'a> {
     /// Is the condition true? The same as evaluating it, without making a value of the answer.
     pub(super) fn holds(&self, b: &B, env: &Env) -> Res<bool> {
         match &b.k {
-            BK::Cmp(op, x, y) => if let (Some(x), Some(y)) = (peek(x, env, self.params), peek(y, env, self.params)) { return Ok(!x.is_null() && !y.is_null() && holds(*op, x.cmp(y))) },
+            BK::Cmp(op, x, y) => if let (Some(x), Some(y)) = (peek(x, env, self.params), peek(y, env, self.params)) {
+                return Ok(!x.is_null() && !y.is_null() && holds(*op, x.cmp(y)))
+            } else if x.ty.is_whole() && y.ty.is_whole() {
+                let (x, y) = (self.whole(x, env)?, self.whole(y, env)?);
+                return Ok(x.zip(y).is_some_and(|(x, y)| holds(*op, x.cmp(&y))));
+            },
             BK::IsNull(x) => if let Some(v) = peek(x, env, self.params) { return Ok(v.is_null()) },
             _ => {}
         }
@@ -198,7 +207,7 @@ impl<'a> Ctx<'a> {
     }
     /// An integer expression, without going through a `Value` at every step.
     pub(super) fn whole(&self, b: &B, env: &Env) -> Res<Option<i64>> {
-        if let Some(v) = peek(b, env, self.params) { if let Value::Int(i) = v { return Ok(Some(*i)) } }
+        if let Some(Value::Int(i)) = peek(b, env, self.params) { return Ok(Some(*i)) }
         if let BK::Arith(op, x, y) = &b.k {
             if x.ty.is_whole() && y.ty.is_whole() {
                 let (x, y) = (self.whole(x, env)?, self.whole(y, env)?);
@@ -662,7 +671,7 @@ impl<'a> Ctx<'a> {
         let mut g = |r: &Row, id: u64| if self.passes(tests, r, env)? { f(r, id) } else { Ok(()) };
         match self.path(t, tests, env) {
             Some(p) => p.spans.iter().try_for_each(|(a, b)| ahead(p.index.tree.range(*a, *b), |x| &x.0, |x| g(&x.0, x.1))),
-            None => t.rows.iter().try_for_each(|x| g(&x.0, x.1)),
+            None => ahead(t.rows.iter(), |x| &x.0, |x| g(&x.0, x.1)),
         }
     }
     fn scan(&self, t: &Table, ids: bool, tests: &[B], env: &Env) -> Res<Vec<Row>> {

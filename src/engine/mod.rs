@@ -304,9 +304,10 @@ impl Engine {
             Work::Change(c) => self.change(c, values),
         };
         if r.is_err() { self.take_back(start) }
-        if !self.tx { self.undo.clear() }
+        if !self.tx { self.forget() }
         r
     }
+    fn forget(&mut self) { for u in self.undo.drain(..) { if let Undo::Gone(_, rows) = u { if let Ok(rows) = Rc::try_unwrap(rows) { tree::release(rows) } } } }
     /// Undoes changes until this many are left.
     fn take_back(&mut self, left: usize) {
         while self.undo.len() > left {
@@ -787,7 +788,7 @@ impl Engine {
                 self.undo.push(Undo::Next(name.clone(), was));
             }
         }
-        self.finish(ret.as_ref(), changed, format!("INSERT 0 {n}"), values)
+        self.finish(ret.as_ref(), changed, tag("INSERT 0 ", n), values)
     }
 
     fn returning(&self, items: &[Item], scope: Scope, slots: &Option<Rc<Slots>>) -> Res<Option<(Heads, Plan)>> {
@@ -884,6 +885,7 @@ impl Engine {
                 let e = Env::of(r, None);
                 if let Some(f) = filter { if cx.eval(f, &e)?.truth() != Some(true) { return Ok(()) } }
                 if let Some(s) = set { new(&e, s, &mut vals, None)? }
+                if set.is_none() && ids.is_empty() { t.hurry(r, id) }
                 if set.is_some() { hold = if ids.is_empty() { Some(r.clone()) } else { None } }
                 ids.push(id);
                 Ok(())
@@ -914,7 +916,7 @@ impl Engine {
             }
         }
         if k > 0 { if set.is_some() { self.edit(name, &[], cols, ids, vals)? } else { self.edit(name, &ids, cols, vec![], vec![])? } }
-        self.finish(ret.as_ref(), shown, format!("{} {k}", if set.is_some() { "UPDATE" } else { "DELETE" }), values)
+        self.finish(ret.as_ref(), shown, tag(if set.is_some() { "UPDATE " } else { "DELETE " }, k), values)
     }
     /// Removes the rows in `gone`, writes `vals` into `cols` of the rows in `ids`, and sees to the
     /// foreign keys on both sides.
@@ -1051,6 +1053,14 @@ impl Engine {
         }
         Ok(Outcome::Done(format!("MERGE {count}")))
     }
+}
+
+/// A command tag with a count.
+fn tag(verb: &str, n: usize) -> String {
+    let mut s = String::with_capacity(16);
+    s.push_str(verb);
+    if n < 10 { s.push((b'0' + n as u8) as char) } else { s.push_str(&n.to_string()) }
+    s
 }
 
 /// Type-checks a script against the catalog that its own DDL builds up, running no queries.

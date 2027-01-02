@@ -261,7 +261,7 @@ impl Table {
     }
 
     /// Starts bringing in the parts of the indexes where this row belongs.
-    pub fn hurry(&self, r: &[Value], id: u64) { for u in self.uniques.iter().chain(&self.indexes) { if !u.cols.is_empty() { u.tree.hurry(u.hint.row(r, id, &u.cols)) } } }
+    pub fn hurry(&self, r: &[Value], id: u64) { self.rows.hurry(id); for u in self.uniques.iter().chain(&self.indexes) { if !u.cols.is_empty() { u.tree.hurry(u.hint.row(r, id, &u.cols)) } } }
     /// Adds a row; its keys must be known to be free.
     pub fn push(&mut self, r: Row) {
         let id = self.next_id();
@@ -324,7 +324,7 @@ impl Table {
             return ids.iter().map(|id| {
                 let probe = (Rc::from([]), *id);
                 let x = self.rows.remove(&probe, by_id).expect("row exists");
-                self.hurry(&x.0, x.1);
+                if ids.len() > 1 { self.hurry(&x.0, x.1) }
                 for u in self.trees() { u.remove(&x.0, x.1) }
                 x
             }).collect();

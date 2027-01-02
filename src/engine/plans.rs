@@ -70,6 +70,8 @@ fn cook(mut v: Value, steps: &[Step]) -> Res<Value> {
 /// Converts a value given for a `?` to what the plan expects there.
 pub fn given(n: usize, v: &Value, steps: &[Step]) -> Res<Value> {
     if v.is_null() { return Ok(Value::Null) }
+    // the usual case: a whole number for a whole-number column
+    if let (Value::Int(i), [] | [Step::Cast(_, Type::SmallInt | Type::Int | Type::BigInt, _)]) = (v, steps) { return match steps { [Step::Cast(_, to, _)] => check_int(Some(*i), *to), _ => Ok(v.clone()) } }
     if v.is_text() { return cook(v.clone(), steps) }
     let from = match v { Value::Bool(_) => Type::Bool, Value::Int(_) => Type::BigInt, Value::Dbl(_) => Type::Double, Value::Date(_) => Type::Date, Value::Time(_) => Type::Time, Value::Ts(_) => Type::Timestamp, Value::Iv(_) => Type::Interval, _ => Type::Numeric(None) };
     let Some((Step::Cast(_, to, how), rest)) = steps.split_first() else { return Ok(v.clone()) };
