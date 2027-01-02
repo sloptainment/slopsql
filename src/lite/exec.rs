@@ -16,7 +16,7 @@ type Go<'s> = &'s mut dyn FnMut(&mut Run) -> Res<bool>;
 type Map<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<crate::earley::Fx>>;
 
 /// Everything one statement needs while it runs.
-pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, partners: HashMap<usize, HashSet<usize>>, pub lay: Vec<(u64, u32)>, open: Vec<u32>, /** buffers */ pub rec: Vec<u8>, pub out: Vec<u8>, pub spare: (Vec<Cell>, Vec<Cell>) }
+pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, partners: HashMap<usize, HashSet<usize>>, pub lay: Vec<(u64, u32)>, open: Vec<u32>, /** buffers */ pub lay2: Vec<(u64, u32)>, pub rec: Vec<u8>, pub out: Vec<u8>, pub spare: (Vec<Cell>, Vec<Cell>) }
 struct Hash { /** the table it is from */ table: Option<(usize, u32)>, rows: Vec<Row>, index: HashMap<Vec<u8>, Vec<u32>> }
 
 pub fn sort_cmp(a: &Cell, b: &Cell, desc: bool, first: bool, c: Collation) -> Ordering {
@@ -28,7 +28,7 @@ fn logic(b: Option<bool>) -> Cell { b.map_or(Null, int) }
 pub fn as_rowid(c: &Cell) -> Option<i64> { match soften(c.clone(), Some(Aff::Numeric)) { Int(i) => Some(i), Real(f) => whole(f), _ => None } }
 
 impl<'c> Run<'c> {
-    pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { Run { c, regs: vec![Null; regs], binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, partners: HashMap::new(), lay: vec![], open: vec![], rec: vec![], out: vec![], spare: Default::default() } }
+    pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { Run { c, regs: vec![Null; regs], binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, partners: HashMap::new(), lay: vec![], open: vec![], lay2: vec![], rec: vec![], out: vec![], spare: Default::default() } }
 
     // ---- expressions ----
 
@@ -446,10 +446,10 @@ impl<'c> Run<'c> {
         }
     }
     /// What the quick tests compare with.
-    fn quick(&mut self, l: &Level) -> Res<Vec<Cell>> { l.quick.iter().map(|q| { let v = self.eval(&q.with)?; Ok(soften(v, q.aff)) }).collect() }
+    pub fn quick(&mut self, l: &Level) -> Res<Vec<Cell>> { l.quick.iter().map(|q| { let v = self.eval(&q.with)?; Ok(soften(v, q.aff)) }).collect() }
     /// Does a record pass the quick tests? Those that cannot be told from it go to `open`.
     #[inline(always)]
-    fn passes(l: &Level, with: &[Cell], case: bool, b: &[u8], lay: &[(u64, u32)], open: &mut Vec<u32>) -> bool {
+    pub fn passes(l: &Level, with: &[Cell], case: bool, b: &[u8], lay: &[(u64, u32)], open: &mut Vec<u32>) -> bool {
         for (k, (q, w)) in l.quick.iter().zip(with).enumerate() {
             let Some(at) = lay.get(q.at) else { open.push(k as u32); continue };
             let d = body(b, *at);
@@ -464,9 +464,9 @@ impl<'c> Run<'c> {
         }
         true
     }
-    fn settle_open(&mut self, l: &Level, open: &[u32]) -> Res<bool> { for k in open { if !self.holds(&l.quick[*k as usize].all)? { return Ok(false) } } Ok(true) }
+    pub fn settle_open(&mut self, l: &Level, open: &[u32]) -> Res<bool> { for k in open { if !self.holds(&l.quick[*k as usize].all)? { return Ok(false) } } Ok(true) }
     /// After a record of a table: what it does not say itself.
-    fn complete(&mut self, l: &Level, slots: &[(usize, bool)], t: &Table, seen: usize, rowid: i64) -> Res<()> {
+    pub fn complete(&mut self, l: &Level, slots: &[(usize, bool)], t: &Table, seen: usize, rowid: i64) -> Res<()> {
         for (c, _) in &slots[seen..] { if *c != usize::MAX { let v = match l.defaults.iter().find(|d| d.0 == *c) { Some((_, x)) => self.eval(x)?, None => Null }; self.regs[l.base + c] = v } }
         if t.clustered.is_none() { self.regs[l.base + l.width] = Int(rowid); if let Some(a) = t.alias { self.regs[l.base + a] = Int(rowid) } }
         for (c, x) in &l.made { if l.need[*c] { let v = self.eval(x)?; self.regs[l.base + c] = v } }
@@ -544,6 +544,19 @@ impl<'c> Run<'c> {
         }
         Ok(true)
     }
+    /// The row ids between which to look. `None`: there can be no row.
+    #[allow(clippy::type_complexity)]
+    fn edges(&mut self, lo: &Option<(X, bool)>, hi: &Option<(X, bool)>) -> Res<Option<(Option<i64>, Option<i64>)>> {
+        // the tests still see every row, so an edge may be a little wide
+                let mut edge = |x: &Option<(X, bool)>, up: bool| -> Res<Option<Option<i64>>> {
+                    let Some((x, _)) = x else { return Ok(Some(None)) };
+                    Ok(match soften(self.eval(x)?, Some(Aff::Numeric)) { Null => None, Int(i) => Some(Some(i)), Real(r) => Some(if up { if r >= 9.3e18 { return Ok(None) } (r > -9.2e18).then(|| r.floor() as i64) } else { if r < -9.3e18 { return Ok(None) } (r < 9.2e18).then(|| r.ceil() as i64) }), _ => if up { None } else { Some(None) } })
+                };
+                let (Some(a), Some(b)) = (edge(lo, true)?, edge(hi, false)?) else { return Ok(None) };
+                Ok(Some((a, b)))
+    }
+    #[allow(clippy::type_complexity)]
+    pub fn bounds(&mut self, l: &Level) -> Res<Option<(Option<i64>, Option<i64>)>> { if let Access::RowidRange(lo, hi, _) = &l.access { self.edges(lo, hi) } else { Ok(Some((None, None))) } }
     fn read_table(&mut self, l: &Level, t: &Rc<Table>, f: Go) -> Res<bool> {
         match &l.access {
             Access::Scan(rev) => self.walk(l, &l.slots, t, None, None, *rev, f),
@@ -559,12 +572,7 @@ impl<'c> Run<'c> {
                 Ok(true)
             }
             Access::RowidRange(lo, hi, rev) => {
-                // the tests still see every row, so an edge may be a little wide
-                let mut edge = |x: &Option<(X, bool)>, up: bool| -> Res<Option<Option<i64>>> {
-                    let Some((x, _)) = x else { return Ok(Some(None)) };
-                    Ok(match soften(self.eval(x)?, Some(Aff::Numeric)) { Null => None, Int(i) => Some(Some(i)), Real(r) => Some(if up { if r >= 9.3e18 { return Ok(None) } (r > -9.2e18).then(|| r.floor() as i64) } else { if r < -9.3e18 { return Ok(None) } (r < 9.2e18).then(|| r.ceil() as i64) }), _ => if up { None } else { Some(None) } })
-                };
-                let (Some(a), Some(b)) = (edge(lo, true)?, edge(hi, false)?) else { return Ok(true) };
+                let Some((a, b)) = self.edges(lo, hi)? else { return Ok(true) };
                 self.walk(l, &l.slots, t, a, b, *rev, f)
             }
             Access::Index { ix, eq, lo, hi, rev, covers } => {

@@ -219,6 +219,8 @@ impl Planner<'_> {
     pub fn delete(&mut self, d: &Delete, frame: Option<&Scope>) -> Res<ChangePlan> { let t = self.writable(d.db.as_deref(), &d.table, 2)?; self.changes(t, d.alias.as_ref(), &d.with, d.recursive, None, d.filter.as_ref(), None, &d.order, d.limit.as_ref(), d.offset.as_ref(), &d.ret, None, &d.hint, frame) }
 }
 
+/// What becomes of a row: nothing, another record, or nothing is left.
+enum Act { Keep, Put, Drop }
 /// An INSERT on its way.
 struct Adding { done: i64, given: Vec<Vec<Cell>>, /** a missing parent has to be found before the row goes in, as there is no way back */ early: bool, keys: Vec<Cell> }
 /// What became of a row that was to be added.
@@ -493,50 +495,124 @@ impl Run<'_> {
     }
     /// Changes or removes one row as `Lean` says. `None`: this row needs the long way.
     fn lean_row(&mut self, p: &ChangePlan, l: &Lean, id: i64) -> Res<Option<bool>> {
-        let to = &p.to;
-        let t = &*to.t;
-        let (mut rec, mut lay) = (std::mem::take(&mut self.rec), std::mem::take(&mut self.lay));
+        let t = &*p.to.t;
+        let (mut rec, mut out) = (std::mem::take(&mut self.rec), std::mem::take(&mut self.out));
         rec.clear();
-        if lay.len() < t.stored.len() { lay.resize(t.stored.len(), (0, 0)) }
         let found = self.c.dbs[t.db].file.look_up(t.root, id, |d| { rec.extend_from_slice(d); Ok(()) })?;
-        let r = (|| {
-            if found.is_none() { return Ok(Some(false)) }
-            let all = crate::sqlite::layout(&rec, &mut lay[..t.stored.len()])?;
-            if all < t.stored.len() { return Ok(None) }
-            Self::unpack(&mut self.regs[to.old..], &l.need, &rec, &lay[..all]);
-            for r in std::iter::once(t.cols.len()).chain(t.alias) { self.regs[to.old + r] = Int(id); self.regs[to.new + r] = Int(id) }
-            let (mut a, mut b) = (std::mem::take(&mut self.spare.0), std::mem::take(&mut self.spare.1));
-            if let Some(set) = &p.set {
-                for (c, _) in &l.need { if *c != usize::MAX { self.regs[to.new + c] = self.regs[to.old + c].clone() } }
-                for (c, x) in set { let v = self.eval(x)?; self.regs[to.new + c] = apply(v, t.cols[*c].aff) }
-                if !self.check(to, p.or, Some(&l.cols))? { return Ok(Some(false)) }
-                self.c.loose |= !self.c.careful;
-                for i in &l.touch {
-                    let (x, y) = (self.keys_into(&to.old_keys[*i], &mut a)?, self.keys_into(&to.new_keys[*i], &mut b)?);
-                    if x == y && a == b { continue }
-                    let (ix, f) = (&t.indexes[*i], &mut self.c.dbs[t.db].file);
-                    if x { f.delete_key(ix.root, &a, &ix.parts)?; }
-                    if y { f.insert_key(ix.root, &b, &ix.parts)?; }
-                }
-                let f = &mut self.c.dbs[t.db].file;
-                let mut out = std::mem::take(&mut self.out);
-                out.clear();
-                let regs = &self.regs;
-                crate::sqlite::patch(&rec, &lay[..all], |i| l.put[i].map(|c| &regs[to.new + c]), f.old_records(), &mut out);
-                f.insert(t.root, id, &out)?;
-                self.out = out;
-                self.wrote(t);
-            } else {
-                self.c.loose |= !self.c.careful;
-                for i in &l.touch { if self.keys_into(&to.old_keys[*i], &mut a)? { let ix = &t.indexes[*i]; self.c.dbs[t.db].file.delete_key(ix.root, &a, &ix.parts)?; } }
-                self.c.dbs[t.db].file.delete(t.root, id)?;
-            }
-            self.spare = (a, b);
-            Ok(Some(true))
-        })();
-        (self.rec, self.lay) = (rec, lay);
+        let r = if found.is_none() { Ok(Some(Act::Keep)) } else { self.work_out(p, l, id, &rec, &mut out) };
+        let r = r.and_then(|r| Ok(Some(match r { None => return Ok(None), Some(Act::Keep) => false, Some(Act::Put) => { self.c.dbs[t.db].file.insert(t.root, id, &out)?; true } Some(Act::Drop) => { self.c.dbs[t.db].file.delete(t.root, id)?; true } })));
+        (self.rec, self.out) = (rec, out);
         r
     }
+    /// What becomes of a row's record. A new one is left in `out`. The indexes are changed here.
+    #[inline]
+    fn work_out(&mut self, p: &ChangePlan, l: &Lean, id: i64, rec: &[u8], out: &mut Vec<u8>) -> Res<Option<Act>> {
+        let to = &p.to;
+        let t = &*to.t;
+        let n = t.stored.len();
+        if self.lay2.len() < n { self.lay2.resize(n, (0, 0)) }
+        if crate::sqlite::layout(rec, &mut self.lay2[..n])? < n { return Ok(None) }
+        Self::unpack(&mut self.regs[to.old..], &l.need, rec, &self.lay2[..n]);
+        for r in std::iter::once(t.cols.len()).chain(t.alias) { self.regs[to.old + r] = Int(id); self.regs[to.new + r] = Int(id) }
+        self.c.loose |= !self.c.careful;
+        let Some(set) = &p.set else {
+            if l.touch.is_empty() { return Ok(Some(Act::Drop)) }
+            let mut a = std::mem::take(&mut self.spare.0);
+            for i in &l.touch { if self.keys_into(&to.old_keys[*i], &mut a)? { let ix = &t.indexes[*i]; self.c.dbs[t.db].file.delete_key(ix.root, &a, &ix.parts)?; } }
+            self.spare.0 = a;
+            return Ok(Some(Act::Drop));
+        };
+        for (c, _) in &l.need { if *c != usize::MAX { self.regs[to.new + c] = self.regs[to.old + c].clone() } }
+        for (c, x) in set { let v = self.eval(x)?; self.regs[to.new + c] = apply(v, t.cols[*c].aff) }
+        if !self.check(to, p.or, Some(&l.cols))? { return Ok(Some(Act::Keep)) }
+        if !l.touch.is_empty() {
+            let (mut a, mut b) = std::mem::take(&mut self.spare);
+            for i in &l.touch {
+                let (x, y) = (self.keys_into(&to.old_keys[*i], &mut a)?, self.keys_into(&to.new_keys[*i], &mut b)?);
+                if x == y && a == b { continue }
+                let (ix, f) = (&t.indexes[*i], &mut self.c.dbs[t.db].file);
+                if x { f.delete_key(ix.root, &a, &ix.parts)?; }
+                if y { f.insert_key(ix.root, &b, &ix.parts)?; }
+            }
+            self.spare = (a, b);
+        }
+        out.clear();
+        let (regs, old) = (&self.regs, self.c.dbs[t.db].file.old_records());
+        crate::sqlite::patch(rec, &self.lay2[..n], |i| l.put[i].map(|c| &regs[to.new + c]), old, out);
+        self.wrote(t);
+        Ok(Some(Act::Put))
+    }
+    /// The same for all rows of a table that pass, leaf by leaf.
+    fn sweep(&mut self, p: &ChangePlan, l: &Lean, done: &mut i64) -> Res<()> {
+        let t = p.to.t.clone();
+        let lv = &p.source.levels[0];
+        for x in &p.source.pre { if !self.holds(x)? { return Ok(()) } }
+        let Some((lo, hi)) = self.bounds(lv)? else { return Ok(()) };
+        let with = self.quick(lv)?;
+        let (mut cur, mut out, mut open) = (Cursor::new(), vec![], vec![]);
+        let first = lv.quick.iter().map(|q| q.at + 1).max().unwrap_or(0).max(lv.slots.len());
+        let mut lay = vec![(0, 0); first];
+        let bare = lv.on.is_empty() && lv.tests.is_empty();
+        { let f = &mut self.c.dbs[t.db].file; match lo { Some(a) => cur.seek_row(f, t.root, a)?, None => cur.first(f, t.root)? } }
+        while let Some((n, from)) = cur.leaf() {
+            if !n.in_one_piece()? {
+                let mut last = 0;
+                for i in from..n.len() {
+                    last = n.id(i)?;
+                    if hi.is_some_and(|h| last > h) { return Ok(()) }
+                    if self.fetch(lv, &lv.slots, &t, last, &with)? != Some(true) { continue }
+                    let mut pass = true;
+                    for x in lv.on.iter().chain(&lv.tests) { if pass && !self.holds(x)? { pass = false } }
+                    if pass { self.lean_one(p, l, last, done)? }
+                }
+                if last == i64::MAX { break }
+                cur.seek_row(&mut self.c.dbs[t.db].file, t.root, last + 1)?;
+                continue;
+            }
+            let mut new = n.another();
+            let (mut changed, mut long, mut last, mut end, mut count) = (false, vec![], 0, false, 0);
+            for i in 0..n.len() {
+                let Some((id, rec)) = n.cell(i)? else { return fail("a row came apart") };
+                last = id;
+                if i < from || end || hi.is_some_and(|h| id > h) { end |= i >= from; new.push(id, rec); continue }
+                let mut pass = true;
+                if first > 0 {
+                    open.clear();
+                    let k = crate::sqlite::layout(rec, &mut lay)?;
+                    pass = Self::passes(lv, &with, false, rec, &lay[..k], &mut open);
+                    if pass && (!bare || !open.is_empty()) { Self::unpack(&mut self.regs[lv.base..], &lv.slots, rec, &lay[..k]); self.complete(lv, &lv.slots, &t, k.min(lv.slots.len()), id)?; pass = self.settle_open(lv, &open)? }
+                } else if !bare { self.complete(lv, &lv.slots, &t, 0, id)? }
+                if !bare { for x in lv.on.iter().chain(&lv.tests) { if pass && !self.holds(x)? { pass = false } } }
+                if !pass { new.push(id, rec); continue }
+                match self.work_out(p, l, id, rec, &mut out)? {
+                    Some(Act::Keep) => { new.push(id, rec); continue }
+                    Some(Act::Drop) => {}
+                    Some(Act::Put) if !new.too_long(out.len()) => new.push(id, &out),
+                    Some(Act::Put) => { new.push(id, rec); long.push((id, out.clone())) }
+                    None => { new.push(id, rec); long.push((id, vec![])) }
+                }
+                changed = true;
+                count += 1;
+            }
+            if !changed { if end { break } cur.next_leaf(&mut self.c.dbs[t.db].file)?; continue }
+            self.count_many(done, count);
+            let f = &mut self.c.dbs[t.db].file;
+            let shape = f.shape;
+            f.put_leaf(t.root, last, new)?;
+            for (id, r) in long {
+                if !r.is_empty() { self.c.dbs[t.db].file.insert(t.root, id, &r)?; continue }
+                // a row from before a column was added
+                let to = &p.to;
+                let ok = self.load(to, &Id::Row(id))? && match &p.set { Some(s) => self.update_row(to, &Id::Row(id), s, None, p.or)?, None => self.delete_row(to, &Id::Row(id), true)? };
+                if !ok { self.count_many(done, -1) }
+            }
+            if end || last == i64::MAX { break }
+            let f = &mut self.c.dbs[t.db].file;
+            if f.shape == shape { cur.next_leaf(f)? } else { cur.seek_row(f, t.root, last + 1)? }
+        }
+        Ok(())
+    }
+    fn count_many(&mut self, n: &mut i64, by: i64) { *n += by; self.c.world.total += by }
     fn bump(&mut self, t: &Table, i: i64) -> Res<()> {
         let Some(s) = self.c.dbs[t.db].schema.tables.get("sqlite_sequence").cloned() else { return Ok(()) };
         let old = self.sequence(t)?;
@@ -595,7 +671,7 @@ impl Run<'_> {
         let _ = sel;
         if let Some(l) = p.lean.as_ref().filter(|l| l.free || !self.c.foreign_keys) {
             let mut done = 0;
-            if l.stream { self.plain_core(&p.source, &mut |run, r| { run.lean_one(p, l, to_int(&r[0]), &mut done)?; Ok(true) })?; } else { self.gather(p, &mut rows)?; for r in &rows { self.lean_one(p, l, to_int(&r[0]), &mut done)? } }
+            if l.stream && !matches!(p.source.levels[0].access, Access::Rowid(_)) && !self.c.world.case { self.sweep(p, l, &mut done)? } else if l.stream { self.plain_core(&p.source, &mut |run, r| { run.lean_one(p, l, to_int(&r[0]), &mut done)?; Ok(true) })?; } else { self.gather(p, &mut rows)?; for r in &rows { self.lean_one(p, l, to_int(&r[0]), &mut done)? } }
             return Ok(done);
         }
         self.gather(p, &mut rows)?;

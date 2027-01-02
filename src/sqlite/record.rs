@@ -206,6 +206,8 @@ pub fn hint(c: &Cell, p: Part) -> u64 {
     let n = match c { Null => 0, Int(i) => number(*i as f64), Real(f) => number(*f), Text(t) => word(t, 2, p.collation), Blob(b) => word(b, 3, Collation::Binary) };
     if p.desc { !n } else { n }
 }
+/// Are two values equal if this is so for both and their hints are equal?
+pub fn exact(c: &Cell) -> bool { match c { Null => true, Int(i) => i.unsigned_abs() <= 1 << 50, Text(t) => t.len() < 8 && !t.iter().any(|c| *c <= b' '), _ => false } }
 #[inline]
 fn number(f: f64) -> u64 { let b = (f + 0.0).to_bits(); (if b >> 63 == 1 { !b } else { b | 1 << 63 }) >> 2 | 1 << 62 }
 fn word(t: &[u8], class: u64, c: Collation) -> u64 {
@@ -292,7 +294,7 @@ mod tests {
             let p = Part { collation, desc };
             for a in &v {
                 assert_eq!(first_hint(&encode(&[a.clone(), Int(7)], false), false, p).unwrap(), hint(a, p), "{a:?}");
-                for b in &v { let (x, y) = (hint(a, p), hint(b, p)); let o = compare_keys(std::slice::from_ref(a), std::slice::from_ref(b), &[p]); assert!(x == y || x.cmp(&y) == o, "{a:?} {b:?} {p:?}") }
+                for b in &v { let (x, y) = (hint(a, p), hint(b, p)); let o = compare_keys(std::slice::from_ref(a), std::slice::from_ref(b), &[p]); assert!(if x == y { !(exact(a) && exact(b)) || o.is_eq() } else { x.cmp(&y) == o }, "{a:?} {b:?} {p:?}") }
             }
         } }
     }

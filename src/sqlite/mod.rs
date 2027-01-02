@@ -10,9 +10,9 @@ mod btree;
 mod lock;
 mod pager;
 mod record;
-pub use btree::Cursor;
+pub use btree::{Cursor, Node};
 pub use pager::File;
-pub use record::{body, columns, compare, compare_keys, compare_start, decode, encode, encode_into, layout, patch, value, whole_number, Cell, Collation, Part};
+pub use record::{body, columns, compare, compare_keys, compare_start, decode, encode, encode_into, exact, hint, layout, patch, value, whole_number, Cell, Collation, Part};
 
 pub type Res<T> = Result<T, Error>;
 #[derive(Debug)]

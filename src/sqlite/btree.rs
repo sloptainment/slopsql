@@ -157,7 +157,36 @@ impl Node {
     }
 }
 
+impl Node {
+    /// The row id and record of a row in a leaf of a table, if all of it is here.
+    #[inline(always)]
+    pub fn cell(&self, i: usize) -> Res<Option<(i64, &[u8])>> { let r = self.raw(i)?; Ok(if r.spills() || !self.leaf || !self.table { None } else { Some((r.key, &self.data[r.body..r.end])) }) }
+    /// Is no part of any row elsewhere?
+    pub fn in_one_piece(&self) -> Res<bool> { for i in 0..self.len() { if self.raw(i)?.spills() { return Ok(false) } } Ok(true) }
+    pub fn id(&self, i: usize) -> Res<i64> { self.raw(i).map(|r| r.key) }
+    /// An empty leaf, to take rows like those in this one.
+    pub fn another(&self) -> Node { let mut n = Node::empty(true, true, self.room as usize); n.data.reserve(self.room as usize * 3 / 2); n.at.reserve(self.len() + 8); let _ = n.keys.set(Vec::with_capacity(self.len() + 8)); n }
+    /// Adds a row after the others.
+    #[inline]
+    pub fn push(&mut self, id: i64, rec: &[u8]) {
+        let mut head = [0u8; 18];
+        let k = put_varint(rec.len() as u64, &mut head);
+        let k = k + put_varint(id as u64, &mut head[k..]);
+        self.add(self.len(), 0, order(id), &head[..k], rec);
+    }
+    /// Is a record this long too long to stay in one piece?
+    pub fn too_long(&self, n: usize) -> bool { n > self.room as usize - 35 }
+}
+
 impl File {
+    /// Puts another leaf in place of the one with this row, with other contents for the same rows.
+    pub fn put_leaf(&mut self, root: u32, id: i64, n: Node) -> Res<()> {
+        let (path, _) = self.descend(root, id)?;
+        let p = path.last().0;
+        let fits = n.live <= n.space(p) && (n.live >= n.space(p) / 3 && n.len() > 0 || path.len == 1);
+        self.set_node(p, n);
+        if fits { Ok(()) } else { self.settle(&path) }
+    }
     /// A key's cell after its length: what fits of the payload, and the page where it goes on.
     fn spill(&mut self, table: bool, data: &[u8]) -> Res<(usize, [u8; 4])> {
         if data.len() > 1_000_000_000 { return Err(Error::Unsupported("a row of more than 1 GB")) }
@@ -676,6 +705,10 @@ impl Cursor {
             p = n.child(a);
         }
     }
+    /// The leaf of a table that this is in, and the place there.
+    pub fn leaf(&self) -> Option<(Rc<Node>, usize)> { self.at.last().map(|(n, i)| (n.clone(), *i)) }
+    /// On to the next leaf.
+    pub fn next_leaf(&mut self, f: &mut File) -> Res<()> { if let Some((n, i)) = self.at.last_mut() { *i = n.len(); } self.settle(f) }
     pub fn rowid(&self) -> i64 { self.at.last().map_or(0, |(n, i)| n.raw(*i).map_or(0, |r| r.key)) }
     /// Looks at the record or key here.
     #[inline]

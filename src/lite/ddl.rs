@@ -93,7 +93,8 @@ impl Conn {
                 for ix in &t.indexes { f.create("index", &ix.name, &c.name, None)?; }
                 if t.auto && !self.dbs[db].schema.tables.contains_key("sqlite_sequence") { self.dbs[db].file.create("table", "sqlite_sequence", "sqlite_sequence", Some("CREATE TABLE sqlite_sequence(name,seq)"))?; }
                 let aff: Vec<Aff> = t.cols.iter().map(|c| c.aff).collect();
-                for (i, r) in rows.iter().enumerate() { let v: Vec<Cell> = r.iter().zip(&aff).map(|(c, a)| apply(c.clone(), *a)).collect(); self.dbs[db].file.insert(root, i as i64 + 1, &encode(&v, false))? }
+                let mut rec = vec![];
+                for (i, r) in rows.iter().enumerate() { let v: Vec<Cell> = r.iter().zip(&aff).map(|(c, a)| apply(c.clone(), *a)).collect(); rec.clear(); crate::sqlite::encode_into(v.iter(), false, &mut rec); self.dbs[db].file.insert(root, i as i64 + 1, &rec)? }
                 self.reload(db)?;
             }
             Stmt::CreateIndex(c) => {
@@ -228,12 +229,23 @@ impl Conn {
         let mut l = p.table_level(&t, base)?;
         l.fill_slots();
         let regs = p.regs;
-        let mut keys: Vec<Vec<Cell>> = vec![];
-        super::Run::new(self, regs, Rc::from([]), vec![]).read(&l, &mut |run| { if let Some(f) = &filter { if !run.holds(f)? { return Ok(true) } } keys.push(cols.iter().map(|x| run.eval(x)).collect::<Res<_>>()?); Ok(true) })?;
-        keys.sort_by(|a, b| crate::sqlite::compare_keys(a, b, &ix.parts));
-        if ix.unique.is_some() { if let Some(w) = keys.windows(2).find(|w| !w[0][..ix.own].iter().any(|c| matches!(c, Null)) && crate::sqlite::compare_keys(&w[0][..ix.own], &w[1][..ix.own], &ix.parts).is_eq()) { let _ = w; let c: Vec<String> = ix.cols[..ix.own].iter().filter_map(|k| if let Key::Col(i) = k.0 { Some(format!("{}.{}", t.name, t.cols[i].name)) } else { None }).collect(); return Err(super::Err { code: 2067, message: format!("UNIQUE constraint failed: {}", if c.len() < ix.own { format!("index '{}'", ix.name) } else { c.join(", ") }), how: None }) } }
-        let f = &mut self.dbs[db].file;
-        for k in keys { f.insert_key(ix.root, &k, &ix.parts)?; }
+        // keys as records in one buffer, with numbers that sort like their first two columns
+        let (mut all, mut keys, mut key): (Vec<u8>, Vec<(u64, u64, usize, usize, bool)>, Vec<Cell>) = (vec![], vec![], vec![]);
+        let (p0, p1) = (ix.parts[0], ix.parts.get(1).copied().unwrap_or_default());
+        let plain = self.dbs[db].file.old_records();
+        super::Run::new(self, regs, Rc::from([]), vec![]).read(&l, &mut |run| {
+            if let Some(f) = &filter { if !run.holds(f)? { return Ok(true) } }
+            key.clear();
+            for x in &cols { let c = match x { X::Reg(r) => run.regs[*r].clone(), x => run.eval(x)? }; key.push(c) }
+            let at = all.len();
+            crate::sqlite::encode_into(key.iter(), plain, &mut all);
+            keys.push((crate::sqlite::hint(&key[0], p0), key.get(1).map_or(0, |k| crate::sqlite::hint(k, p1)), at, all.len(), crate::sqlite::exact(&key[0])));
+            Ok(true)
+        })?;
+        let full = |a: &(u64, u64, usize, usize, bool), b: &(u64, u64, usize, usize, bool), n: usize| { let k = |x: &(u64, u64, usize, usize, bool)| decode(&all[x.2..x.3]).unwrap_or_default(); let (a, b) = (k(a), k(b)); crate::sqlite::compare_keys(&a[..n.min(a.len())], &b[..n.min(b.len())], &ix.parts) };
+        keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| if a.4 && b.4 && a.1 != b.1 { a.1.cmp(&b.1) } else { full(a, b, usize::MAX) }));
+        if ix.unique.is_some() { if let Some(_w) = keys.windows(2).find(|w| w[0].0 == w[1].0 && full(&w[0], &w[1], ix.own).is_eq() && !decode(&all[w[0].2..w[0].3]).unwrap_or_default()[..ix.own].iter().any(|c| matches!(c, Null))) { let c: Vec<String> = ix.cols[..ix.own].iter().filter_map(|k| if let Key::Col(i) = k.0 { Some(format!("{}.{}", t.name, t.cols[i].name)) } else { None }).collect(); return Err(super::Err { code: 2067, message: format!("UNIQUE constraint failed: {}", if c.len() < ix.own { format!("index '{}'", ix.name) } else { c.join(", ") }), how: None }) } }
+        self.dbs[db].file.fill_index(ix.root, keys.iter().map(|k| (k.0, &all[k.2..k.3])))?;
         Ok(())
     }
     /// The whole database again, without gaps.
