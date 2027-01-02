@@ -33,6 +33,8 @@ pub struct File {
     pub sync: u8,
     /// did this connection leave an empty journal?
     emptied: bool,
+    /// Where the pages of our last journal were, and the change counter it left in the file.
+    spent: Option<(u64, u64, u32)>,
     /// the first 100 bytes of the file, as this transaction sees them
     pub(super) head: [u8; 100],
     pub(super) size: usize,
@@ -112,7 +114,7 @@ impl File {
     /// A database that lives as long as this does.
     pub fn memory() -> File { File::with(None, PathBuf::new()) }
     fn with(disk: Option<fs::File>, path: PathBuf) -> File {
-        File { disk, path, lock: Lock::new(), patience: Duration::from_secs(5), sync: 2, emptied: false, head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, pages: Pages::default(), dirty: vec![], marks: vec![], serial: 0, tail: None, scratch: vec![], shape: 0, freed: BTreeSet::new(), writing: false, reading: false, epoch: 0, seen: None, fresh: 4096 }
+        File { disk, path, lock: Lock::new(), patience: Duration::from_secs(5), sync: 2, emptied: false, spent: None, head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, pages: Pages::default(), dirty: vec![], marks: vec![], serial: 0, tail: None, scratch: vec![], shape: 0, freed: BTreeSet::new(), writing: false, reading: false, epoch: 0, seen: None, fresh: 4096 }
     }
     /// Is this the start of a SQLite database?
     pub fn is(path: impl AsRef<Path>) -> bool {
@@ -443,26 +445,45 @@ impl File {
     fn write_all(&mut self, path: &Path, out: &BTreeMap<u32, Rc<Vec<u8>>>) -> Res<()> {
         let old: Vec<u32> = out.keys().copied().filter(|p| *p <= self.was).collect();
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() ^ d.as_secs() as u32);
-        let mut j = vec![0u8; 512];
-        j[..8].copy_from_slice(&JOURNAL);
-        for (at, v) in [(12, nonce), (16, self.was), (20, 512), (24, self.size as u32)] { put(&mut j, at, v) }
         let n = old.len() as u32;
+        let mut j = Vec::with_capacity(old.len() * (self.size + 8));
+        let mut counter = None;
         let mut b = vec![0; self.size];
         for p in old {
             read_at(self.disk(), &mut b, (p as u64 - 1) * self.size as u64)?;
+            if p == 1 { counter = Some(be(&b, 24)) }
             j.extend(p.to_be_bytes());
             j.extend(&b);
             j.extend(checksum(nonce, &b).to_be_bytes());
         }
         // an empty journal may be there from the last commit; then the directory knows about it already
         let known = fs::metadata(path).is_ok();
-        let mut f = fs::File::create(path)?;
-        // nothing in the file has changed yet, so a journal that cannot be written is just removed
-        // the count goes in once the pages are safe, so that a torn journal is an empty one
+        let f = fs::File::create(path)?;
         let sync = self.sync;
-        if sync < 2 { put(&mut j, 8, n) }
         let flush = |f: &fs::File| if sync > 0 { f.sync_data() } else { Ok(()) };
-        if let Err(e) = f.write_all(&j).and_then(|_| flush(&f)).and_then(|_| if sync < 2 { Ok(()) } else { write_at(&f, &n.to_be_bytes(), 8).and_then(|_| flush(&f)) }) { let _ = fs::remove_file(path); return Err(e.into()) }
+        // That the last journal was emptied may not have reached the disk yet. If the power goes out
+        // now it can be back, and must still be whole, so this one goes where that one was not. Its
+        // pages start where the size of a sector in its header says.
+        let len = j.len() as u64;
+        let (start, clash) = match self.spent.filter(|s| counter == Some(s.2)) {
+            Some((from, _, _)) if 512 + len <= from => (512u32, false),
+            Some((_, to, _)) if to <= 65536 => (65536, false),
+            _ => (512, known),
+        };
+        self.spent = None;
+        let mut head = [0; 512];
+        head[..8].copy_from_slice(&JOURNAL);
+        for (at, v) in [(8, n), (12, nonce), (16, self.was), (20, start), (24, self.size as u32)] { put(&mut head, at, v) }
+        // Nothing in the file has changed yet, so a journal that cannot be written is just removed.
+        // The header goes in once the pages are safe, so that a torn journal is none
+        let write = || {
+            if clash { flush(&f)? }
+            write_at(&f, &j, start as u64)?;
+            if sync > 1 { flush(&f)? }
+            write_at(&f, &head, 0)?;
+            flush(&f)
+        };
+        if let Err(e) = write() { let _ = fs::remove_file(path); return Err(e.into()) }
         if let Err(e) = (if sync > 0 && !known { self.sync_dir() } else { Ok(()) }).and_then(|_| self.wait(Level::Exclusive)) { let _ = fs::remove_file(path); return Err(e) }
         // pages beside each other go in one piece
         let (mut run, mut at): (Vec<u8>, u32) = (vec![], 0);
@@ -479,6 +500,7 @@ impl File {
         // an empty journal counts as none, and the next commit can go without telling the directory
         f.set_len(0)?;
         self.emptied = true;
+        self.spent = out.get(&1).map(|p| (start as u64, start as u64 + len, be(p, 24)));
         Ok(())
     }
 
