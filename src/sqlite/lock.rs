@@ -108,7 +108,7 @@ impl Lock {
     }
     /// Goes down to SHARED or to nothing.
     pub fn down(&mut self, f: &File, to: Level) -> io::Result<()> {
-        if self.level <= to && !(to == Level::Shared && self.level == Level::Shared) { return Ok(()) }
+        if self.level <= to { return Ok(()) }
         if to == Level::Shared {
             sys::set(f, Some(false), SHARED, SHARED_LEN)?;
             sys::set(f, None, PENDING, 2)?;

@@ -11,6 +11,7 @@ pub mod host;
 pub mod lex;
 pub mod rules;
 pub mod pg;
+pub mod sqlite;
 mod unicode;
 
 use earley::{Ctx, Kind, Stop, Tree};

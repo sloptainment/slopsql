@@ -3,7 +3,7 @@ use super::{corrupt, Res};
 use std::cmp::Ordering;
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Cell { Null, Int(i64), Real(f64), Text(String), Blob(Vec<u8>) }
+pub enum Cell { Null, Int(i64), Real(f64), /** not checked to be UTF-8, just as SQLite does not */ Text(Vec<u8>), Blob(Vec<u8>) }
 use Cell::*;
 
 /// How text is compared in an index column.
@@ -55,7 +55,7 @@ pub fn decode(b: &[u8]) -> Res<Vec<Cell>> {
             8 | 9 => Int(t as i64 - 8),
             10 | 11 => return corrupt("a value has a reserved type"),
             t if t % 2 == 0 => Blob(d.to_vec()),
-            _ => Text(String::from_utf8_lossy(d).into_owned()),
+            _ => Text(d.to_vec()),
         });
     }
     Ok(out)
@@ -75,7 +75,7 @@ pub fn encode(v: &[Cell], old: bool) -> Vec<u8> {
                 t
             }
             Real(f) => { body.extend(f.to_be_bytes()); 7 }
-            Text(s) => { body.extend(s.as_bytes()); 13 + 2 * s.len() as u64 }
+            Text(s) => { body.extend(s); 13 + 2 * s.len() as u64 }
             Blob(b) => { body.extend(b); 12 + 2 * b.len() as u64 }
         };
         put_varint(t, &mut head);
@@ -104,9 +104,9 @@ pub fn compare(a: &Cell, b: &Cell, c: Collation) -> Ordering {
         (Int(x), Real(y)) => mixed(*x, *y),
         (Real(x), Int(y)) => mixed(*y, *x).reverse(),
         (Text(x), Text(y)) => match c {
-            Collation::Binary => x.as_bytes().cmp(y.as_bytes()),
-            Collation::NoCase => x.bytes().map(|c| c.to_ascii_lowercase()).cmp(y.bytes().map(|c| c.to_ascii_lowercase())),
-            Collation::Rtrim => x.trim_end_matches(' ').as_bytes().cmp(y.trim_end_matches(' ').as_bytes()),
+            Collation::Binary => x.cmp(y),
+            Collation::NoCase => x.iter().map(u8::to_ascii_lowercase).cmp(y.iter().map(u8::to_ascii_lowercase)),
+            Collation::Rtrim => { let cut = |s: &[u8]| s.len() - s.iter().rev().take_while(|c| **c == b' ').count(); x[..cut(x)].cmp(&y[..cut(y)]) }
         },
         (Blob(x), Blob(y)) => x.cmp(y),
         _ => class(a).cmp(&class(b)),
@@ -132,7 +132,7 @@ mod tests {
                 let mut b = vec![];
                 put_varint(v, &mut b);
                 assert_eq!(varint(&b).unwrap(), (v, b.len()), "{v}");
-                let c = vec![Int(v as i64), Null, Text("x".repeat(s)), Blob(vec![7; 2 * s]), Real(v as f64), Int(-(v as i64 >> 1))];
+                let c = vec![Int(v as i64), Null, Text(vec![b'x'; s]), Blob(vec![7; 2 * s]), Real(v as f64), Int(-(v as i64 >> 1))];
                 for old in [false, true] { assert_eq!(decode(&encode(&c, old)).unwrap(), c) }
             }
         }
@@ -150,7 +150,7 @@ mod tests {
         assert_eq!(c(Int(-1), Real(-1.5)), Greater);
         assert_eq!(c(Int(1), Real(1.5)), Less);
         assert_eq!(c(Real(1.0), Int(1)), Equal);
-        assert_eq!(c(Int(3), Text("".into())), Less);
+        assert_eq!(c(Int(3), Text(vec![])), Less);
         assert_eq!(compare(&Text("aB".into()), &Text("Ab ".into()), Collation::NoCase), Less);
         assert_eq!(compare(&Text("a".into()), &Text("a  ".into()), Collation::Rtrim), Equal);
     }

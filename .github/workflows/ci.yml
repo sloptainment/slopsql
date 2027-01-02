@@ -23,3 +23,11 @@ jobs:
         run: ./fetch-iso.sh
       - name: Test
         run: cargo test --release
+      - name: Take turns with SQLite on the same files
+        working-directory: tools/interop
+        run: |
+          cargo build --release
+          ./target/release/interop 150 1
+          ./target/release/interop crash 200
+          ./target/release/interop share 100
+          ./target/release/interop damage 2000
