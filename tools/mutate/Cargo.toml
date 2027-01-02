@@ -1,0 +1,13 @@
+# Puts switchable mistakes into slopsql's source, and counts how many the checks in tools/interop notice.
+[package]
+name = "mutate"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit", "extra-traits"] }
+quote = "1"
+
+[workspace]
