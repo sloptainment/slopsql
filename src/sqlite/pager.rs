@@ -33,8 +33,8 @@ pub struct File {
     pub sync: u8,
     /// did this connection leave an empty journal?
     emptied: bool,
-    /// Where the pages of our last journal were, and the change counter it left in the file.
-    spent: Option<(u64, u64, u32)>,
+    /// The journal of the last commit, and which file that is.
+    kept: Option<(fs::File, u64)>,
     /// the first 100 bytes of the file, as this transaction sees them
     pub(super) head: [u8; 100],
     pub(super) size: usize,
@@ -91,16 +91,22 @@ impl Pages {
 }
 /// A state to go back to: pages as they were before they first changed since.
 struct Mark { serial: u64, old: HashMap<u32, Slot, std::hash::BuildHasherDefault<crate::earley::Fx>>, head: [u8; 100], count: u32, size: (usize, usize), freed: BTreeSet<u32> }
+/// Does a journal say something? One that starts with a zero was done with. Not being able to tell
+/// is an error: to go on without a journal that is needed would ruin the file.
+fn says(f: &fs::File) -> std::io::Result<bool> { let mut b = [0]; match read_at(f, &mut b, 0) { Ok(()) => Ok(b[0] != 0), Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(false), Err(e) => Err(e) } }
+fn live(p: &Path) -> std::io::Result<bool> { match fs::File::open(p) { Ok(f) => says(&f), Err(e) if e.kind() == ErrorKind::NotFound => Ok(false), Err(e) => Err(e) } }
+/// Which file it is, where that can be told.
+fn inode(m: &fs::Metadata) -> Option<u64> { #[cfg(unix)] { Some(std::os::unix::fs::MetadataExt::ino(m)) } #[cfg(not(unix))] { let _ = m; None } }
 /// How much to keep of what was read, in bytes.
 const KEEP: usize = 256 << 20;
 
 impl Drop for File {
     fn drop(&mut self) {
-        // takes the empty journal away, if nobody else is writing
+        // takes the journal that is done with away, if nobody else is writing
         if !self.emptied || self.writing { return }
         let path = self.beside("-journal");
         let Some(f) = &self.disk else { return };
-        if self.lock.up(f, Level::Shared).unwrap_or(false) && self.lock.up(f, Level::Reserved).unwrap_or(false) && fs::metadata(&path).is_ok_and(|m| m.len() == 0) { let _ = fs::remove_file(path); }
+        if self.lock.up(f, Level::Shared).unwrap_or(false) && self.lock.up(f, Level::Reserved).unwrap_or(false) && matches!(live(&path), Ok(false)) { let _ = fs::remove_file(path); }
         let _ = self.lock.down(f, Level::None);
     }
 }
@@ -114,7 +120,7 @@ impl File {
     /// A database that lives as long as this does.
     pub fn memory() -> File { File::with(None, PathBuf::new()) }
     fn with(disk: Option<fs::File>, path: PathBuf) -> File {
-        File { disk, path, lock: Lock::new(), patience: Duration::from_secs(5), sync: 2, emptied: false, spent: None, head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, pages: Pages::default(), dirty: vec![], marks: vec![], serial: 0, tail: None, scratch: vec![], shape: 0, freed: BTreeSet::new(), writing: false, reading: false, epoch: 0, seen: None, fresh: 4096 }
+        File { disk, path, lock: Lock::new(), patience: Duration::from_secs(5), sync: 2, emptied: false, kept: None, head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, pages: Pages::default(), dirty: vec![], marks: vec![], serial: 0, tail: None, scratch: vec![], shape: 0, freed: BTreeSet::new(), writing: false, reading: false, epoch: 0, seen: None, fresh: 4096 }
     }
     /// Is this the start of a SQLite database?
     pub fn is(path: impl AsRef<Path>) -> bool {
@@ -306,20 +312,26 @@ impl File {
 
     // ---- recovery ----
 
+    /// Is there a journal that says something, perhaps of a process that did not get to the end?
+    fn hot(&self, p: &Path) -> Res<bool> {
+        let m = match fs::metadata(p) { Ok(m) => m, Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false), Err(e) => return Err(e.into()) };
+        Ok(match &self.kept { Some((f, n)) if inode(&m) == Some(*n) => says(f)?, _ => m.len() > 0 && live(p)? })
+    }
     fn recover(&mut self) -> Res<()> {
         let journal = self.beside("-journal");
-        if fs::metadata(&journal).is_ok_and(|m| m.len() > 0) && !self.lock.reserved_elsewhere(self.disk())? {
+        if self.hot(&journal)? && !self.lock.reserved_elsewhere(self.disk())? {
             self.wait_alone()?;
             // it may be gone by now
-            match fs::read(&journal) { Ok(j) => { self.roll_back(&j)?; fs::remove_file(&journal)?; self.sync_dir()? } Err(e) if e.kind() == ErrorKind::NotFound => {} Err(e) => return Err(e.into()) }
+            match fs::read(&journal) { Ok(j) if j.first().is_none_or(|c| *c == 0) => {} Ok(j) => { self.roll_back(&j)?; fs::remove_file(&journal)?; self.sync_dir()? } Err(e) if e.kind() == ErrorKind::NotFound => {} Err(e) => return Err(e.into()) }
             self.seen = None;
             self.lock.down(self.disk.as_ref().expect("a file"), Level::Shared)?;
         }
         // a WAL may also be there for a file whose header is only in the WAL
         let wal = self.beside("-wal");
         let mut v = [0; 2];
-        let marked = read_at(self.disk(), &mut v, 18).is_ok() && v[1] == 2;
-        if marked || fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+        let marked = match read_at(self.disk(), &mut v, 18) { Ok(()) => v[1] == 2, Err(e) if e.kind() == ErrorKind::UnexpectedEof => false, Err(e) => return Err(e.into()) };
+        let has = match fs::metadata(&wal) { Ok(m) => m.len() > 0, Err(e) if e.kind() == ErrorKind::NotFound => false, Err(e) => return Err(e.into()) };
+        if marked || has {
             // Connections in WAL mode hold SHARED for as long as they are open. Alone, this one
             // needs no part in their shared memory, and can move the WAL into the file.
             self.wait_alone()?;
@@ -451,38 +463,30 @@ impl File {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() ^ d.as_secs() as u32);
         let n = old.len() as u32;
         let mut j = Vec::with_capacity(old.len() * (self.size + 8));
-        let mut counter = None;
         let mut b = vec![0; self.size];
         for p in old {
             read_at(self.disk(), &mut b, (p as u64 - 1) * self.size as u64)?;
-            if p == 1 { counter = Some(be(&b, 24)) }
             j.extend(p.to_be_bytes());
             j.extend(&b);
             j.extend(checksum(nonce, &b).to_be_bytes());
         }
-        // an empty journal may be there from the last commit; then the directory knows about it already
-        let known = fs::metadata(path).is_ok();
-        let f = fs::File::create(path)?;
+        // A journal without a header may be there from the last commit. Then the directory knows
+        // about it, and there is no space to find for it
+        let now = fs::metadata(path).ok();
+        let known = now.is_some();
+        let f = match self.kept.take() { Some((f, n)) if now.as_ref().and_then(inode) == Some(n) => f, _ => fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)? };
         let sync = self.sync;
         let flush = |f: &fs::File| if sync > 0 { f.sync_data() } else { Ok(()) };
-        // That the last journal was emptied may not have reached the disk yet. If the power goes out
-        // now it can be back, and must still be whole, so this one goes where that one was not. Its
-        // pages start where the size of a sector in its header says.
-        let len = j.len() as u64;
-        let (start, clash) = match self.spent.filter(|s| counter == Some(s.2)) {
-            Some((from, _, _)) if 512 + len <= from => (512u32, false),
-            Some((_, to, _)) if to <= 65536 => (65536, false),
-            _ => (512, known),
-        };
-        self.spent = None;
+        // what an older one left after this one must not look like more of it
+        let end = j.len().next_multiple_of(512);
+        j.resize(end + 8, 0);
         let mut head = [0; 512];
         head[..8].copy_from_slice(&JOURNAL);
-        for (at, v) in [(8, n), (12, nonce), (16, self.was), (20, start), (24, self.size as u32)] { put(&mut head, at, v) }
+        for (at, v) in [(8, n), (12, nonce), (16, self.was), (20, 512), (24, self.size as u32)] { put(&mut head, at, v) }
         // Nothing in the file has changed yet, so a journal that cannot be written is just removed.
         // The header goes in once the pages are safe, so that a torn journal is none
         let write = || {
-            if clash { flush(&f)? }
-            write_at(&f, &j, start as u64)?;
+            write_at(&f, &j, 512)?;
             if sync > 1 { flush(&f)? }
             write_at(&f, &head, 0)?;
             flush(&f)
@@ -501,10 +505,13 @@ impl File {
         flush(self.disk())?;
         // this is the moment of the commit
         if sync > 2 { fs::remove_file(path)?; return self.sync_dir() }
-        // an empty journal counts as none, and the next commit can go without telling the directory
-        f.set_len(0)?;
+        // A journal without a header counts as none, and that has to be safe before the next one goes
+        // over it. A file that stays as long as it is takes the disk less time than a new one
+        write_at(&f, &[0; 28], 0)?;
+        flush(&f)?;
+        if j.len() > 1 << 20 { f.set_len(0)? }
         self.emptied = true;
-        self.spent = out.get(&1).map(|p| (start as u64, start as u64 + len, be(p, 24)));
+        self.kept = f.metadata().ok().and_then(|m| inode(&m)).map(|n| (f, n));
         Ok(())
     }
 

@@ -292,7 +292,7 @@ impl<'c> Run<'c> {
     fn groups(&mut self, c: &Core_, g: &Group, none: bool, go: Go) -> Res<bool> {
         // how many rows a table has needs no look at them
         if let ([l], true, [a], false) = (&c.levels[..], g.keys.is_empty() && c.pre.is_empty() && c.keep.is_empty(), &g.aggs[..], none) {
-            if let (Source::Table(t), true) = (&l.src, a.kind == Agg::Count && a.args.is_empty() && a.filter.is_none() && l.tests.is_empty() && l.quick.is_empty() && l.on.is_empty()) { if matches!(l.access, Access::Scan(_) | Access::RowidRange(None, None, _)) || t.clustered.is_some() && matches!(&l.access, Access::Index { eq, lo: None, hi: None, .. } if eq.is_empty()) { let n = self.c.dbs[t.db].file.count(t.root)?; self.regs[a.reg] = Int(n as i64); if let Some(h) = &c.having { if !self.holds(h)? { return Ok(true) } } return go(self) } }
+            if let (Source::Table(t), true) = (&l.src, a.kind == Agg::Count && a.args.is_empty() && a.filter.is_none() && l.tests.is_empty() && l.quick.is_empty() && l.on.is_empty()) { if matches!(l.access, Access::Scan(_) | Access::RowidRange(None, None, _)) || matches!(&l.access, Access::Index { ix, eq, lo: None, hi: None, .. } if eq.is_empty() && ix.filter.is_none()) { let n = self.c.dbs[t.db].file.count(t.root)?; self.regs[a.reg] = Int(n as i64); if let Some(h) = &c.having { if !self.holds(h)? { return Ok(true) } } return go(self) } }
         }
         let fresh = |key: Vec<Cell>| Groups::fresh(g, c, key);
         let mut all = Box::new(Groups::default());
