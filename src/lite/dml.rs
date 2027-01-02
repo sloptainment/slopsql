@@ -885,11 +885,7 @@ impl Run<'_> {
             // a trigger does not set itself off again unless that was asked for
             if !self.c.recursive && self.c.firing.contains(&key.0) { continue }
             if self.c.depth >= 1000 { return fail("triggers nested too deep") }
-            let progs = match self.c.programs.get(&key) { Some(p) => p.clone(), None => {
-                let p = Rc::new(self.c.trigger(&g, t, self.or)?);
-                self.c.programs.insert(key, p.clone());
-                p
-            } };
+            let progs = match self.c.programs.get(&key) { Some(p) => p.clone(), None => self.c.make_trigger(&g, t, key, self.or)? };
             let mut frame: Vec<Cell> = Vec::with_capacity(2 * n);
             frame.extend(if event == 0 { vec![Null; n] } else { self.regs[to.old..to.old + n].to_vec() });
             frame.extend(if event == 2 { vec![Null; n] } else { self.regs[to.new..to.new + n].to_vec() });
@@ -971,6 +967,31 @@ impl Run<'_> {
 }
 
 impl Conn {
+    fn make_trigger(&mut self, g: &Rc<Trigger>, t: &Rc<Table>, key: (usize, u8, u8), or: Option<Conflict>) -> Res<Rc<Vec<Prog>>> {
+        self.making.push(key);
+        let p = self.trigger(g, t, or);
+        self.making.pop();
+        let p = Rc::new(p?);
+        self.programs.insert(key, p.clone());
+        Ok(p)
+    }
+    /// Compiles the triggers that a statement may set off, and those that they may. A mistake in one is known before anything happens.
+    pub(super) fn foresee(&mut self, kind: &super::Kind) -> Res<()> {
+        let (to, or, events) = match kind {
+            super::Kind::Select(_) => return Ok(()),
+            super::Kind::Insert(i) => (&i.to, i.or, std::iter::once((0, vec![])).chain(i.upserts.iter().filter_map(|u| u.set.as_ref()).map(|s| (1, s.0.iter().map(|s| s.0).collect()))).collect::<Vec<(u8, Vec<usize>)>>()),
+            super::Kind::Change(c) => (&c.to, c.or, vec![c.set.as_ref().map_or((2, vec![]), |s| (1, s.iter().map(|s| s.0).collect()))]),
+        };
+        if to.t.triggers.is_empty() { return Ok(()) }
+        for (event, changed) in events {
+            for g in to.t.triggers.iter().rev() {
+                let wants = match (&g.event, event) { (Event::Insert, 0) | (Event::Delete, 2) => true, (Event::Update(v), 1) => v.is_empty() || v.iter().any(|n| to.t.col(n).is_some_and(|c| changed.contains(&c))), _ => false };
+                let key = (Rc::as_ptr(g) as usize, event, or.map_or(0, |o| o as u8 + 1));
+                if wants && !self.programs.contains_key(&key) && !self.making.contains(&key) { self.make_trigger(g, &to.t, key, or)?; }
+            }
+        }
+        Ok(())
+    }
     /// WHEN and the statements of a trigger, which see OLD and NEW as sources further out.
     pub(super) fn trigger(&mut self, g: &Trigger, t: &Rc<Table>, or: Option<Conflict>) -> Res<Vec<Prog>> {
         let n = t.cols.len() + 1;

@@ -20,6 +20,8 @@ fn steep(v: &[Tok]) -> bool {
         nest > 24 || run > 200 || of > 64
     })
 }
+/// With a minus before it, is this the least integer there is?
+fn least(s: &str) -> bool { s.bytes().filter(|c| *c != b'_').skip_while(|c| *c == b'0').eq(*b"9223372036854775808") }
 /// How high an expression is.
 fn height(e: &Expr) -> usize {
     let sel = |q: &Select| -> usize {
@@ -393,7 +395,7 @@ impl P<'_> {
                         if !neg { self.eat("+"); }
                         // a bare word is a string here
                         let mut e = if matches!(&self.v[self.i].t, T::Word(w) if !["NULL", "TRUE", "FALSE", "CURRENT_TIME", "CURRENT_DATE", "CURRENT_TIMESTAMP"].contains(&&w.to_ascii_uppercase()[..])) || matches!(self.v[self.i].t, T::Quoted(..)) { let n = self.name()?; Expr { k: Ex::Lit(Cell::Text(n.as_bytes().into())), at: (a, self.v[self.i - 1].b) } } else { self.primary()? };
-                        if neg && matches!(e.k, Ex::Lit(Cell::Real(f)) if f == 9223372036854775808.0) && self.s[e.at.0..e.at.1].bytes().all(|c| c.is_ascii_digit()) { e.k = Ex::Lit(Cell::Int(i64::MIN)) } else if neg { e = Expr { at: (a, e.at.1), k: Ex::Un(Un::Neg, Box::new(e)) } }
+                        if neg && matches!(e.k, Ex::Lit(Cell::Real(_))) && least(&self.s[e.at.0..e.at.1]) { e.k = Ex::Lit(Cell::Int(i64::MIN)) } else if neg { e = Expr { at: (a, e.at.1), k: Ex::Un(Un::Neg, Box::new(e)) } }
                         e
                     })
                 }
@@ -649,10 +651,11 @@ impl P<'_> {
         if self.word(0, "NOT") { self.i += 1; self.deeper()?; let e = self.level(3)?; self.depth -= 1; return Ok(Expr { at: (a, e.at.1), k: Ex::Un(Un::Not, Box::new(e)) }) }
         for (w, u) in [("-", Un::Neg), ("+", Un::Plus), ("~", Un::BitNot)] {
             if self.eat(w) {
-                if u == Un::Neg && matches!(self.v[self.i].t, T::Real(f) if f == 9223372036854775808.0) && self.s[self.v[self.i].a..self.v[self.i].b].bytes().all(|c| c.is_ascii_digit() || c == b'_') { self.i += 1; return Ok(Expr { k: Ex::Lit(Cell::Int(i64::MIN)), at: (a, self.v[self.i - 1].b) }) }
+                if u == Un::Neg && matches!(self.v[self.i].t, T::Real(_)) && least(&self.s[self.v[self.i].a..self.v[self.i].b]) { self.i += 1; return Ok(Expr { k: Ex::Lit(Cell::Int(i64::MIN)), at: (a, self.v[self.i - 1].b) }) }
                 self.deeper()?;
                 let e = self.unary()?;
                 self.depth -= 1;
+                if u == Un::Neg && matches!(e.k, Ex::Lit(Cell::Real(_))) && least(self.s[e.at.0..e.at.1].trim_matches(|c: char| matches!(c, '(' | ')') || c.is_whitespace())) { return Ok(Expr { at: (a, e.at.1), k: Ex::Lit(Cell::Int(i64::MIN)) }) }
                 return Ok(Expr { at: (a, e.at.1), k: Ex::Un(u, Box::new(e)) });
             }
         }

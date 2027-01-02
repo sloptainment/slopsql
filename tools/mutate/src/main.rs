@@ -103,7 +103,7 @@ fn sh(dir: &Path, cmd: &str) -> (bool, String) { let o = Command::new("sh").arg(
 fn check(dir: &Path, n: usize, id: Option<usize>, seen: Option<&Path>, scratch: &Path, limit: Duration) -> Result<String, String> {
     let base = dir.join("tools/interop/target/release");
     let cmds = [
-        "same -q $S/*.sql", "interop 12 1", "shapes 40 3", "duel 25 1 file", "interop damage 60 1", "torture journals 40 1", "torture files 12 1", "torture faults 6 1", "duel 60 5", "shapes 120 9", "interop 50 7",
+        "same -q $S/*.sql", "interop 12 1", "shapes 40 3", "duel 25 1 file", "interop damage 60 1", "torture journals 40 1", "torture files 12 1", "torture faults 6 1", "duel 60 5", "shapes 120 9", "interop 50 7", "torture power 3 1", "interop share 20", "fuzz 120 2", "duel 150 11 file",
     ];
     let sql = dir.join("tools/interop/sql");
     let c = cmds[n].replace("$S", sql.to_str().unwrap());
@@ -111,7 +111,7 @@ fn check(dir: &Path, n: usize, id: Option<usize>, seen: Option<&Path>, scratch: 
     std::fs::create_dir_all(scratch).unwrap();
     let out = scratch.join("out");
     let mut p = Command::new("sh");
-    p.arg("-c").arg(format!("ulimit -v 4000000; exec {}/{c} > {} 2>&1", base.display(), out.display())).env("TMPDIR", scratch).env("DUEL_NOW", scratch.join("now")).env("MUTANT", id.map_or(String::new(), |i| i.to_string())).stdin(Stdio::null());
+    p.arg("-c").arg(format!("ulimit -v 4000000; exec {}/{c} > {} 2>&1", base.display(), out.display())).env("TMPDIR", scratch).env("TZ", "Europe/Berlin").env("DUEL_NOW", scratch.join("now")).env("MUTANT", id.map_or(String::new(), |i| i.to_string())).stdin(Stdio::null());
     if let Some(s) = seen { p.env("MUTANTS_SEEN", s); }
     let (mut k, t) = (p.spawn().unwrap(), Instant::now());
     let code = loop { if let Some(s) = k.try_wait().unwrap() { break s.code() } if t.elapsed() > limit { let _ = k.kill(); let _ = k.wait(); return Err("hangs".into()) } std::thread::sleep(Duration::from_millis(20)) };
@@ -119,7 +119,7 @@ fn check(dir: &Path, n: usize, id: Option<usize>, seen: Option<&Path>, scratch: 
     if !matches!(code, Some(0 | 1)) { return Err("crashes".into()) }
     Ok(format!("{code:?}\n{text}"))
 }
-const CHECKS: usize = 11;
+const CHECKS: usize = 15;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();

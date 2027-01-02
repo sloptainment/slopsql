@@ -575,6 +575,16 @@ impl<'c> Planner<'c> {
         }
     }
 
+    /// An expression as it was written, which goes on to the next word: a comment after it is part of its name.
+    fn words(&self, (a, b): (usize, usize)) -> String {
+        let (Some(s), Some(mut t)) = (self.sql.get(a..b), self.sql.get(b..)) else { return String::new() };
+        let from = t.len();
+        loop {
+            t = t.trim_start();
+            if t.starts_with("--") { t = t.find('\n').map_or("", |i| &t[i..]) } else if t.starts_with("/*") { t = t[2..].find("*/").map_or("", |i| &t[i + 4..]) } else { break }
+        }
+        if t.len() == from { s.trim().into() } else { self.sql[a..b + from - t.len()].trim().into() }
+    }
     /// Adds the sources of a FROM to a scope, with their conditions.
     #[allow(clippy::type_complexity)]
     fn from(&mut self, f: &From, s: &mut Scope, levels: &mut Vec<Level>, conds: &mut Vec<(Expr, Option<usize>)>) -> Res<()> {
@@ -763,7 +773,7 @@ impl<'c> Planner<'c> {
                 Out::Star => star(None)?,
                 Out::Of(n) => star(Some(n))?,
                 Out::Expr(e, n) => {
-                    let name = n.clone().unwrap_or_else(|| match &e.k { Ex::Id(v, _) => { let last = &v[v.len() - 1]; s.srcs.iter().find_map(|x| x.cols.iter().find(|c| same(&c.name, last)).map(|c| c.name.clone())).unwrap_or_else(|| if ["rowid", "oid", "_rowid_"].iter().any(|w| same(w, last)) { s.srcs.iter().filter(|x| v.len() < 2 || same(&x.name, &v[v.len() - 2])).find_map(|x| x.alias.clone()).unwrap_or(last.clone()) } else { self.sql.get(e.at.0..e.at.1).unwrap_or(last).to_string() }) } _ => self.sql.get(e.at.0..e.at.1).unwrap_or("").trim().to_string() });
+                    let name = n.clone().unwrap_or_else(|| match &e.k { Ex::Id(v, _) => { let last = &v[v.len() - 1]; s.srcs.iter().find_map(|x| x.cols.iter().find(|c| same(&c.name, last)).map(|c| c.name.clone())).unwrap_or_else(|| if ["rowid", "oid", "_rowid_"].iter().any(|w| same(w, last)) { s.srcs.iter().filter(|x| v.len() < 2 || same(&x.name, &v[v.len() - 2])).find_map(|x| x.alias.clone()).unwrap_or(last.clone()) } else { self.sql.get(e.at.0..e.at.1).unwrap_or(last).to_string() }) } _ => self.words(e.at) });
                     outs.push((e.clone(), name, None));
                 }
             }
@@ -785,6 +795,7 @@ impl<'c> Planner<'c> {
         let aliases = std::mem::take(&mut *s.aliases.borrow_mut());
         for (e, _, x) in &outs { let (x, m) = match x { Some((x, m)) => { reads(x, &mut |r| { s.used.borrow_mut().insert(r); }); (x.clone(), *m) } None => match self.expr(e, &s) { Err(e) if exists && e.message.starts_with("misuse of aggregate: ") => { s.agg_ok.set(true); s.win_ok.set(true); (X::Lit(Null), PLAIN) } r => r? } }; if matches!(x, X::Row(_)) || (Self::width(&x) > 1) { return err(format!("sub-select returns {} columns - expected 1", Self::width(&x))) } out.push(x); meta.push(m) }
         *s.aliases.borrow_mut() = aliases;
+        if q.having.is_some() && !grouped && s.aggs.borrow().is_empty() { return err("HAVING clause on a non-aggregate query") }
         let having = match &q.having { Some(h) => { s.win_ok.set(false); let x = self.x(h, &s)?; s.win_ok.set(true); Some(x) } None => None };
         let (mut extra, mut sorts) = (vec![], vec![]);
         // sorting does not make a query one about groups
@@ -881,6 +892,18 @@ impl<'c> Planner<'c> {
         let outer = core.levels.iter().any(|l| l.left || l.right);
         let sizes: Vec<f64> = (0..n).map(|i| { let l = std::mem::replace(&mut core.levels[i], self.level(Source::Cte(0), 0, 0)); let s = self.size(&l); core.levels[i] = l; s }).collect();
         let (mut done, mut place) = (0u128, vec![]);
+        // a function takes the arguments it was not given from conditions on its hidden columns
+        for (me, l) in core.levels.iter_mut().enumerate() {
+            let Source::Func(n, a) = &mut l.src else { continue };
+            let cols = super::pragma::columns(n);
+            let first = cols.iter().take_while(|c| !c.1).count();
+            let range = l.base..l.base + l.width + 1;
+            for k in first + a.len()..cols.len() {
+                let free = |x: &X| { let mut y = simple(x); reads(x, &mut |r| y &= !range.contains(&r)); y };
+                let Some(x) = tests.iter().filter(|(_, t, _)| t.is_none() && !l.left || *t == Some(me)).find_map(|(x, ..)| match x { X::Cmp(Op::Eq, a, b, ..) => match (&**a, &**b) { (X::Reg(r), y) | (y, X::Reg(r)) if *r == l.base + k && free(y) => Some(y.clone()), _ => None }, _ => None }) else { break };
+                a.push(x);
+            }
+        }
         // function arguments need the sources they mention
         let args: Vec<u128> = core.levels.iter().map(|l| if let Source::Func(_, a) = &l.src { a.iter().fold(0, |m, x| m | mask(x)) } else { 0 }).collect();
         for _ in 0..n {
@@ -1120,7 +1143,9 @@ fn mentions(q: &Select, n: &str) -> bool { format!("{q:?}").to_ascii_lowercase()
 fn whole(sub: Rc<Sub>, n: usize, p: &mut Planner) -> Core_ {
     let base = p.take(n + 1);
     let colls = sub.sel.meta.iter().map(|m| m.coll.map_or(Collation::Binary, |c| c.0)).collect();
-    let l = p.level(Source::Query(sub), base, n);
+    let reals = if matches!(sub.sel.body, Body::Compound(..)) { (0..n).filter(|i| sub.sel.meta[*i].aff == Some(Aff::Real)).collect() } else { vec![] };
+    let mut l = p.level(Source::Query(sub), base, n);
+    l.reals = reals;
     Core_ { levels: vec![l], out: (0..n).map(|i| X::Reg(base + i)).collect(), colls, ..Core_::default() }
 }
 fn core_reads(c: &Core_, f: &mut dyn FnMut(usize), steady: &mut bool) {

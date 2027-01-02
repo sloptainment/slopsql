@@ -74,7 +74,7 @@ pub struct Conn {
     /// is there something in a schema that takes a large stack?
     steep: bool,
     cache: HashMap<Rc<str>, Rc<Prog>>, /** changes with any schema */ gen: u64,
-    programs: HashMap<(usize, u8, u8), Rc<Vec<Prog>>>, depth: usize, /** triggers that are running */ firing: Vec<usize>, scraps: Option<exec::Scraps>, shapes: shape::Shapes, /** is there an index on some rows only? then plans depend on values */ partial: bool, settings: HashMap<String, String>,
+    programs: HashMap<(usize, u8, u8), Rc<Vec<Prog>>>, /** triggers that are being compiled */ making: Vec<(usize, u8, u8)>, depth: usize, /** triggers that are running */ firing: Vec<usize>, scraps: Option<exec::Scraps>, shapes: shape::Shapes, /** is there an index on some rows only? then plans depend on values */ partial: bool, settings: HashMap<String, String>,
 }
 
 impl Conn {
@@ -83,7 +83,7 @@ impl Conn {
     fn with(main: File) -> Conn {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         let db = |name: &str, file| Db { name: name.into(), file, schema: Rc::default(), seen: None };
-        Conn { dbs: vec![db("main", main), db("temp", File::memory())], world: func::World { changes: 0, total: 0, last: 0, now: 0, seed: t | 1, case: false }, tx: false, saves: vec![], careful: true, marked: vec![], loose: false, due: vec![], later: vec![], foreign_keys: false, recursive: false, defer: false, read_only: false, no_check: false, steep: false, stop: Default::default(), ticks: 0, cache: HashMap::new(), gen: 0, programs: HashMap::new(), depth: 0, firing: vec![], scraps: None, shapes: shape::Shapes::default(), partial: false, settings: HashMap::new() }
+        Conn { dbs: vec![db("main", main), db("temp", File::memory())], world: func::World { changes: 0, total: 0, last: 0, now: 0, seed: t | 1, case: false }, tx: false, saves: vec![], careful: true, marked: vec![], loose: false, due: vec![], later: vec![], foreign_keys: false, recursive: false, defer: false, read_only: false, no_check: false, steep: false, stop: Default::default(), ticks: 0, cache: HashMap::new(), gen: 0, programs: HashMap::new(), making: vec![], depth: 0, firing: vec![], scraps: None, shapes: shape::Shapes::default(), partial: false, settings: HashMap::new() }
     }
     pub fn changes(&self) -> i64 { self.world.changes }
     pub fn total_changes(&self) -> i64 { self.world.total }
@@ -192,7 +192,7 @@ impl Conn {
         self.world.now = 0;
         self.careful = true;
         let later = self.later.len();
-        let r = self.refresh().and_then(|_| f(self)).and_then(|x| { if !self.due.is_empty() { if let Err(e) = self.settle_due() { self.world.total -= self.world.changes; return Err(e) } } Ok(x) });
+        let r = self.refresh().and_then(|_| f(self)).and_then(|x| { if !self.due.is_empty() { if let Err(e) = self.settle_due() { self.world.total -= self.world.changes; self.world.changes = 0; return Err(e) } } Ok(x) });
         match r {
             Ok(x) => { for d in std::mem::take(&mut self.marked) { self.dbs[d].file.unmark() } self.loose = false; if !self.tx { self.commit()? } Ok(x) }
             Err(e) => {
@@ -285,7 +285,9 @@ impl Conn {
         let careful = match &kind { Kind::Select(_) => false, Kind::Insert(i) => p.c.insert_careful(i), Kind::Change(c) => p.c.change_careful(c) };
         let schema = p.looked_at.iter().any(|t| t.1 == 1);
         let takes = if let Kind::Select(s) = &kind { s.takes() } else { None };
-        Ok(Prog { steep: stack::is_big() || p.far, takes, schema, careful, kind, regs: p.regs, plans: std::mem::take(&mut p.cte_log), names: names.into(), writes, gen })
+        let (steep, regs, plans) = (stack::is_big() || p.far, p.regs, std::mem::take(&mut p.cte_log));
+        self.foresee(&kind)?;
+        Ok(Prog { steep, takes, schema, careful, kind, regs, plans, names: names.into(), writes, gen })
     }
     fn data(&mut self, s: &Stmt, sql: &str, text: &str, binds: &[Cell]) -> Res<Outcome> {
         let p = Rc::new(self.compile(s, sql, None, 0, false, None)?);
