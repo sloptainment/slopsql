@@ -17,10 +17,12 @@ type Go<'s> = &'s mut dyn FnMut(&mut Run) -> Res<bool>;
 pub type Map<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<crate::earley::Fx>>;
 
 /// Everything one statement needs while it runs.
-pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, /** what the statement says to do about conflicts */ pub or: Option<Conflict>, /** rows changed so far */ pub counted: i64, partners: HashMap<usize, HashSet<usize>>, /** the query that groups what is being read */ groups: Option<Box<Groups>>, bar: Option<Box<Bar>>, /** buffers */ pub b: Scraps }
+pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, /** answers of queries that read rows of others, by what they read */ memos: Map<usize, Memo>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, /** what the statement says to do about conflicts */ pub or: Option<Conflict>, /** rows changed so far */ pub counted: i64, partners: HashMap<usize, HashSet<usize>>, /** the query that groups what is being read */ groups: Option<Box<Groups>>, bar: Option<Box<Bar>>, /** buffers */ pub b: Scraps }
 /// Buffers that go from one statement to the next, for their memory.
 #[derive(Default)]
 pub struct Scraps { regs: Vec<Cell>, pub lay: Vec<(u64, u32)>, pub open: Vec<u32>, /** new numbers for a record: where, and their bytes */ pub poke: Vec<(usize, [u8; 8], usize)>, /** buffers */ pub lay2: Vec<(u64, u32)>, pub rec: Vec<u8>, pub out: Vec<u8>, pub spare: (Vec<Cell>, Vec<Cell>), pub keys: Vec<Cell> }
+#[derive(Default)]
+struct Memo { by: HashMap<Vec<u8>, Rc<Vec<Row>>>, hits: u32, misses: u32, /** it does not pay */ off: bool }
 struct Hash { /** the table it is from */ table: Option<(usize, u32)>, rows: Vec<Row>, index: HashMap<Vec<u8>, Vec<u32>> }
 
 pub fn sort_cmp(a: &Cell, b: &Cell, desc: bool, first: bool, c: Collation) -> Ordering {
@@ -35,7 +37,7 @@ impl<'c> Run<'c> {
     pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { let mut b = c.scraps.take().unwrap_or_default();
         let mut r = std::mem::take(&mut b.regs);
         r.resize(regs, Null);
-        Run { c, regs: r, b, binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, or: None, counted: 0, partners: HashMap::new(), groups: None, bar: None }
+        Run { c, regs: r, b, binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), memos: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, or: None, counted: 0, partners: HashMap::new(), groups: None, bar: None }
     }
     /// Leaves the buffers for the next statement.
     pub fn done(mut self) { self.regs.clear(); self.b.regs = self.regs; self.c.scraps = Some(self.b) }
@@ -126,7 +128,25 @@ impl<'c> Run<'c> {
         })
     }
     /// The rows of a query, at most `most` if given; kept if they cannot change.
+    /// The answer of a query that reads rows of others, unless it was asked the same before.
+    fn remembered(&mut self, q: &Sub, with: &[Cell], f: impl FnOnce(&mut Run) -> Res<Rc<Vec<Row>>>) -> Res<Rc<Vec<Row>>> {
+        if !q.steady || self.changing || self.memos.get(&q.id).is_some_and(|m| m.off) { return f(self) }
+        let mut key = vec![];
+        crate::sqlite::encode_into(q.outer.iter().map(|r| &self.regs[*r]).chain(with), false, &mut key);
+        if let Some(m) = self.memos.get_mut(&q.id) { if let Some(r) = m.by.get(&key) { m.hits += 1; return Ok(r.clone()) } }
+        let r = f(self)?;
+        let m = self.memos.entry(q.id).or_default();
+        m.misses += 1;
+        if m.misses >= 64 && m.hits < m.misses / 4 { *m = Memo { off: true, ..Memo::default() }; return Ok(r) }
+        if m.by.len() >= 1000 { m.by.clear() }
+        if r.len() <= 1000 { m.by.insert(key, r.clone()); }
+        Ok(r)
+    }
     fn rows(&mut self, q: &Rc<Sub>, most: Option<usize>) -> Res<Rc<Vec<Row>>> {
+        if !q.outer.is_empty() { return self.remembered(q, &[], |run| run.rows_(q, most)) }
+        self.rows_(q, most)
+    }
+    fn rows_(&mut self, q: &Rc<Sub>, most: Option<usize>) -> Res<Rc<Vec<Row>>> {
         let keep = q.steady && q.outer.is_empty();
         if keep { if let Some(r) = self.subs.get(&q.id) { return Ok(r.clone()) } }
         let mut out = vec![];
@@ -152,6 +172,10 @@ impl<'c> Run<'c> {
             if !v.iter().any(|c| matches!(c, Null)) { if set.0.contains(&key(&v)) { return Ok(int(!not)) } if !set.1 { return Ok(int(not)) } if v.len() == 1 { return Ok(Null) } }
             if v.len() == 1 { return Ok(Null) }
         }
+        let r = self.remembered(q, &v, |run| Ok(Rc::new(vec![Row::from([run.in_rows(not, &v, q, how)?])])))?;
+        Ok(r[0][0].clone())
+    }
+    fn in_rows(&mut self, not: bool, v: &[Cell], q: &Rc<Sub>, how: &[(Option<Aff>, Collation)]) -> Res<Cell> {
         let (mut hit, mut null) = (false, false);
         self.select(&q.sel, &mut |_, r| {
             let mut t = Some(true);
@@ -411,7 +435,7 @@ impl<'c> Run<'c> {
     /// The rows of a source that is not a table. `None` if it should be run on the spot.
     fn stored(&mut self, l: &Level) -> Res<Option<Rc<Vec<Row>>>> {
         Ok(Some(match &l.src {
-            Source::Query(q) => { if q.steady && q.outer.is_empty() && !self.subs.contains_key(&q.id) && (!self.seen.insert(q.id) || self.changing) || self.subs.contains_key(&q.id) { self.rows(q, None)? } else { return Ok(None) } }
+            Source::Query(q) => { if q.steady && q.outer.is_empty() && !self.subs.contains_key(&q.id) && (!self.seen.insert(q.id) || self.changing) || self.subs.contains_key(&q.id) { self.rows(q, None)? } else if q.steady && !q.outer.is_empty() && !self.changing && !self.seen.insert(q.id) { self.rows(q, None)? } else { return Ok(None) } }
             Source::Cte(id) => self.cte(*id)?,
             Source::Func(n, a) => { let mut v = vec![]; for x in a { v.push(self.eval(x)?) } Rc::new(match *n { "json_each" | "json_tree" => json::rows(&v, *n == "json_tree").or_else(fail)?.into_iter().map(|mut r| { r.push(v.first().cloned().unwrap_or(Null)); r.push(v.get(1).cloned().unwrap_or(Null)); r.into() }).collect(), n => super::pragma::rows(self.c, n, &v)?.into_iter().map(Row::from).collect() }) }
             Source::Table(_) => unreachable!(),
