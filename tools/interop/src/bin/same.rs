@@ -37,7 +37,7 @@ fn run() {
                 if sql.is_empty() || sql == ";" { continue }
                 all += 1;
                 let b = lite(&c, sql);
-                let a: Answer = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.step(sql, 0, &[]).1)) { Ok(Some(Ok(o))) => Ok((o.names, o.rows.iter().map(|r| r.iter().map(show).collect::<Vec<_>>().join("|")).collect())), Ok(Some(Err(e))) => Err(e.message), Ok(None) => Ok((vec![], vec![])), Err(_) => { s = Conn::memory(); Err("PANIC".into()) } };
+                let a: Answer = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.step(sql, 0, &[]).1)) { Ok(Some(Ok(o))) => Ok((o.names, o.rows.iter().map(|r| r.iter().map(show).collect::<Vec<_>>().join("|")).collect())), Ok(Some(Err(e))) => Err(e.message.clone()), Ok(None) => Ok((vec![], vec![])), Err(_) => { s = Conn::memory(); Err("PANIC".into()) } };
                 let ok = match (&a, &b) { (Ok(x), Ok(y)) => x == y && (x.0.is_empty().then(|| (s.changes(), s.last_insert_rowid())) == x.0.is_empty().then(|| (c.changes() as i64, c.last_insert_rowid()))), (Err(x), Err(y)) => { if x != y { text += 1; if !quiet { println!("~ {sql}\n    slopsql: {x}\n    SQLite:  {y}") } } x != "PANIC" } _ => false };
                 if ok { same += 1; continue }
                 if let (Ok((n, x)), Ok((_, y))) = (&a, &b) { if n.len() > 3 && x.len() == y.len() {

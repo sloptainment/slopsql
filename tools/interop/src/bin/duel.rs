@@ -26,7 +26,7 @@ fn lite(c: &Connection, sql: &str) -> Answer {
     Ok(out)
 }
 fn slop(c: &mut Conn, sql: &str) -> Answer {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.query(sql, &[]))) { Ok(Ok(o)) => Ok(o.rows.iter().map(|r| r.iter().map(show).collect::<Vec<_>>().join("|")).collect()), Ok(Err(e)) => Err(e.message), Err(_) => Err("PANIC".into()) }
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.query(sql, &[]))) { Ok(Ok(o)) => Ok(o.rows.iter().map(|r| r.iter().map(show).collect::<Vec<_>>().join("|")).collect()), Ok(Err(e)) => Err(e.message.clone()), Err(_) => Err("PANIC".into()) }
 }
 
 struct T { name: String, cols: Vec<String>, rowid: bool }

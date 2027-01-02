@@ -239,6 +239,21 @@ impl Conn {
         let (mut all, mut keys, mut key): (Vec<u8>, Vec<(u64, u64, usize, usize, bool)>, Vec<Cell>) = (vec![], vec![], vec![]);
         let (p0, p1) = (ix.parts[0], ix.parts.get(1).copied().unwrap_or_default());
         let plain = self.dbs[db].file.old_records();
+        // where the columns are in a record, if they all are, and nothing has to be worked out
+        let from: Option<Vec<Option<usize>>> = if filter.is_some() || t.clustered.is_some() { None } else { ix.cols.iter().map(|(k, _)| match k { Key::Rowid => Some(None), Key::Col(c) if Some(*c) == t.alias => Some(None), Key::Col(c) => t.stored.iter().position(|s| s == c).filter(|_| t.cols[*c].default.is_none()).map(Some), Key::Expr(_) => None }).collect() };
+        if let Some(from) = from {
+            let mut lay = vec![(0, 0); t.stored.len()];
+            self.dbs[db].file.scan(t.root, &mut |id, d| {
+                let n = crate::sqlite::layout(d, &mut lay)?;
+                let rowid = Int(id);
+                let at = all.len();
+                crate::sqlite::compose(d, &lay[..n], from.iter().map(|p| match p { Some(p) => crate::sqlite::Piece::Column(*p), None => crate::sqlite::Piece::Value(&rowid) }), plain, &mut all);
+                let col = |k: usize| match from.get(k) { None => Null, Some(None) => Int(id), Some(Some(p)) => if *p < n { crate::sqlite::value(lay[*p].0, crate::sqlite::body(d, lay[*p])) } else { Null } };
+                let (x, y) = (col(0), col(1));
+                keys.push((crate::sqlite::hint(&x, p0), crate::sqlite::hint(&y, p1), at, all.len(), crate::sqlite::exact(&x)));
+                Ok(true)
+            })?;
+        } else {
         super::Run::new(self, regs, Rc::from([]), vec![]).read(&l, &mut |run| {
             if let Some(f) = &filter { if !run.holds(f)? { return Ok(true) } }
             key.clear();
@@ -248,6 +263,7 @@ impl Conn {
             keys.push((crate::sqlite::hint(&key[0], p0), key.get(1).map_or(0, |k| crate::sqlite::hint(k, p1)), at, all.len(), crate::sqlite::exact(&key[0])));
             Ok(true)
         })?;
+        }
         let full = |a: &(u64, u64, usize, usize, bool), b: &(u64, u64, usize, usize, bool), n: usize| { let k = |x: &(u64, u64, usize, usize, bool)| decode(&all[x.2..x.3]).unwrap_or_default(); let (a, b) = (k(a), k(b)); crate::sqlite::compare_keys(&a[..n.min(a.len())], &b[..n.min(b.len())], &ix.parts) };
 // with two whole numbers in front, and the second the row id, nothing else needs a look
         if keys.iter().all(|k| k.4) && ix.cols.len() == 2 && matches!(ix.cols[1].0, Key::Rowid) && { keys.sort_unstable_by_key(|k| (k.0 as u128) << 64 | k.1 as u128); keys.is_sorted_by(|a, b| (a.0, a.1) < (b.0, b.1)) } {} else { keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| if a.4 && b.4 && a.1 != b.1 { a.1.cmp(&b.1) } else { full(a, b, usize::MAX) })) }

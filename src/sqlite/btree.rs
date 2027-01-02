@@ -464,20 +464,44 @@ impl File {
     }
     /// Fills an empty index with keys that come in order, each as a record and its number for searches.
     pub fn fill_index<'k>(&mut self, root: u32, keys: impl Iterator<Item = (u64, &'k [u8])>) -> Res<()> {
-        let mut leaf = root;
+        // the last page of each level, the leaves first; a page that is full goes below the next level
+        let room = self.room;
+        let fresh = |leaf: bool| { let mut n = Node::empty(false, leaf, room); n.data.reserve(room + 1100); n.at.reserve(room / 12); let _ = n.keys.set(Vec::with_capacity(room / 12)); n };
+        let mut edge = vec![fresh(true)];
+        let most = local(room as u64, room, false).max((room - 12) * 64 / 255 - 23);
         for (h, rec) in keys {
-            let i = self.node(leaf)?.len();
-            self.add_key(leaf, i, h, rec)?;
-            let n = self.node(leaf)?;
-            if n.live <= n.space(leaf) { continue }
-            // down the right edge
-            let (mut path, mut p) = (Path::new(), root);
-            loop { let n = self.node(p)?; path.push(p, n.len())?; if n.leaf { break } p = n.right }
-            self.settle(&path)?;
-            leaf = root;
-            loop { let n = self.node(leaf)?; if n.leaf { break } leaf = n.right }
+            let mut head = [0u8; 9];
+            let k = put_varint(rec.len() as u64, &mut head);
+            let n = edge[0].len();
+            if rec.len() <= most && rec.len() <= local(rec.len() as u64, room, false) { edge[0].add(n, 0, h, &head[..k], rec) } else {
+                let (l, next) = self.spill(false, rec)?;
+                let cell = [&head[..k], &rec[..l]].concat();
+                edge[0].add(n, 0, h, &cell, &next);
+            }
+            let mut d = 0;
+            // the key that is too much separates the page from the next one
+            while edge[d].live > edge[d].space(2) {
+                let n = &mut edge[d];
+                let i = n.len() - 1;
+                let r = n.raw(i)?;
+                let (cell, h) = (n.data[r.start..r.end].to_vec(), n.keys.get().map_or(0, |k| k[i]));
+                if !n.leaf { n.right = n.left(i) }
+                n.remove(i)?;
+                let full = std::mem::replace(n, fresh(d == 0));
+                let p = self.new_node(full)?;
+                d += 1;
+                if d == edge.len() { edge.push(fresh(false)) }
+                let up = &mut edge[d];
+                up.add(up.len(), p, h, &cell, &[]);
+            }
         }
-        Ok(())
+        let (mut below, top) = (0, edge.len() - 1);
+        for (d, mut n) in edge.into_iter().enumerate() { if d > 0 { n.right = below } if d == top { self.set_node(root, n) } else { below = self.new_node(n)? } }
+        if top == 0 { return Ok(()) }
+        // the last pages may have little in them
+        let (mut path, mut p) = (Path::new(), root);
+        loop { let n = self.node(p)?; path.push(p, n.len())?; if n.leaf { break } p = n.right }
+        self.settle(&path)
     }
     pub fn delete_key(&mut self, root: u32, key: &[Cell], parts: &[Part]) -> Res<bool> {
         let (mut path, hit) = self.seek(root, key, parts)?;
