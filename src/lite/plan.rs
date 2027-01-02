@@ -746,7 +746,7 @@ impl<'c> Planner<'c> {
             for (i, e) in q.group.iter().enumerate() {
                 let (mut g, mut coll) = (e, None);
                 while let Ex::Collate(x, c) = &g.k { coll = Some(collation(c)?); g = x }
-                let (x, m) = match &g.k { _ if ordinal(g).is_some() => { let n = &ordinal(g).expect("checked"); if *n < 1 || *n as usize > outs.len() { return err(format!("{} GROUP BY term out of range - should be between 1 and {}", nth(i + 1), outs.len())) } let o = &outs[*n as usize - 1]; match &o.2 { Some(x) => x.clone(), None => self.expr(&o.0, &s).map_err(|e| if e.message.starts_with("misuse of aggregate") { super::Err { message: "aggregate functions are not allowed in the GROUP BY clause".into(), ..e } } else { e })? } } _ => self.expr(g, &s)? };
+                let (x, m) = match &g.k { _ if ordinal(g).is_some() => { let n = &ordinal(g).expect("checked"); if *n < 1 || *n as usize > outs.len() { return err(format!("{} GROUP BY term out of range - should be between 1 and {}", nth(i + 1), outs.len())) } let o = &outs[*n as usize - 1]; match &o.2 { Some(x) => x.clone(), None => self.expr(&o.0, &s).map_err(|e| if e.message.starts_with("misuse of aggregate") { super::Fault { message: "aggregate functions are not allowed in the GROUP BY clause".into(), ..(*e.of).clone() }.into() } else { e })? } } _ => self.expr(g, &s)? };
                 keys.push(x);
                 colls.push(coll.or(m.coll.map(|c| c.0)).unwrap_or(Collation::Binary));
             }

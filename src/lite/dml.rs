@@ -4,7 +4,7 @@ use super::exec::{as_rowid, Run, Sink};
 use super::plan::*;
 use super::schema::*;
 use super::value::*;
-use super::{fail, parse, Conn, Err, Kind, Prog, Res};
+use super::{fail, parse, Conn, Err, Fault, Kind, Prog, Res};
 use crate::sqlite::{compare_start, decode, encode, encode_into, Cell, Collation, Cursor};
 use std::rc::Rc;
 
@@ -26,7 +26,7 @@ struct Ret { out: Vec<X>, names: Vec<String> }
 impl InsertPlan { pub fn ret_names(&self) -> Vec<String> { self.ret.as_ref().map_or(vec![], |r| r.names.clone()) } pub fn db(&self) -> usize { self.to.t.db } }
 impl ChangePlan { pub fn ret_names(&self) -> Vec<String> { self.ret.as_ref().map_or(vec![], |r| r.names.clone()) } pub fn db(&self) -> usize { self.to.t.db } }
 
-fn constraint(code: i32, m: String, how: Conflict) -> Err { Err { code, message: m, how: Some(how) } }
+fn constraint(code: i32, m: String, how: Conflict) -> Err { Fault { code, message: m, how: Some(how) }.into() }
 
 impl Planner<'_> {
     fn target(&mut self, t: &Rc<Table>) -> Res<Target> {
@@ -398,9 +398,9 @@ impl Run<'_> {
         if t.auto {
             let seq = self.sequence(t)?.map_or(0, |s| s.1);
             let m = last.unwrap_or(0).max(seq);
-            return if m == i64::MAX { Err(Err { code: 13, message: "database or disk is full".into(), how: None }) } else { Ok(m + 1) };
+            return if m == i64::MAX { Err(Fault { code: 13, message: "database or disk is full".into(), how: None }.into()) } else { Ok(m + 1) };
         }
-        match last { None => Ok(1), Some(i64::MAX) => { for _ in 0..100 { let i = self.c.world.random() & (i64::MAX >> 1); if i > 0 && !self.c.dbs[t.db].file.has(t.root, i)? { return Ok(i) } } Err(Err { code: 13, message: "database or disk is full".into(), how: None }) } Some(i) => Ok(i + 1) }
+        match last { None => Ok(1), Some(i64::MAX) => { for _ in 0..100 { let i = self.c.world.random() & (i64::MAX >> 1); if i > 0 && !self.c.dbs[t.db].file.has(t.root, i)? { return Ok(i) } } Err(Fault { code: 13, message: "database or disk is full".into(), how: None }.into()) } Some(i) => Ok(i + 1) }
     }
     /// The row of sqlite_sequence for a table, and its number.
     fn sequence(&mut self, t: &Table) -> Res<Option<(i64, i64)>> {
@@ -431,7 +431,7 @@ impl Run<'_> {
             self.regs[to.new + i] = apply(v, c.aff);
         }
         let mut id = match (p.rowid, t.alias) { (Some(k), _) => r[k].clone(), (_, Some(a)) => self.regs[to.new + a].clone(), _ => Null };
-        if t.clustered.is_none() && t.view.is_none() && !matches!(id, Null | Int(_)) { match as_rowid(&id) { Some(i) => id = Int(i), None => return Err(Err { code: 20, message: "datatype mismatch".into(), how: None }) } }
+        if t.clustered.is_none() && t.view.is_none() && !matches!(id, Null | Int(_)) { match as_rowid(&id) { Some(i) => id = Int(i), None => return Err(Fault { code: 20, message: "datatype mismatch".into(), how: None }.into()) } }
         if fires {
             self.regs[to.new + n] = if matches!(id, Null) { Int(-1) } else { id.clone() };
             if let (Some(a), true) = (t.alias, matches!(id, Null)) { self.regs[to.new + a] = Int(-1) }
@@ -629,7 +629,7 @@ impl Run<'_> {
         for (c, x) in set {
             let v = match vals { Some(v) => { let X::Lit(Int(i)) = x else { unreachable!() }; v[*i as usize].clone() } None => self.eval(x)? };
             if *c == n || Some(*c) == t.alias {
-                let Some(i) = as_rowid(&v) else { return Err(Err { code: 20, message: "datatype mismatch".into(), how: None }) };
+                let Some(i) = as_rowid(&v) else { return Err(Fault { code: 20, message: "datatype mismatch".into(), how: None }.into()) };
                 new[n] = Int(i);
                 if let Some(a) = t.alias { new[a] = Int(i) }
             } else { new[*c] = apply(v, t.cols[*c].aff) }
@@ -692,7 +692,7 @@ impl Run<'_> {
         Ok(done)
     }
     fn gather(&mut self, p: &ChangePlan, rows: &mut Vec<super::Row>) -> Res<()> {
-        let num = |run: &mut Self, x: &Option<X>| -> Res<Option<i64>> { match x { Some(x) => { let v = run.eval(x)?; match apply(v, Aff::Numeric) { Int(i) => Ok(Some(i)), _ => Err(Err { code: 20, message: "datatype mismatch".into(), how: None }) } } None => Ok(None) } };
+        let num = |run: &mut Self, x: &Option<X>| -> Res<Option<i64>> { match x { Some(x) => { let v = run.eval(x)?; match apply(v, Aff::Numeric) { Int(i) => Ok(Some(i)), _ => Err(Fault { code: 20, message: "datatype mismatch".into(), how: None }.into()) } } None => Ok(None) } };
         let (limit, skip) = (num(self, &p.limit)?, num(self, &p.offset)?);
         self.plain_core(&p.source, &mut |_, r| { rows.push(r.into()); Ok(true) })?;
         if !p.order.is_empty() { rows.sort_by(|a, b| p.order.iter().map(|o| super::exec::sort_cmp(&a[o.x], &b[o.x], o.desc, o.first, o.coll)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)) }
@@ -726,7 +726,7 @@ impl Run<'_> {
             self.c.depth += 1;
             self.c.firing.push(key.0);
             let last = self.c.world.last;
-            let r = (|| {
+            let r = (|| -> Res<()> {
                 for (i, p) in progs.iter().enumerate() {
                     let mut ok = true;
                     let changes = self.c.start(p, frame.clone(), Rc::from([]), &mut |_, r| { if i == 0 { ok = truth(&r[0]) == Some(true) } Ok(true) })?;
@@ -738,7 +738,7 @@ impl Run<'_> {
             self.c.world.last = last;
             self.c.depth -= 1;
             self.c.firing.pop();
-            match r { Err(Err { how: Some(Conflict::Ignore), code: 1, .. }) => return Ok(false), r => r? }
+            match r { Err(e) if e.how == Some(Conflict::Ignore) && e.code == 1 => return Ok(false), r => r? }
         }
         Ok(true)
     }

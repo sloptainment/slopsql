@@ -244,7 +244,7 @@ impl Conn {
         })?;
         let full = |a: &(u64, u64, usize, usize, bool), b: &(u64, u64, usize, usize, bool), n: usize| { let k = |x: &(u64, u64, usize, usize, bool)| decode(&all[x.2..x.3]).unwrap_or_default(); let (a, b) = (k(a), k(b)); crate::sqlite::compare_keys(&a[..n.min(a.len())], &b[..n.min(b.len())], &ix.parts) };
         keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| if a.4 && b.4 && a.1 != b.1 { a.1.cmp(&b.1) } else { full(a, b, usize::MAX) }));
-        if ix.unique.is_some() { if let Some(_w) = keys.windows(2).find(|w| w[0].0 == w[1].0 && full(&w[0], &w[1], ix.own).is_eq() && !decode(&all[w[0].2..w[0].3]).unwrap_or_default()[..ix.own].iter().any(|c| matches!(c, Null))) { let c: Vec<String> = ix.cols[..ix.own].iter().filter_map(|k| if let Key::Col(i) = k.0 { Some(format!("{}.{}", t.name, t.cols[i].name)) } else { None }).collect(); return Err(super::Err { code: 2067, message: format!("UNIQUE constraint failed: {}", if c.len() < ix.own { format!("index '{}'", ix.name) } else { c.join(", ") }), how: None }) } }
+        if ix.unique.is_some() { if let Some(_w) = keys.windows(2).find(|w| w[0].0 == w[1].0 && full(&w[0], &w[1], ix.own).is_eq() && !decode(&all[w[0].2..w[0].3]).unwrap_or_default()[..ix.own].iter().any(|c| matches!(c, Null))) { let c: Vec<String> = ix.cols[..ix.own].iter().filter_map(|k| if let Key::Col(i) = k.0 { Some(format!("{}.{}", t.name, t.cols[i].name)) } else { None }).collect(); return Err(super::Fault { code: 2067, message: format!("UNIQUE constraint failed: {}", if c.len() < ix.own { format!("index '{}'", ix.name) } else { c.join(", ") }), how: None }.into()) } }
         self.dbs[db].file.fill_index(ix.root, keys.iter().map(|k| (k.0, &all[k.2..k.3])))?;
         Ok(())
     }
@@ -357,8 +357,8 @@ impl Conn {
                 let _ = k;
                 let new = format!("{}{}", &t.sql[..a], t.sql[b..].trim_start_matches(if c > 0 { "" } else { " " }));
                 self.retext(db, &|e| (e.kind == "table" && same(&e.name, &old)).then(|| (e.name.clone(), e.table.clone(), Some(new.clone()))))?;
-                let now = self.table(Some(&self.dbs[db].name.clone()), &old).map_err(|e| super::Err { message: format!("error in table {old} after drop column: {}", e.message), ..e })?;
-                self.try_table(&now).map_err(|e| super::Err { message: format!("error in table {old} after drop column: {}", e.message), ..e })?;
+                let now = self.table(Some(&self.dbs[db].name.clone()), &old).map_err(|e| super::Fault { message: format!("error in table {old} after drop column: {}", e.message), ..(*e.of).clone() }).map_err(super::Err::from)?;
+                self.try_table(&now).map_err(|e| super::Fault { message: format!("error in table {old} after drop column: {}", e.message), ..(*e.of).clone() }).map_err(super::Err::from)?;
                 self.recheck(db, " after drop column")?;
                 if let Some(at) = t.stored.iter().position(|x| *x == c) {
                     let f = &mut self.dbs[db].file;

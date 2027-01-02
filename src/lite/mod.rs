@@ -23,15 +23,20 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 pub type Res<T> = Result<T, Err>;
-/// An error with SQLite's extended result code.
+/// An error.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Err { pub code: i32, pub message: String, /** what else it does, from ON CONFLICT or RAISE */ how: Option<Conflict> }
+pub struct Err { of: Box<Fault> }
+impl std::convert::From<Fault> for Err { #[cold] fn from(f: Fault) -> Err { Err { of: Box::new(f) } } }
+impl std::ops::Deref for Err { type Target = Fault; fn deref(&self) -> &Fault { &self.of } }
+/// What is wrong, with SQLite's extended result code.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fault { pub code: i32, pub message: String, /** what else it does, from ON CONFLICT or RAISE */ how: Option<Conflict> }
 impl std::fmt::Display for Err { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.message) } }
 impl std::error::Error for Err {}
 #[cold]
-fn fail<T>(m: impl Into<String>) -> Res<T> { Err(Err { code: 1, message: m.into(), how: None }) }
+fn fail<T>(m: impl Into<String>) -> Res<T> { Err(Fault { code: 1, message: m.into(), how: None }.into()) }
 impl std::convert::From<sqlite::Error> for Err {
-    fn from(e: sqlite::Error) -> Err { Err { code: match &e { sqlite::Error::Busy => 5, sqlite::Error::Corrupt(_) => 11, sqlite::Error::Unsupported(_) => 1, sqlite::Error::Io(_) => 10 }, message: e.to_string(), how: None } }
+    fn from(e: sqlite::Error) -> Err { Fault { code: match &e { sqlite::Error::Busy => 5, sqlite::Error::Corrupt(_) => 11, sqlite::Error::Unsupported(_) => 1, sqlite::Error::Io(_) => 10 }, message: e.to_string(), how: None }.into() }
 }
 
 /// Is this CREATE TABLE … WITHOUT ROWID?
@@ -188,7 +193,7 @@ impl Conn {
     }
     /// Before anything in a database changes.
     fn writing(&mut self, db: usize) -> Res<()> {
-        if self.read_only { return Err(Err { code: 8, message: "attempt to write a readonly database".into(), how: None }) }
+        if self.read_only { return Err(Fault { code: 8, message: "attempt to write a readonly database".into(), how: None }.into()) }
         let f = &mut self.dbs[db].file;
         if !f.in_write() {
             let before = f.epoch;
@@ -258,7 +263,7 @@ impl Conn {
     fn inner(&mut self, sql: &str, db: usize, binds: &[Cell]) -> Res<Vec<Row>> {
         let key: Rc<str> = format!("{db}\0{sql}").into();
         let p = match self.cache.get(&key).filter(|p| p.gen == self.gen) { Some(p) => p.clone(), None => {
-            let parse::Parsed { stmt: Some(s), .. } = parse::statement(sql, 0).map_err(|e| Err { code: 1, message: e.message, how: None })? else { return fail("nothing to run") };
+            let parse::Parsed { stmt: Some(s), .. } = parse::statement(sql, 0).map_err(|e| -> Err { Fault { code: 1, message: e.message, how: None }.into() })? else { return fail("nothing to run") };
             let p = Rc::new(self.compile(&s, sql, None, 0, false, Some(db))?);
             self.cache.insert(key, p.clone());
             p

@@ -148,7 +148,7 @@ pub fn index(c: &CreateIndex, text: &str, root: u32, t: &Table) -> Res<Index> {
 pub fn load(entries: &[crate::sqlite::Entry], db: usize, plain: bool) -> Res<Schema> {
     let mut s = Schema::default();
     let roots = |n: &str| entries.iter().find(|e| e.kind == "index" && same(&e.name, n)).map_or(0, |e| e.root);
-    let bad = |e: &crate::sqlite::Entry, m: String| super::Err { code: 11, message: format!("malformed database schema ({}) - {m}", e.name), how: None };
+    let bad = |e: &crate::sqlite::Entry, m: String| super::Fault { code: 11, message: format!("malformed database schema ({}) - {m}", e.name), how: None }.into();
     let read = |e: &crate::sqlite::Entry| -> Res<Option<Stmt>> { match &e.sql { Some(q) => parse::statement(q, 0).map(|p| p.stmt).map_err(|x| bad(e, x.message)), None => Ok(None) } };
     let mut build: Vec<(String, Table)> = vec![];
     for e in entries {
@@ -162,7 +162,7 @@ pub fn load(entries: &[crate::sqlite::Entry], db: usize, plain: bool) -> Res<Sch
     }
     for e in entries {
         let Some((_, t)) = build.iter_mut().find(|t| t.0 == e.table.to_lowercase()) else { continue };
-        match (&e.kind[..], read(e)?) { ("index", Some(Stmt::CreateIndex(c))) => { let i = index(&c, e.sql.as_deref().unwrap_or(""), e.root, t).map_err(|x| bad(e, x.message))?; t.indexes.push(Rc::new(i)) } ("trigger", Some(Stmt::CreateTrigger { t: g, .. })) => t.triggers.push(Rc::new(*g)), _ => {} }
+        match (&e.kind[..], read(e)?) { ("index", Some(Stmt::CreateIndex(c))) => { let i = index(&c, e.sql.as_deref().unwrap_or(""), e.root, t).map_err(|x| bad(e, x.message.clone()))?; t.indexes.push(Rc::new(i)) } ("trigger", Some(Stmt::CreateTrigger { t: g, .. })) => t.triggers.push(Rc::new(*g)), _ => {} }
     }
     for (n, mut t) in build {
         if plain {

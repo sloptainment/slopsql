@@ -4,7 +4,7 @@ use super::func::{self, hash_key, Acc, Agg};
 use super::plan::*;
 use super::schema::{Index, Table};
 use super::value::*;
-use super::{fail, json, Conn, Err, Res};
+use super::{fail, json, Conn, Err, Fault, Res};
 use crate::sqlite::{body, columns, compare, layout, value, whole_number, Cell, Collation, Cursor};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -41,12 +41,27 @@ impl<'c> Run<'c> {
                 match (p, q) { (Int(p), Int(q)) if *aff != Some(Aff::Text) => return Ok(holds(*op, p.cmp(q))), (Null, _) | (_, Null) if !matches!(op, Op::Is | Op::IsNot) => return Ok(false), (Text(p), Text(q)) if *c == Collation::Binary && !matches!(aff, Some(Aff::Numeric)) => return Ok(holds(*op, p.cmp(q))), _ => {} }
             }
         }
+        if let X::Cmp(op, a, b, aff, _) = x { if *aff != Some(Aff::Text) { if let (Some(p), Some(q)) = (self.whole(a), self.whole(b)) { return Ok(holds(*op, p.cmp(&q))) } } }
         Ok(truth(&self.eval(x)?) == Some(true))
     }
     fn cmp(op: Op, a: Cell, b: Cell, aff: Option<Aff>, c: Collation) -> Option<bool> {
         let null = matches!(a, Null) || matches!(b, Null);
         if null && !matches!(op, Op::Is | Op::IsNot) { return None }
         Some(holds(op, compare(&soften(a, aff), &soften(b, aff), c)))
+    }
+    /// The value of sums and the like of integers. `None` if it is anything else.
+    #[inline]
+    fn whole(&self, x: &X) -> Option<i64> {
+        match x {
+            X::Reg(r) => if let Int(i) = self.regs[*r] { Some(i) } else { None },
+            X::Lit(Int(i)) => Some(*i),
+            X::Bind(i) => if let Some(Int(i)) = self.binds.get(*i) { Some(*i) } else { None },
+            X::Bin(op, a, b) => {
+                let (a, b) = (self.whole(a)?, self.whole(b)?);
+                match op { Op::Add => a.checked_add(b), Op::Sub => a.checked_sub(b), Op::Mul => a.checked_mul(b), Op::Div if b != 0 => a.checked_div(b), Op::Rem if b != 0 => Some(a.wrapping_rem(b)), Op::BitAnd => Some(a & b), Op::BitOr => Some(a | b), _ => None }
+            }
+            _ => None,
+        }
     }
     pub fn eval(&mut self, x: &X) -> Res<Cell> {
         Ok(match x {
@@ -57,7 +72,7 @@ impl<'c> Run<'c> {
             X::And(a, b) => { let p = truth(&self.eval(a)?); if p == Some(false) { return Ok(Int(0)) } let q = truth(&self.eval(b)?); if q == Some(false) { Int(0) } else { logic(p.and(q)) } }
             X::Or(a, b) => { let p = truth(&self.eval(a)?); if p == Some(true) { return Ok(Int(1)) } let q = truth(&self.eval(b)?); if q == Some(true) { Int(1) } else { logic(p.and(q)) } }
             X::Un(u, a) => { let v = self.eval(a)?; match u { Un::Plus => v, Un::Not => logic(truth(&v).map(|b| !b)), Un::BitNot => if matches!(v, Null) { Null } else { Int(!to_int(&v)) }, Un::Neg => match to_num(&v) { Int(i) => i.checked_neg().map_or_else(|| Real(-(i as f64)), Int), Real(f) => Real(0.0 - f), c => c } } }
-            X::Bin(op, a, b) => { let (a, b) = (self.eval(a)?, self.eval(b)?); binary(*op, &a, &b) }
+            X::Bin(op, a, b) => { if let Some(i) = self.whole(x) { return Ok(Int(i)) } let (a, b) = (self.eval(a)?, self.eval(b)?); binary(*op, &a, &b) }
             X::Truth(a, want, not) => { let t = truth(&self.eval(a)?); int((t == Some(*want)) != *not) }
             X::Null(not, a) => { let n = match self.peek(a) { Some(v) => matches!(v, Null), None => matches!(self.eval(a)?, Null) }; int(n != *not) }
             X::Cast(a, t) => cast(&self.eval(a)?, t),
@@ -97,7 +112,7 @@ impl<'c> Run<'c> {
             X::Sub(q, n) => { let r = self.rows(q, Some(1))?; r.first().map_or(Null, |r| r[*n].clone()) }
             X::Exists(q) => int(!self.rows(q, Some(1))?.is_empty()),
             X::Row(_) => return fail("row value misused"),
-            X::Raise(k, m) => { let m = match m { Some(m) => string(&self.eval(m)?), None => String::new() }; return Err(Err { code: if *k == Conflict::Ignore { 1 } else { 1811 }, message: m, how: Some(*k) }) }
+            X::Raise(k, m) => { let m = match m { Some(m) => string(&self.eval(m)?), None => String::new() }; return Err(Fault { code: if *k == Conflict::Ignore { 1 } else { 1811 }, message: m, how: Some(*k) }.into()) }
         })
     }
     /// The rows of a query, at most `most` if given; kept if they cannot change.
@@ -146,7 +161,7 @@ impl<'c> Run<'c> {
         self.depth -= 1;
         r
     }
-    fn number(&mut self, x: &Option<X>) -> Res<Option<i64>> { let Some(x) = x else { return Ok(None) }; let c = self.eval(x)?; match apply(c, Aff::Numeric) { Int(i) => Ok(Some(i)), _ => Err(Err { code: 20, message: "datatype mismatch".into(), how: None }) } }
+    fn number(&mut self, x: &Option<X>) -> Res<Option<i64>> { let Some(x) = x else { return Ok(None) }; let c = self.eval(x)?; match apply(c, Aff::Numeric) { Int(i) => Ok(Some(i)), _ => Err(Fault { code: 20, message: "datatype mismatch".into(), how: None }.into()) } }
     fn select_in(&mut self, s: &Sel, sink: Sink) -> Res<()> {
         let limit = self.number(&s.limit)?.filter(|n| *n >= 0);
         let mut skip = self.number(&s.offset)?.unwrap_or(0).max(0);
@@ -644,7 +659,7 @@ impl<'c> Run<'c> {
             if seen == usize::MAX {} else if covers {
                 if cluster { self.complete(l, &l.slots, t, seen, 0)? } else { if t.clustered.is_none() { self.regs[base + w] = Int(rowid); if let Some(a) = t.alias { self.regs[base + a] = Int(rowid) } } }
                 if (open.is_empty() || self.settle_open(l, &open)?) && !f(self)? { return Ok(false) }
-            } else if t.clustered.is_none() { match self.fetch(l, &l.slots, t, rowid, &with)? { None => return Err(Err { code: 11, message: format!("database disk image is malformed: index {} has a row that is not in the table", ix.name), how: None }), Some(y) => if y && !f(self)? { return Ok(false) } } }
+            } else if t.clustered.is_none() { match self.fetch(l, &l.slots, t, rowid, &with)? { None => return Err(Fault { code: 11, message: format!("database disk image is malformed: index {} has a row that is not in the table", ix.name), how: None }.into()), Some(y) => if y && !f(self)? { return Ok(false) } } }
             else {
                 let c = t.clustered.as_ref().expect("checked");
                 let mut at = Cursor::new();
@@ -749,10 +764,18 @@ impl<'c> Run<'c> {
 /// The last value of a key, which is the row id.
 fn last(b: &[u8]) -> crate::sqlite::Res<Option<Cell>> { let mut v = None; let mut at = (0, 0usize, 0usize); columns(b, |_, t, d| { at = (t, d.as_ptr() as usize - b.as_ptr() as usize, d.len()); v = Some(()); true })?; Ok(v.map(|_| value(at.0, &b[at.1..at.1 + at.2]))) }
 
+/// An integer written out, without an allocation.
+fn digits<'b>(c: &Cell, b: &'b mut [u8; 20]) -> Option<&'b [u8]> {
+    let Int(i) = c else { return None };
+    let (mut n, mut k) = (i.unsigned_abs(), 20);
+    loop { k -= 1; b[k] = b'0' + (n % 10) as u8; n /= 10; if n == 0 { break } }
+    if *i < 0 { k -= 1; b[k] = b'-' }
+    Some(&b[k..])
+}
 pub fn binary(op: Op, a: &Cell, b: &Cell) -> Cell {
     if matches!(a, Null) || matches!(b, Null) { return Null }
     match op {
-        Op::Concat => { let mut v = bytes(a).into_owned(); v.extend(&bytes(b)[..]); Text(v.into()) }
+        Op::Concat => { let (mut p, mut q) = ([0; 20], [0; 20]); let (x, y) = (digits(a, &mut p), digits(b, &mut q)); let (x, y) = (match x { Some(x) => x.into(), None => bytes(a) }, match y { Some(y) => y.into(), None => bytes(b) }); let mut v = Vec::with_capacity(x.len() + y.len()); v.extend_from_slice(&x); v.extend_from_slice(&y); Text(v.into()) }
         Op::BitAnd | Op::BitOr | Op::Shl | Op::Shr => {
             let (x, mut n) = (to_int(a), to_int(b));
             Int(match op { Op::BitAnd => x & n, Op::BitOr => x | n, _ => { let mut left = op == Op::Shl; if n < 0 { left = !left; n = n.saturating_neg() } if n >= 64 { if left || x >= 0 { 0 } else { -1 } } else if left { ((x as u64) << n) as i64 } else { x >> n } } })
