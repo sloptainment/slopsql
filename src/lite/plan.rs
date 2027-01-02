@@ -66,7 +66,7 @@ pub enum End { Start, Before(X), Current, After(X), End }
 
 /// One source of a join, inside those before it.
 #[derive(Debug)]
-pub struct Level { pub id: usize, pub src: Source, pub base: usize, pub width: usize, pub access: Access, pub left: bool, pub right: bool, /** for outer joins: what makes a match */ pub on: Vec<X>, pub tests: Vec<X>, pub need: Vec<bool>, /** generated columns to compute after reading */ pub made: Vec<(usize, X)>, pub defaults: Vec<(usize, X)>, /** for each place in the record read: the column it fills, if it is needed, and whether that holds floats */ pub slots: Vec<(usize, bool)>, /** columns of a compound query that are floats whatever a part of it gives */ pub reals: Vec<usize>, /** the conditions to test first */ pub quick: Vec<Quick> }
+pub struct Level { pub id: usize, /** INDEXED BY or NOT INDEXED */ pub hint: Hint, pub src: Source, pub base: usize, pub width: usize, pub access: Access, pub left: bool, pub right: bool, /** for outer joins: what makes a match */ pub on: Vec<X>, pub tests: Vec<X>, pub need: Vec<bool>, /** generated columns to compute after reading */ pub made: Vec<(usize, X)>, pub defaults: Vec<(usize, X)>, /** for each place in the record read: the column it fills, if it is needed, and whether that holds floats */ pub slots: Vec<(usize, bool)>, /** columns of a compound query that are floats whatever a part of it gives */ pub reals: Vec<usize>, /** the conditions to test first */ pub quick: Vec<Quick> }
 #[derive(Debug, Clone)]
 pub enum Source { Table(Rc<Table>), Query(Rc<Sub>), /** the rows a WITH query has */ Cte(usize), Func(&'static str, Vec<X>) }
 #[derive(Debug)]
@@ -99,7 +99,7 @@ pub struct Scope<'u> {
     pub(super) aggs: RefCell<Vec<AggPlan>>, pub(super) agg_ok: Flag<bool>, pub(super) wins: RefCell<Vec<Win>>, pub(super) win_ok: Flag<bool>, pub(super) windows: Vec<(String, Window)>,
 }
 
-pub struct Planner<'c> { pub c: &'c mut Conn, pub regs: usize, pub ids: usize, ctes: Vec<CteName>, views: usize, /** the database whose names a view or trigger means */ pub home: Option<usize>, pub sql: Rc<str>, /** is the next query the one that finds rows to change? */ pub finds: bool, /** is this the body of a trigger? */ pub in_trigger: bool, /** in views and triggers: no parameters */ pub pure: bool, /** WITH queries that were used */ pub cte_log: Vec<Rc<CtePlan>>, cte_hits: std::collections::HashSet<usize>, joins: Vec<(X, Option<usize>, usize)>, fixed: bool, /** aggregates of an outer query, used in an inner one: where the registers of the outer one start */ lifted: HashMap<usize, usize>, /** the outputs of the query do not matter */ exists: bool, /** the tables that are read */ pub looked_at: Vec<(usize, u32)> }
+pub struct Planner<'c> { pub c: &'c mut Conn, pub regs: usize, pub ids: usize, ctes: Vec<CteName>, views: usize, /** the database whose names a view or trigger means */ pub home: Option<usize>, pub sql: Rc<str>, /** is the next query the one that finds rows to change? */ pub finds: bool, /** INDEXED BY names an index that cannot be used */ stuck: bool, /** is this the body of a trigger? */ pub in_trigger: bool, /** in views and triggers: no parameters */ pub pure: bool, /** WITH queries that were used */ pub cte_log: Vec<Rc<CtePlan>>, cte_hits: std::collections::HashSet<usize>, joins: Vec<(X, Option<usize>, usize)>, fixed: bool, /** aggregates of an outer query, used in an inner one: where the registers of the outer one start */ lifted: HashMap<usize, usize>, /** the outputs of the query do not matter */ exists: bool, /** the tables that are read */ pub looked_at: Vec<(usize, u32)> }
 struct CteName { name: String, state: CteState }
 #[derive(Clone)]
 enum CteState { Ready(Rc<CtePlan>, Vec<Meta>), /** being made; its columns */ Open(usize, Vec<String>), Todo(Cte, usize) }
@@ -172,7 +172,7 @@ const INNER: usize = 1 << 20;
 const WAIT: usize = 1 << 30;
 
 impl<'c> Planner<'c> {
-    pub fn new(c: &'c mut Conn, sql: Rc<str>) -> Planner<'c> { Planner { c, regs: 0, ids: 0, ctes: vec![], views: 0, home: None, sql, finds: false, in_trigger: false, pure: false, cte_log: vec![], cte_hits: Default::default(), joins: vec![], fixed: false, lifted: HashMap::new(), exists: false, looked_at: vec![] } }
+    pub fn new(c: &'c mut Conn, sql: Rc<str>) -> Planner<'c> { Planner { c, regs: 0, ids: 0, ctes: vec![], views: 0, home: None, sql, finds: false, stuck: false, in_trigger: false, pure: false, cte_log: vec![], cte_hits: Default::default(), joins: vec![], fixed: false, lifted: HashMap::new(), exists: false, looked_at: vec![] } }
     pub fn take(&mut self, n: usize) -> usize { self.regs += n; self.regs - n }
     fn id(&mut self) -> usize { self.ids += 1; self.ids }
 
@@ -231,9 +231,12 @@ impl<'c> Planner<'c> {
     /// A query in an expression has one column.
     fn single(&self, x: &X) -> Res<()> { if matches!(x, X::Sub(..)) && Self::width(x) > 1 { err(format!("sub-select returns {} columns - expected 1", Self::width(x))) } else { Ok(()) } }
     fn parts(&self, x: X, m: Meta) -> Vec<(X, Meta)> { match x { X::Row(v) => v.into_iter().map(|x| (x, m)).collect(), X::Sub(s, _) if s.sel.names.len() > 1 => (0..s.sel.names.len()).map(|i| (X::Sub(s.clone(), i), s.sel.meta[i])).collect(), x => vec![(x, m)] } }
-    fn row_of(&mut self, e: &Expr, s: &Scope) -> Res<Vec<(X, Meta)>> { if let Ex::Row(v) = &e.k { return v.iter().map(|e| self.expr(e, s)).collect() } let (x, m) = self.expr(e, s)?; Ok(self.parts(x, m)) }
+    fn row_of(&mut self, e: &Expr, s: &Scope) -> Res<Vec<(X, Meta)>> { if let Ex::Row(v) = &e.k { return v.iter().map(|e| self.expr(e, s)).collect() } let (x, m) = self.wide(e, s)?; Ok(self.parts(x, m)) }
 
-    pub fn expr(&mut self, e: &Expr, s: &Scope) -> Res<(X, Meta)> {
+    /// An expression with one value.
+    pub fn expr(&mut self, e: &Expr, s: &Scope) -> Res<(X, Meta)> { let r = self.wide(e, s)?; self.single(&r.0)?; Ok(r) }
+    /// An expression that may be a query with several columns.
+    fn wide(&mut self, e: &Expr, s: &Scope) -> Res<(X, Meta)> {
         let (x, mut m) = self.expr_(e, s)?;
         if matches!(e.k, Ex::Cast(..) | Ex::Un(..) | Ex::Null(..) | Ex::Bin(..) | Ex::Call(_) | Ex::Case(..) | Ex::In(..) | Ex::Between(..) | Ex::Like(..)) && !matches!(e.k, Ex::Bin(Op::And | Op::Or, ..)) { if let Some(c) = explicit(e) { match collation(c) { Ok(c) => m.coll = Some((c, true)), e => { m.coll = None; let _ = e; } } } }
         // one that does not exist matters once something is compared with it
@@ -565,7 +568,7 @@ impl<'c> Planner<'c> {
     #[allow(clippy::type_complexity)]
     fn from(&mut self, f: &From, s: &mut Scope, levels: &mut Vec<Level>, conds: &mut Vec<(Expr, Option<usize>)>) -> Res<()> {
         match f {
-            From::Table { db, name, args, alias, .. } => {
+            From::Table { db, name, args, alias, hint } => {
                 let shown = alias.clone().unwrap_or(name.clone());
                 if db.is_none() && args.is_none() {
                     if let Some(i) = self.ctes.iter().rposition(|c| same(&c.name, name) && !matches!(&c.state, CteState::Open(_, v) if v.is_empty() && false)) {
@@ -593,8 +596,9 @@ impl<'c> Planner<'c> {
                     if self.views > 100 { return err(format!("view {} is circularly defined", t.name)) }
                     // the view's names mean what they did where it was made
                     let (ctes, home, pure) = (std::mem::take(&mut self.ctes), self.home.replace(t.db), std::mem::replace(&mut self.pure, true));
-                    let from = self.regs;
+                    let (from, sql) = (self.regs, std::mem::replace(&mut self.sql, t.sql.as_str().into()));
                     let r = self.select(q, None);
+                    self.sql = sql;
                     (self.ctes, self.home, self.pure) = (ctes, home, pure);
                     let sel = r?;
                     self.views -= 1;
@@ -605,7 +609,9 @@ impl<'c> Planner<'c> {
                 }
                 let base = self.take(t.cols.len() + 1);
                 s.srcs.push(table_src(&t, base, shown, Some(dbn)));
-                let l = self.table_level(&t, base)?;
+                let mut l = self.table_level(&t, base)?;
+                if let Hint::By(n) = hint { if !t.indexes.iter().any(|i| same(&i.name, n)) { return err(format!("no such index: {n}")) } }
+                l.hint = hint.clone();
                 levels.push(l);
             }
             From::Query(q, alias) => {
@@ -667,7 +673,7 @@ impl<'c> Planner<'c> {
         if matches!(sub.sel.body, Body::Compound(..)) { l.reals = (0..names.len()).filter(|i| meta[*i].aff == Some(Aff::Real)).collect() }
         levels.push(l);
     }
-    fn level(&mut self, src: Source, base: usize, width: usize) -> Level { Level { id: self.id(), src, base, width, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: vec![true; width], made: vec![], defaults: vec![], slots: vec![], reals: vec![], quick: vec![] } }
+    fn level(&mut self, src: Source, base: usize, width: usize) -> Level { Level { id: self.id(), hint: Hint::None, src, base, width, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: vec![true; width], made: vec![], defaults: vec![], slots: vec![], reals: vec![], quick: vec![] } }
     /// A table as a source, with what it takes to fill in columns that are not stored.
     pub fn table_level(&mut self, t: &Rc<Table>, base: usize) -> Res<Level> {
         self.looked_at.push((t.db, t.root));
@@ -887,7 +893,9 @@ impl<'c> Planner<'c> {
         for (k, i) in place.iter().enumerate() {
             let mut l = old[*i].take().expect("once");
             let ask: Vec<(usize, bool, Collation)> = if k == 0 && want.len() == sorts.len() && last.is_none() { want.iter().zip(&want_coll).map(|(w, c)| (w.0, w.1, *c)).collect() } else { vec![] };
+            self.stuck = false;
             let (a, _) = self.access(&l, *i, &tests, done, sizes[*i], &ask, limited, mine);
+            if std::mem::take(&mut self.stuck) { return err("no query solution") }
             l.access = a.0;
             l.fill_slots();
             if k == 0 { sorted = a.1 }
@@ -992,6 +1000,7 @@ impl<'c> Planner<'c> {
         let clustered = t.clustered.iter().map(|i| (i, true));
         for (ix, cluster) in clustered.chain(t.indexes.iter().map(|i| (i, false))) {
             if ix.root == 0 && !cluster { continue }
+            match &l.hint { Hint::None => {} Hint::By(n) => if !same(n, &ix.name) { continue }, Hint::Not => if !cluster { continue } }
             // a partial index helps if its condition is one of the query's
             if let Some(f) = &ix.filter {
                 let s = Scope { srcs: vec![table_src(&t, l.base, t.name.clone(), None)], ..Scope::default() };
@@ -1045,7 +1054,7 @@ impl<'c> Planner<'c> {
             if !eq.is_empty() { return ((Access::Hash(eq), false), 10.0 + scan / 50.0) }
         }
         // all rows, then: from the smallest index that has all it takes, as SQLite does, whose order programs get used to
-        let whole = match &best.0 .0 { Access::Scan(_) => true, Access::Index { eq, lo: None, hi: None, .. } => eq.is_empty() && !best.0 .1 && t.clustered.is_some(), _ => false };
+        let whole = l.hint == Hint::None && match &best.0 .0 { Access::Scan(_) => true, Access::Index { eq, lo: None, hi: None, .. } => eq.is_empty() && !best.0 .1 && t.clustered.is_some(), _ => false };
         if whole && !mine {
             let all = t.row_room().max(1);
             let mut least = if t.clustered.is_none() { 15 } else { i32::MAX };
@@ -1056,6 +1065,13 @@ impl<'c> Planner<'c> {
                 if t.clustered.is_none() && size >= all { continue }
                 let cost = 15 * size / all;
                 if cost < least { least = cost; best = ((Access::Index { ix: ix.clone(), eq: vec![], lo: None, hi: None, rev: false, covers: true }, false), scan) }
+            }
+        }
+        if let Hint::By(n) = &l.hint {
+            if let (true, Some(ix)) = (!matches!(&best.0 .0, Access::Index { ix, .. } if same(&ix.name, n)), t.indexes.iter().find(|i| same(&i.name, n))) {
+                let covers = (0..l.width).all(|i| !l.need[i] || Some(i) == t.alias || ix.cols.iter().any(|(k, _)| matches!(k, Key::Col(d) if *d == i))) && !l.made.iter().any(|m| l.need[m.0]);
+                if ix.filter.is_some() { self.stuck = true }
+                best = ((Access::Index { ix: ix.clone(), eq: vec![], lo: None, hi: None, rev: false, covers }, false), scan * 3.0);
             }
         }
         best

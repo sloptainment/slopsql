@@ -511,7 +511,7 @@ impl<'c> Run<'c> {
         let h = match self.hashes.get(&l.id) { Some(h) => h.clone(), None => {
             let mut h = Hash { table: if let Source::Table(t) = &l.src { Some((t.db, t.root)) } else { None }, rows: vec![], index: HashMap::new() };
             let (b, w) = (l.base, l.width);
-            let plain = Level { id: l.id, src: l.src.clone(), base: b, width: w, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: l.need.clone(), made: vec![], defaults: vec![], slots: vec![], reals: l.reals.clone(), quick: vec![] };
+            let plain = Level { id: l.id, hint: l.hint.clone(), src: l.src.clone(), base: b, width: w, access: Access::Scan(false), left: false, right: false, on: vec![], tests: vec![], need: l.need.clone(), made: vec![], defaults: vec![], slots: vec![], reals: l.reals.clone(), quick: vec![] };
             let mut plain = plain;
             plain.fill_slots();
             let keep = self.regs[b..=b + w].to_vec();

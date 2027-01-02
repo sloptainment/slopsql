@@ -209,7 +209,7 @@ impl Conn {
                 let db = n.map_or(Ok(0), |n| self.db(&n))?;
                 let copy = self.copied(db)?;
                 match into {
-                    None => { self.writing(db)?; if self.dbs[db].file.page_count() > 0 { let all = self.dbs[db].file.schema()?; self.dbs[db].file.adopt(copy); self.changed(db)?; if all.iter().any(|e| e.root == 0) { self.world.last = all.len() as i64 } } }
+                    None => { self.writing(db)?; if self.dbs[db].file.page_count() > 0 { self.dbs[db].file.adopt(copy); let all = self.dbs[db].file.schema()?; self.changed(db)?; if all.iter().any(|e| e.root == 0) { self.world.last = all.len() as i64 } } }
                     Some(e) => { let Ex::Lit(c) = &e.k else { return fail("non-text filename") }; let p = string(c); if std::fs::metadata(&p).is_ok_and(|m| m.len() > 0) { return fail("output file already exists") } let mut f = File::open(&p)?; f.begin_write()?; f.adopt(copy); for at in [60, 68] { let v = self.dbs[db].file.field(at); f.set_field(at, v) } f.commit()?; f.end()? }
                 }
             }
@@ -347,6 +347,8 @@ impl Conn {
         let mut order: Vec<usize> = (0..all.len()).collect();
         order.sort_by_key(|i| { let e = &all[*i]; if e.root == 0 { (2, 0, 0) } else if e.kind == "index" && e.sql.is_some() { (1, 0, 0) } else { (0, place[*i], if same(&e.name, "sqlite_sequence") { 2 } else { (e.kind == "index") as usize }) } });
         for i in order {
+            // made anew with the first table that needs it
+            if same(&all[i].name, "sqlite_sequence") && first.is_none() { continue }
             let e = std::mem::take(&mut all[i]);
             let root = n.create(&e.kind, &e.name, &e.table, e.sql.as_deref())?;
             if e.root == 0 { continue }
@@ -378,7 +380,8 @@ impl Conn {
         let old = t.name.clone();
         match a {
             Alter::Rename(to) => {
-                if !same(&to, &old) { self.free(db, &to)? }
+                if self.dbs[db].schema.tables.contains_key(&to.to_lowercase()) || self.index(Some(db), &to).is_some() { return fail(format!("there is already another table or index with this name: {to}")) }
+                self.free(db, &to)?;
                 let q = quoted(&to);
                 self.retext(db, &|e| {
                     let sql = e.sql.as_ref()?;

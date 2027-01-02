@@ -77,7 +77,7 @@ impl Planner<'_> {
     fn as_table(&mut self, t: &Rc<Table>) -> Res<Rc<Table>> {
         let (cols, q) = t.view.as_ref().expect("a view");
         let keep = (self.regs, self.pure, self.home);
-        let s = { self.pure = true; self.home = Some(t.db); let r = self.select(q, None); (self.regs, self.pure, self.home) = keep; r? };
+        let s = { self.pure = true; self.home = Some(t.db); let sql = std::mem::replace(&mut self.sql, t.sql.as_str().into()); let r = self.select(q, None); self.sql = sql; (self.regs, self.pure, self.home) = keep; r? };
         let names = if cols.is_empty() { s.names.clone() } else { cols.clone() };
         let cols = names.into_iter().zip(&s.meta).map(|(name, m)| Col { name, ty: String::new(), aff: m.aff.unwrap_or(Aff::Blob), coll: Collation::Binary, not_null: None, default: None, gen: None, pk: 0 }).collect::<Vec<_>>();
         Ok(Rc::new(Table { name: t.name.clone(), db: t.db, root: 0, stored: (0..cols.len()).collect(), cols, alias: None, auto: false, pk_conflict: Conflict::Abort, clustered: None, strict: false, indexes: vec![], checks: vec![], fks: vec![], view: t.view.clone(), triggers: t.triggers.clone(), sql: t.sql.clone() }))

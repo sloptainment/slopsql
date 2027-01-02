@@ -146,7 +146,7 @@ impl P<'_> {
     // ---- statements ----
 
     fn stmt(&mut self) -> Res<Stmt> {
-        if self.eat("EXPLAIN") { let q = self.eats("QUERY PLAN"); return Ok(Stmt::Explain(q, Box::new(self.stmt()?))) }
+        if self.eat("EXPLAIN") { let q = self.eats("QUERY PLAN"); if self.is("EXPLAIN") { return Err(self.unexpected()) } return Ok(Stmt::Explain(q, Box::new(self.stmt()?))) }
         if self.is("SELECT") || self.is("VALUES") || self.is("WITH") || self.is("INSERT") || self.is("REPLACE") || self.is("UPDATE") || self.is("DELETE") { return self.data() }
         if self.eat("CREATE") { return self.create() }
         if self.eat("DROP") {
@@ -329,7 +329,7 @@ impl P<'_> {
         let mut ty = vec![];
         while self.can_name(0, true) && !self.joiny(0) && !(self.word(0, "GENERATED") && self.word(1, "ALWAYS")) { ty.push(self.name()?) }
         let mut t = ty.join(" ");
-        if !t.is_empty() && self.is("(") {
+        if !ty.is_empty() && self.is("(") {
             let a = self.v[self.i].a;
             self.i += 1;
             for n in 0..2 { if n == 1 && !self.eat(",") { break } if !self.eat("-") { self.eat("+"); } match self.v[self.i].t { T::Int(_) | T::Real(_) => self.i += 1, _ => return Err(self.unexpected()) } }
