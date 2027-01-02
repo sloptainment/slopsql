@@ -68,6 +68,8 @@ pub struct Conn {
     /// foreign keys whose rows may have no parent: those to look at when the statement ends, and when the transaction does
     due: Vec<dml::Due>, later: Vec<dml::Due>,
     pub foreign_keys: bool, recursive: bool, defer: bool, read_only: bool, no_check: bool,
+    /// set by others to stop what is running
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>, ticks: u32,
     cache: HashMap<Rc<str>, Rc<Prog>>, /** changes with any schema */ gen: u64,
     programs: HashMap<(usize, u8, u8), Rc<Vec<Prog>>>, depth: usize, /** triggers that are running */ firing: Vec<usize>, scraps: Option<exec::Scraps>, shapes: shape::Shapes, /** is there an index on some rows only? then plans depend on values */ partial: bool, settings: HashMap<String, String>,
 }
@@ -78,12 +80,17 @@ impl Conn {
     fn with(main: File) -> Conn {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         let db = |name: &str, file| Db { name: name.into(), file, schema: Rc::default(), seen: None };
-        Conn { dbs: vec![db("main", main), db("temp", File::memory())], world: func::World { changes: 0, total: 0, last: 0, now: 0, seed: t | 1, case: false }, tx: false, saves: vec![], careful: true, marked: vec![], loose: false, due: vec![], later: vec![], foreign_keys: false, recursive: false, defer: false, read_only: false, no_check: false, cache: HashMap::new(), gen: 0, programs: HashMap::new(), depth: 0, firing: vec![], scraps: None, shapes: shape::Shapes::default(), partial: false, settings: HashMap::new() }
+        Conn { dbs: vec![db("main", main), db("temp", File::memory())], world: func::World { changes: 0, total: 0, last: 0, now: 0, seed: t | 1, case: false }, tx: false, saves: vec![], careful: true, marked: vec![], loose: false, due: vec![], later: vec![], foreign_keys: false, recursive: false, defer: false, read_only: false, no_check: false, stop: Default::default(), ticks: 0, cache: HashMap::new(), gen: 0, programs: HashMap::new(), depth: 0, firing: vec![], scraps: None, shapes: shape::Shapes::default(), partial: false, settings: HashMap::new() }
     }
     pub fn changes(&self) -> i64 { self.world.changes }
     pub fn total_changes(&self) -> i64 { self.world.total }
     pub fn last_insert_rowid(&self) -> i64 { self.world.last }
     pub fn in_transaction(&self) -> bool { self.tx }
+    /// Setting this, from any thread, stops the statement that is running with the error "interrupted".
+    pub fn interrupter(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> { self.stop.clone() }
+    #[inline]
+    fn tick(&mut self) -> Res<()> { self.ticks = self.ticks.wrapping_add(1); if self.ticks & 255 == 0 { self.stopped() } else { Ok(()) } }
+    fn stopped(&mut self) -> Res<()> { if self.stop.swap(false, std::sync::atomic::Ordering::Relaxed) { Err(Fault { code: 9, message: "interrupted".into(), how: None }.into()) } else { Ok(()) } }
     /// How long to wait for other connections.
     pub fn set_patience(&mut self, d: std::time::Duration) { for x in &mut self.dbs { x.file.patience = d } }
 
@@ -254,6 +261,7 @@ impl Conn {
         let mut p = Planner::new(self, sql.into());
         p.regs = first;
         (p.pure, p.home) = (pure, home);
+        p.in_trigger = frame.is_some();
         let (kind, names, writes) = match s {
             Stmt::Select(q) => { let s = p.select(q, frame)?; let n = s.names.clone(); (Kind::Select(s), n, None) }
             Stmt::Insert(i) => { let x = p.insert(i, frame)?; let n = x.ret_names(); let w = x.db(); (Kind::Insert(Box::new(x)), n, Some(w)) }

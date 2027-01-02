@@ -77,9 +77,10 @@ impl Conn {
                     let mut names: Vec<String> = vec![];
                     for n in &s.names { let mut m = n.clone(); let mut k = 0; while names.iter().any(|x| same(x, &m)) { k += 1; m = format!("{n}:{k}") } names.push(m) }
                     let ty = |m: &Meta| match m.aff { Some(Aff::Text) => "TEXT", Some(Aff::Numeric) => "NUM", Some(Aff::Integer) => "INT", Some(Aff::Real) => "REAL", _ => "" };
-                    let plain = |n: &str| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !n.starts_with(|c: char| c.is_ascii_digit()) && parse::statement(&format!("SELECT 1 AS {n}"), 0).is_ok() && !n.is_empty();
+                    let plain = |n: &str| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !n.starts_with(|c: char| c.is_ascii_digit()) && !n.is_empty() && !parse::WORDS.iter().any(|w| same(w, n));
                     let cols: Vec<String> = names.iter().zip(&s.meta).map(|(n, m)| { let n = if plain(n) { n.clone() } else { quoted(n) }; let t = ty(m); if t.is_empty() { n } else { format!("{n} {t}") } }).collect();
-                    let long = cols.iter().map(|c| c.len() + 2).sum::<usize>() > 50;
+                    let ident = |n: &str| n.len() + 2 + n.matches('"').count();
+                    let long = ident(&c.name) + names.iter().map(|n| ident(n) + 5).sum::<usize>() >= 50;
                     sql = format!("CREATE TABLE {}({}{}{})", if plain(&c.name) { c.name.clone() } else { quoted(&c.name) }, if long { "\n  " } else { "" }, cols.join(if long { ",\n  " } else { "," }), if long { "\n" } else { "" });
                     if p.schema { self.start(&p, vec![], Rc::from([]), &mut |_, r| { rows.push(super::Row::from(r)); Ok(true) })?; }
                     let Ok(parse::Parsed { stmt: Some(Stmt::CreateTable(d)), .. }) = parse::statement(&sql, 0) else { return fail("cannot make a table of this") };
@@ -114,6 +115,13 @@ impl Conn {
                 if self.dbs[db].schema.tables.contains_key(&c.name.to_lowercase()) { return fail(format!("there is already a table named {}", c.name)) }
                 self.free(db, &c.name)?;
                 self.writing(db)?;
+                for k in &c.cols {
+                    if k.e.has_query() { return fail("subqueries prohibited in index expressions") }
+                    let mut dot = false;
+                    k.e.each(&mut |e| dot |= matches!(&e.k, Ex::Id(n, _) if n.len() > 1));
+                    if dot { return fail("the \".\" operator prohibited in index expressions") }
+                }
+                if c.filter.as_ref().is_some_and(|f| f.has_query()) { return fail("subqueries prohibited in partial index WHERE clauses") }
                 let sql = format!("CREATE {}INDEX {}", if c.unique { "UNIQUE " } else { "" }, rest(&c.name));
                 let ix = index(&c, &sql, 0, &t)?;
                 self.dbs[db].file.create("index", &c.name, &t.name, Some(&sql))?;
@@ -129,6 +137,7 @@ impl Conn {
                 self.reload(db)?;
             }
             Stmt::CreateTrigger { temp, quiet, db, t } => {
+                if t.name.to_lowercase().starts_with("sqlite_") { return fail(format!("object name reserved for internal use: {}", t.name)) }
                 let on = self.table(db.as_deref(), &t.table)?;
                 let db = if temp { 1 } else { on.db };
                 if let Some(old) = self.dbs[db].schema.tables.values().flat_map(|t| &t.triggers).find(|g| same(&g.name, &t.name)) { if quiet { return Ok(Outcome::default()) } return fail(format!("trigger {} already exists", old.name)) }
@@ -200,11 +209,11 @@ impl Conn {
                 let db = n.map_or(Ok(0), |n| self.db(&n))?;
                 let copy = self.copied(db)?;
                 match into {
-                    None => { self.writing(db)?; if self.dbs[db].file.page_count() > 0 { self.dbs[db].file.adopt(copy); self.changed(db)? } }
+                    None => { self.writing(db)?; if self.dbs[db].file.page_count() > 0 { let all = self.dbs[db].file.schema()?; self.dbs[db].file.adopt(copy); self.changed(db)?; if all.iter().any(|e| e.root == 0) { self.world.last = all.len() as i64 } } }
                     Some(e) => { let Ex::Lit(c) = &e.k else { return fail("non-text filename") }; let p = string(c); if std::fs::metadata(&p).is_ok_and(|m| m.len() > 0) { return fail("output file already exists") } let mut f = File::open(&p)?; f.begin_write()?; f.adopt(copy); for at in [60, 68] { let v = self.dbs[db].file.field(at); f.set_field(at, v) } f.commit()?; f.end()? }
                 }
             }
-            Stmt::Analyze(_) => {}
+            Stmt::Analyze(n) => self.analyze(n.as_deref())?,
             Stmt::Reindex(n) => {
                 let all: Vec<(usize, String)> = self.dbs.iter().enumerate().flat_map(|(i, d)| d.schema.tables.values().flat_map(move |t| t.indexes.iter().filter(move |_| true).map(move |x| (i, t.name.clone(), x.name.clone())))).filter(|(_, t, x)| n.as_ref().is_none_or(|n| same(n, t) || same(n, x) || collation(n).is_ok())).map(|x| (x.0, x.2)).collect();
                 if let Some(n) = &n { if all.is_empty() && self.table(None, n).is_err() && collation(n).is_err() { return fail("unable to identify the object to be reindexed") } }
@@ -222,6 +231,58 @@ impl Conn {
         let s = Scope { srcs: vec![table_src(t, base, t.name.clone(), None)], ..Scope::default() };
         for (_, e, _) in &t.checks { let x = p.x(e, &s)?; let mut bad = false; walk(&x, &mut |x| bad |= matches!(x, X::Sub(..) | X::Exists(_) | X::InSel(..))); if bad { return fail("subqueries prohibited in CHECK constraints") } }
         for c in &t.cols { if let Some((e, _)) = &c.gen { p.x(e, &s)?; } if let Some((e, _)) = &c.default { let none = Scope::default(); if p.x(e, &none).is_err() { return fail(format!("default value of column [{}] is not constant", c.name)) } } }
+        Ok(())
+    }
+    /// Counts what is in tables and indexes, for SQLite's planner; slopsql's own has no use for it.
+    fn analyze(&mut self, n: Option<&str>) -> Res<()> {
+        let mut what: Vec<(usize, Rc<Table>, Option<String>)> = vec![];
+        for (i, d) in self.dbs.iter().enumerate() {
+            let whole = n.is_none_or(|n| same(n, &d.name));
+            if n.is_none() && i == 1 { continue }
+            for t in d.schema.tables.values().filter(|t| t.view.is_none() && !t.name.starts_with("sqlite_")) {
+                if whole || n.is_some_and(|n| same(n, &t.name)) { what.push((i, t.clone(), None)) } else if let Some(x) = t.indexes.iter().find(|x| n.is_some_and(|n| same(n, &x.name))) { what.push((i, t.clone(), Some(x.name.clone()))) }
+            }
+        }
+        let mut beside = None;
+        if let Some(n) = n { if what.is_empty() && self.db(n).is_err() {
+            beside = (0..self.dbs.len()).find(|i| ["sqlite_master", "sqlite_schema"].iter().any(|s| same(s, n)) || self.dbs[*i].schema.tables.contains_key(&n.to_lowercase()));
+            if beside.is_none() { return fail(format!("no such table: {n}")) }
+        } }
+        let mut dbs: Vec<usize> = match n { Some(n) if self.db(n).is_ok() => vec![self.db(n)?], None => (0..self.dbs.len()).filter(|i| *i != 1).collect(), _ => what.iter().map(|w| w.0).chain(beside).collect() };
+        dbs.dedup();
+        for db in dbs {
+            self.writing(db)?;
+            if !self.dbs[db].schema.tables.contains_key("sqlite_stat1") { self.dbs[db].file.create("table", "sqlite_stat1", "sqlite_stat1", Some("CREATE TABLE sqlite_stat1(tbl,idx,stat)"))?; self.reload(db)? }
+            let root = self.dbs[db].schema.tables["sqlite_stat1"].root;
+            let f = &mut self.dbs[db].file;
+            let mut old = vec![];
+            f.scan(root, &mut |id, r| { let v = decode(r)?; if what.iter().any(|(i, t, x)| *i == db && matches!(&v[0], Cell::Text(n) if same(&String::from_utf8_lossy(n), &t.name)) && x.as_ref().is_none_or(|x| matches!(&v[1], Cell::Text(n) if same(&String::from_utf8_lossy(n), x)))) { old.push(id) } Ok(true) })?;
+            for id in old { f.delete(root, id)?; }
+            for (_, t, only) in what.iter().filter(|w| w.0 == db) {
+                let mut whole = false;
+                for x in t.clustered.iter().chain(t.indexes.iter().rev()) {
+                    if only.as_ref().is_some_and(|o| !same(o, &x.name)) { continue }
+                    let primary = t.clustered.as_ref().is_some_and(|c| Rc::ptr_eq(c, x));
+                    whole |= x.filter.is_none();
+                    // how many different values the first column has, the first two, and so on
+                    let (mut rows, mut kinds, mut last) = (0u64, vec![0u64; x.own], vec![]);
+                    f.scan_index(if primary { t.root } else { x.root }, &mut |k| {
+                        let v = decode(k)?;
+                        let same = if rows == 0 { 0 } else { (0..x.own).take_while(|i| crate::sqlite::compare(&v[*i], &last[*i], x.parts[*i].collation).is_eq()).count() };
+                        for n in &mut kinds[same..] { *n += 1 }
+                        rows += 1;
+                        last = v;
+                        Ok(true)
+                    })?;
+                    if rows == 0 { continue }
+                    let mut stat = rows.to_string();
+                    for n in kinds { let each = rows.div_ceil(n); stat += &format!(" {}", if each == 2 && rows * 10 <= n * 11 { 1 } else { each }) }
+                    let id = f.last_rowid(root)?.unwrap_or(0) + 1;
+                    f.insert(root, id, &encode(&[text(&t.name), text(if primary { &t.name } else { &x.name }), text(&stat)], false))?;
+                }
+                if !whole && only.is_none() { let n = f.count(t.root)?; if n > 0 { let id = f.last_rowid(root)?.unwrap_or(0) + 1; f.insert(root, id, &encode(&[text(&t.name), Null, text(&n.to_string())], false))? } }
+            }
+        }
         Ok(())
     }
     /// Fills an empty index from its table.
@@ -280,7 +341,13 @@ impl Conn {
         n.set_page_size(if f.page_count() > 0 { f.page_size() } else { 4096 });
         n.begin_write()?;
         // tables, then their indexes, as they were listed
-        for e in f.schema()? {
+        let mut all = f.schema()?;
+        let first = all.iter().position(|e| e.kind == "table" && schema.tables.get(&e.name.to_lowercase()).is_some_and(|t| t.auto)).map(|i| all[i].name.clone());
+        let place: Vec<usize> = all.iter().map(|e| { let of = if same(&e.name, "sqlite_sequence") { first.as_deref().unwrap_or("") } else { &e.table }; all.iter().position(|t| t.kind == "table" && same(&t.name, of)).unwrap_or(0) }).collect();
+        let mut order: Vec<usize> = (0..all.len()).collect();
+        order.sort_by_key(|i| { let e = &all[*i]; if e.root == 0 { (2, 0, 0) } else if e.kind == "index" && e.sql.is_some() { (1, 0, 0) } else { (0, place[*i], if same(&e.name, "sqlite_sequence") { 2 } else { (e.kind == "index") as usize }) } });
+        for i in order {
+            let e = std::mem::take(&mut all[i]);
             let root = n.create(&e.kind, &e.name, &e.table, e.sql.as_deref())?;
             if e.root == 0 { continue }
             let parts = if e.kind == "index" { schema.tables.get(&e.table.to_lowercase()).and_then(|t| t.indexes.iter().find(|i| same(&i.name, &e.name))).map(|i| i.parts.clone()) } else { schema.tables.get(&e.name.to_lowercase()).and_then(|t| t.clustered.as_ref()).map(|c| c.parts.clone()) };

@@ -167,7 +167,8 @@ JSON, dates, `ALTER TABLE`, `VACUUM`, `ATTACH`, savepoints, most `PRAGMA`s.
 - writing UTF-16 databases, and encrypted ones;
 - WAL mode together with other open connections: a file in WAL mode works when slopsql has it alone;
 - a commit to several attached files at once is not atomic if the machine stops in the middle;
-- indexes for `LIKE`, `OR` across several indexes, and `ANALYZE`, which is accepted and does nothing;
+- indexes for `LIKE` and `OR` across several indexes. `ANALYZE` fills `sqlite_stat1` for SQLite to use, but
+  slopsql's own planner does not read it;
 - where SQLite leaves an order open (rows without `ORDER BY`, which row stands for a group), the
   choice can differ;
 - `libsqlite3` itself: programs written for SQLite's C functions cannot use this yet.

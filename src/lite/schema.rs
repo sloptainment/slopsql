@@ -35,6 +35,29 @@ impl Table {
 pub struct Schema { pub tables: HashMap<String, Rc<Table>>, /** in the order they were made */ pub names: Vec<String> }
 
 pub fn collation(n: &str) -> Res<Collation> { Ok(match &n.to_ascii_uppercase()[..] { "BINARY" => Collation::Binary, "NOCASE" => Collation::NoCase, "RTRIM" => Collation::Rtrim, _ => return fail(format!("no such collation sequence: {n}")) }) }
+/// About how much room a column takes, by SQLite's count: 1 is an integer.
+fn room(ty: &str) -> i32 {
+    let u = ty.to_ascii_uppercase();
+    if u.is_empty() { return 1 }
+    if matches!(&u[..], "TEXT" | "BLOB" | "ANY") { return if u == "ANY" { 1 } else { 5 } }
+    let (chars, text, blob) = (u.contains("CHAR"), u.contains("TEXT") || u.contains("CLOB"), u.contains("BLOB"));
+    if u.contains("INT") || !(chars || text || blob) { return 1 }
+    // the number in VARCHAR(20)
+    let digits = |s: &str| s.find(|c: char| c.is_ascii_digit()).map(|i| s[i..].bytes().take_while(u8::is_ascii_digit).fold(0i32, |n, c| n.saturating_mul(10).saturating_add((c - b'0') as i32)));
+    let v = if chars { digits(&u[u.find("CHAR").unwrap_or(0)..]).unwrap_or(0) } else if blob && !text { match u.split_once("BLOB") { Some((_, r)) if r.starts_with('(') => digits(r).unwrap_or(0), _ => 16 } } else { 16 };
+    (v / 4 + 1).min(255)
+}
+/// Ten times the binary logarithm, as SQLite rounds it.
+fn log(x: i32) -> i32 {
+    let (mut x, mut y) = (x, 40);
+    if x < 8 { if x < 2 { return 0 } while x < 8 { y -= 10; x <<= 1 } } else { while x > 255 { y += 40; x >>= 4 } while x > 15 { y += 10; x >>= 1 } }
+    [0, 2, 3, 5, 6, 7, 8, 9][x as usize & 7] + y - 10
+}
+impl Table {
+    /// The size of a row, and that of an entry of an index, for comparing them.
+    pub fn row_room(&self) -> i32 { log((self.cols.iter().map(|c| room(&c.ty)).sum::<i32>() + self.alias.is_none() as i32) * 4) }
+    pub fn key_room(&self, ix: &Index) -> i32 { log(ix.cols.iter().map(|(k, _)| match k { Key::Col(c) => room(&self.cols[*c].ty), _ => 1 }).sum::<i32>() * 4) }
+}
 pub fn collation_name(c: Collation) -> &'static str { match c { Collation::Binary => "BINARY", Collation::NoCase => "NOCASE", Collation::Rtrim => "RTRIM" } }
 pub fn same(a: &str, b: &str) -> bool { a.eq_ignore_ascii_case(b) }
 

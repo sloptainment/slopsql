@@ -1,0 +1,17 @@
+CREATE TABLE t (id INTEGER PRIMARY KEY, a INT, b TEXT COLLATE NOCASE, c, d REAL DEFAULT 1.5);
+CREATE INDEX ta ON t (a, b);
+INSERT INTO t VALUES (1, 1, 'one', 10, 0.5), (2, 2, 'Two', NULL, 2), (3, 3, 'THREE', x'0102', -1e10), (4, 4, '4', '4', NULL), (5, 5, '', 5.5, 0), (9, -9, 'nine', 1e300, 9);
+SELECT count(*), sum(a), group_concat(b, '-') FROM t GROUP BY a > 2;
+SELECT a, b FROM t;
+SELECT a FROM t;
+SELECT b FROM t;
+SELECT a + 1 FROM t;
+SELECT group_concat(a) FROM t;
+SELECT id, a FROM t WHERE b > 'a';
+SELECT a, count(*) FROM t;
+SELECT a, c FROM t;
+SELECT DISTINCT b FROM t;
+SELECT x.a, y.b FROM t x, t y WHERE x.a < 2 AND y.a > 3;
+SELECT (SELECT group_concat(a) FROM t);
+SELECT a FROM t WHERE a IS NOT NULL LIMIT 2;
+SELECT b FROM t GROUP BY b HAVING a > 1;

@@ -63,7 +63,9 @@ pub fn whole(f: f64) -> Option<i64> { let i = f as i64; (i as f64 == f && i < i6
 pub fn equal_int(f: f64) -> Option<i64> { (f as i64 as f64 == f && f < 9223372036854775808.0).then_some(f as i64) }
 fn close(i: i64) -> bool { (-2251799813685248..2251799813685248).contains(&i) }
 /// For arithmetic: a number from anything.
-pub fn to_num(c: &Cell) -> Cell { match c { Text(t) | Blob(t) => read_number(t).0, c => c.clone() } }
+pub fn to_num(c: &Cell) -> Cell { match c { Text(t) | Blob(t) => match endless(t) { Some(f) => Real(f), None => read_number(t).0 }, c => c.clone() } }
+/// Infinity as SQLite writes it, which is a number where one is needed, but not for a column.
+fn endless(t: &[u8]) -> Option<f64> { let (neg, b) = match t { [b'-', b @ ..] => (true, b), [b'+', b @ ..] => (false, b), b => (false, b) }; (b.len() == 3 && b.eq_ignore_ascii_case(b"inf")).then_some(if neg { f64::NEG_INFINITY } else { f64::INFINITY }) }
 pub fn to_real(c: &Cell) -> f64 { match to_num(c) { Int(i) => i as f64, Real(f) => f, _ => 0.0 } }
 pub fn to_int(c: &Cell) -> i64 {
     match c {

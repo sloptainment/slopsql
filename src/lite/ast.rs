@@ -143,3 +143,22 @@ pub enum Stmt {
 }
 #[derive(Clone, Debug)]
 pub enum Alter { Rename(String), RenameColumn(String, String), /** and its text */ Add(Column, String), Drop(String) }
+
+impl Expr {
+    /// Shows this expression and those in it, but not those in queries, to `f`.
+    pub fn each(&self, f: &mut dyn FnMut(&Expr)) {
+        f(self);
+        match &self.k {
+            Ex::Un(_, a) | Ex::Collate(a, _) | Ex::Cast(a, _) | Ex::Null(_, a) => a.each(f),
+            Ex::Bin(_, a, b) => { a.each(f); b.each(f) }
+            Ex::Like(_, _, a, b, c) => { a.each(f); b.each(f); if let Some(c) = c { c.each(f) } }
+            Ex::Between(_, a, b, c) => { a.each(f); b.each(f); c.each(f) }
+            Ex::In(_, a, s) => { a.each(f); if let Set::List(v) = s { for x in v { x.each(f) } } }
+            Ex::Case(a, v, b) => { if let Some(a) = a { a.each(f) } for (x, y) in v { x.each(f); y.each(f) } if let Some(b) = b { b.each(f) } }
+            Ex::Call(c) => { for x in &c.args { x.each(f) } for t in &c.order { t.e.each(f) } if let Some(x) = &c.filter { x.each(f) } }
+            Ex::Row(v) => for x in v { x.each(f) },
+            _ => {}
+        }
+    }
+    pub fn has_query(&self) -> bool { let mut y = false; self.each(&mut |e| y |= matches!(e.k, Ex::Sub(_) | Ex::Exists(_) | Ex::In(_, _, Set::Query(_) | Set::Table(..)))); y }
+}

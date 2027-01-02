@@ -23,7 +23,7 @@ pub enum X {
     In(bool, Box<X>, Vec<X>, Option<Aff>, Collation),
     /// rows on the left, and a query
     InSel(bool, Vec<X>, Rc<Sub>, Vec<(Option<Aff>, Collation)>),
-    Case(Option<Box<(X, Option<Aff>, Collation)>>, Vec<(X, X)>, Option<Box<X>>),
+    Case(/** worked out first and kept in a register, for what differs each time */ Option<Box<(X, usize)>>, Vec<(X, X)>, Option<Box<X>>),
     Fn(&'static str, Vec<X>, Vec<bool>, Collation),
     Row(Vec<X>), CmpRow(Op, Vec<X>, Vec<X>, Vec<(Option<Aff>, Collation)>),
     /// column `n` of a query's only row
@@ -99,7 +99,7 @@ pub struct Scope<'u> {
     pub(super) aggs: RefCell<Vec<AggPlan>>, pub(super) agg_ok: Flag<bool>, pub(super) wins: RefCell<Vec<Win>>, pub(super) win_ok: Flag<bool>, pub(super) windows: Vec<(String, Window)>,
 }
 
-pub struct Planner<'c> { pub c: &'c mut Conn, pub regs: usize, pub ids: usize, ctes: Vec<CteName>, views: usize, /** the database whose names a view or trigger means */ pub home: Option<usize>, pub sql: Rc<str>, /** in views and triggers: no parameters */ pub pure: bool, /** WITH queries that were used */ pub cte_log: Vec<Rc<CtePlan>>, cte_hits: std::collections::HashSet<usize>, joins: Vec<(X, Option<usize>, usize)>, fixed: bool, /** aggregates of an outer query, used in an inner one: where the registers of the outer one start */ lifted: HashMap<usize, usize>, /** the outputs of the query do not matter */ exists: bool, /** the tables that are read */ pub looked_at: Vec<(usize, u32)> }
+pub struct Planner<'c> { pub c: &'c mut Conn, pub regs: usize, pub ids: usize, ctes: Vec<CteName>, views: usize, /** the database whose names a view or trigger means */ pub home: Option<usize>, pub sql: Rc<str>, /** is the next query the one that finds rows to change? */ pub finds: bool, /** is this the body of a trigger? */ pub in_trigger: bool, /** in views and triggers: no parameters */ pub pure: bool, /** WITH queries that were used */ pub cte_log: Vec<Rc<CtePlan>>, cte_hits: std::collections::HashSet<usize>, joins: Vec<(X, Option<usize>, usize)>, fixed: bool, /** aggregates of an outer query, used in an inner one: where the registers of the outer one start */ lifted: HashMap<usize, usize>, /** the outputs of the query do not matter */ exists: bool, /** the tables that are read */ pub looked_at: Vec<(usize, u32)> }
 struct CteName { name: String, state: CteState }
 #[derive(Clone)]
 enum CteState { Ready(Rc<CtePlan>, Vec<Meta>), /** being made; its columns */ Open(usize, Vec<String>), Todo(Cte, usize) }
@@ -172,7 +172,7 @@ const INNER: usize = 1 << 20;
 const WAIT: usize = 1 << 30;
 
 impl<'c> Planner<'c> {
-    pub fn new(c: &'c mut Conn, sql: Rc<str>) -> Planner<'c> { Planner { c, regs: 0, ids: 0, ctes: vec![], views: 0, home: None, sql, pure: false, cte_log: vec![], cte_hits: Default::default(), joins: vec![], fixed: false, lifted: HashMap::new(), exists: false, looked_at: vec![] } }
+    pub fn new(c: &'c mut Conn, sql: Rc<str>) -> Planner<'c> { Planner { c, regs: 0, ids: 0, ctes: vec![], views: 0, home: None, sql, finds: false, in_trigger: false, pure: false, cte_log: vec![], cte_hits: Default::default(), joins: vec![], fixed: false, lifted: HashMap::new(), exists: false, looked_at: vec![] } }
     pub fn take(&mut self, n: usize) -> usize { self.regs += n; self.regs - n }
     fn id(&mut self) -> usize { self.ids += 1; self.ids }
 
@@ -228,12 +228,17 @@ impl<'c> Planner<'c> {
     }
     fn width(x: &X) -> usize { match x { X::Row(v) => v.len(), X::Sub(s, _) => s.sel.names.len(), _ => 1 } }
     /// The parts of a row value.
+    /// A query in an expression has one column.
+    fn single(&self, x: &X) -> Res<()> { if matches!(x, X::Sub(..)) && Self::width(x) > 1 { err(format!("sub-select returns {} columns - expected 1", Self::width(x))) } else { Ok(()) } }
     fn parts(&self, x: X, m: Meta) -> Vec<(X, Meta)> { match x { X::Row(v) => v.into_iter().map(|x| (x, m)).collect(), X::Sub(s, _) if s.sel.names.len() > 1 => (0..s.sel.names.len()).map(|i| (X::Sub(s.clone(), i), s.sel.meta[i])).collect(), x => vec![(x, m)] } }
     fn row_of(&mut self, e: &Expr, s: &Scope) -> Res<Vec<(X, Meta)>> { if let Ex::Row(v) = &e.k { return v.iter().map(|e| self.expr(e, s)).collect() } let (x, m) = self.expr(e, s)?; Ok(self.parts(x, m)) }
 
     pub fn expr(&mut self, e: &Expr, s: &Scope) -> Res<(X, Meta)> {
         let (x, mut m) = self.expr_(e, s)?;
-        if matches!(e.k, Ex::Cast(..) | Ex::Un(..) | Ex::Null(..) | Ex::Bin(..) | Ex::Call(_) | Ex::Case(..) | Ex::In(..) | Ex::Between(..) | Ex::Like(..)) && !matches!(e.k, Ex::Bin(Op::And | Op::Or, ..)) { if let Some(c) = explicit(e) { m.coll = Some((collation(c)?, true)) } }
+        if matches!(e.k, Ex::Cast(..) | Ex::Un(..) | Ex::Null(..) | Ex::Bin(..) | Ex::Call(_) | Ex::Case(..) | Ex::In(..) | Ex::Between(..) | Ex::Like(..)) && !matches!(e.k, Ex::Bin(Op::And | Op::Or, ..)) { if let Some(c) = explicit(e) { match collation(c) { Ok(c) => m.coll = Some((c, true)), e => { m.coll = None; let _ = e; } } } }
+        // one that does not exist matters once something is compared with it
+        let sides: [Option<&Expr>; 2] = match &e.k { Ex::Bin(Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Is | Op::IsNot, a, b) => [Some(a), Some(b)], Ex::Between(_, a, b, _) => [Some(a), Some(b)], Ex::In(_, a, _) => [Some(a), None], _ => [None, None] };
+        if let Some(c) = sides.into_iter().flatten().find_map(explicit) { collation(c)?; }
         Ok((x, m))
     }
     fn expr_(&mut self, e: &Expr, s: &Scope) -> Res<(X, Meta)> {
@@ -251,7 +256,7 @@ impl<'c> Planner<'c> {
             },
             Ex::Bind(i) => { if self.pure { return err("parameters prohibited in views and triggers") } (X::Bind(*i), PLAIN) }
             Ex::Un(u, a) => { let (x, m) = self.expr(a, s)?; if matches!(x, X::Row(_)) { return err("row value misused") } match (u, &x) { (Un::Plus, _) => (X::Un(Un::Plus, b(x)), Meta { aff: None, ..m }), (Un::Neg, X::Lit(Int(i))) if *i != i64::MIN => (X::Lit(Int(-i)), PLAIN), (Un::Neg, X::Lit(Real(f))) => (X::Lit(Real(-f)), PLAIN), _ => (X::Un(*u, b(x)), PLAIN) } }
-            Ex::Collate(a, c) => { let (x, m) = self.expr(a, s)?; (x, Meta { coll: Some((collation(c)?, true)), ..m }) }
+            Ex::Collate(a, c) => { let (x, m) = self.expr(a, s)?; (x, Meta { coll: collation(c).ok().map(|c| (c, true)), ..m }) }
             Ex::Cast(a, t) => { let x = self.x(a, s)?; (X::Cast(b(x), t.clone()), Meta { aff: Some(Aff::of(t)), ..PLAIN }) }
             Ex::Null(not, a) => { let x = self.expr(a, s)?.0; if matches!(x, X::Row(_)) { return err("row value misused") } (X::Null(*not, b(x)), PLAIN) }
             Ex::Bin(Op::And, ..) if never(e) => (X::Lit(Int(0)), PLAIN),
@@ -268,9 +273,10 @@ impl<'c> Planner<'c> {
                 let how = l.iter().zip(&r).map(|(x, y)| Self::joint(x.1, y.1)).collect();
                 (X::CmpRow(*op, l.into_iter().map(|x| x.0).collect(), r.into_iter().map(|x| x.0).collect(), how), PLAIN)
             }
-            Ex::Bin(op @ (Op::Arrow | Op::Arrow2), l, r) => { let (x, m) = self.expr(l, s)?; let y = self.x(r, s)?; (X::Fn(if *op == Op::Arrow { "->" } else { "->>" }, vec![x, y], vec![m.json, false], Collation::Binary), Meta { json: *op == Op::Arrow, ..PLAIN }) }
-            Ex::Bin(op, l, r) => { let ((x, m), (y, n)) = (self.expr(l, s)?, self.expr(r, s)?); if matches!(x, X::Row(_)) || matches!(y, X::Row(_)) { return err("row value misused") } (X::Bin(*op, b(x), b(y)), Meta { coll: match (m.coll, n.coll) { (Some((c, true)), _) | (_, Some((c, true))) => Some((c, true)), _ => None }, ..PLAIN }) }
+            Ex::Bin(op @ (Op::Arrow | Op::Arrow2), l, r) => { let (x, m) = self.expr(l, s)?; let y = self.x(r, s)?; for x in [&x, &y] { self.single(x)? } (X::Fn(if *op == Op::Arrow { "->" } else { "->>" }, vec![x, y], vec![m.json, false], Collation::Binary), Meta { json: *op == Op::Arrow, ..PLAIN }) }
+            Ex::Bin(op, l, r) => { let ((x, m), (y, n)) = (self.expr(l, s)?, self.expr(r, s)?); if matches!(x, X::Row(_)) || matches!(y, X::Row(_)) { return err("row value misused") } for x in [&x, &y] { self.single(x)? } (X::Bin(*op, b(x), b(y)), Meta { coll: match (m.coll, n.coll) { (Some((c, true)), _) | (_, Some((c, true))) => Some((c, true)), _ => None }, ..PLAIN }) }
             Ex::Like(not, name, l, r, esc) => {
+                if esc.is_some() && name != "LIKE" { return err(format!("wrong number of arguments to function {name}()")) }
                 let name = match &name[..] { "LIKE" => "like", "GLOB" => "glob", n => return err(format!("no such function: {n}")) };
                 let mut a = vec![self.x(r, s)?, self.x(l, s)?];
                 if let Some(e) = esc { a.push(self.x(e, s)?) }
@@ -311,7 +317,16 @@ impl<'c> Planner<'c> {
                 }
             }
             Ex::Case(a, v, other) => {
-                let base = a.as_ref().map(|a| self.expr(a, s)).transpose()?;
+                if let Some(Expr { k: Ex::Row(l), .. }) = a.as_deref() {
+                    // rows are compared as if each WHEN said so
+                    let base = a.as_deref().expect("checked");
+                    let mut arms = vec![];
+                    for (c, r) in v { if !matches!(&c.k, Ex::Row(r) if r.len() == l.len()) { return err("row value misused") } arms.push((self.x(&Expr { at: c.at, k: Ex::Bin(Op::Eq, Box::new(base.clone()), Box::new(c.clone())) }, s)?, self.x(r, s)?)) }
+                    return Ok((X::Case(None, arms, other.as_ref().map(|e| self.x(e, s)).transpose()?.map(b)), PLAIN));
+                }
+                let mut base = a.as_ref().map(|a| self.expr(a, s)).transpose()?;
+                let mut held = None;
+                if let Some((x, _)) = &mut base { if shaky(x) { let r = self.take(1); held = Some(Box::new((std::mem::replace(x, X::Reg(r)), r))) } }
                 let mut arms = vec![];
                 for (c, r) in v {
                     let (x, m) = self.expr(c, s)?;
@@ -319,13 +334,12 @@ impl<'c> Planner<'c> {
                     let x = match &base { Some((l, n)) => { let (aff, coll) = Self::joint(*n, m); X::Cmp(Op::Eq, b(l.clone()), b(x), aff, coll) } None => x };
                     arms.push((x, self.x(r, s)?));
                 }
-                let base = base.filter(|b| shaky(&b.0));
-                if base.is_some() { return err("a random value in CASE is not supported yet") }
-                (X::Case(None, arms, other.as_ref().map(|e| self.x(e, s)).transpose()?.map(b)), PLAIN)
+                (X::Case(held, arms, other.as_ref().map(|e| self.x(e, s)).transpose()?.map(b)), PLAIN)
             }
             Ex::Sub(q) => { let q = self.sub(q, s)?; let m = q.sel.meta[0]; (X::Sub(q, 0), Meta { json: false, coll: None, ..m }) }
             Ex::Exists(q) => { let was = std::mem::replace(&mut self.exists, true); let q = self.sub(q, s); self.exists = was; (X::Exists(q?), PLAIN) }
             Ex::Row(v) => (X::Row(self.exprs(v, s)?), PLAIN),
+            Ex::Raise(..) if !self.in_trigger => return err("RAISE() may only be used within a trigger-program"),
             Ex::Raise(k, m) => (X::Raise(*k, m.as_ref().map(|m| self.x(m, s)).transpose()?.map(b)), PLAIN),
             Ex::Call(c) => return self.call(c, s),
         })
@@ -357,7 +371,9 @@ impl<'c> Planner<'c> {
                 // these ignore the frame
                 let f = if WINDOWS[..8].contains(&&c.name[..]) { Frame { unit: Unit::Rows, from: Bound::Start, to: Bound::End, exclude: Exclude::None } } else { f };
                 if f.unit == Unit::Range && order.len() != 1 && (matches!(f.from, Bound::Before(_) | Bound::After(_)) || matches!(f.to, Bound::Before(_) | Bound::After(_))) { return err("RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression") }
-                let mut end = |b: Bound| -> Res<End> { Ok(match b { Bound::Start => End::Start, Bound::End => End::End, Bound::Current => End::Current, Bound::Before(e) => End::Before(self.x(&e, s)?), Bound::After(e) => End::After(self.x(&e, s)?) }) };
+                // SQLite looks for a constant before it knows what functions are, and takes anything else for NULL
+                let mut fixed = |e: &Expr| -> Res<X> { let x = self.x(e, s)?; let mut y = true; walk(&x, &mut |x| y &= !matches!(x, X::Reg(_) | X::Sub(..) | X::Exists(_) | X::InSel(..)) && !matches!(x, X::Fn(n, ..) if !n.starts_with('\0'))); Ok(if y { x } else { X::Lit(Null) }) };
+                let mut end = |b: Bound| -> Res<End> { Ok(match b { Bound::Start => End::Start, Bound::End => End::End, Bound::Current => End::Current, Bound::Before(e) => End::Before(fixed(&e)?), Bound::After(e) => End::After(fixed(&e)?) }) };
                 let (from, to) = (end(f.from)?, end(f.to)?);
                 let filter = c.filter.as_ref().map(|e| self.x(e, s)).transpose()?;
                 Ok(Win { name: c.name.clone(), agg: kind, json: args.iter().map(|a| a.1.json).collect(), coll: args.first().and_then(|a| a.1.coll).map_or(Collation::Binary, |c| c.0), args: args.into_iter().map(|a| a.0).collect(), filter, partition, order, unit: f.unit, from, to, exclude: f.exclude, reg: self.take(1) })
@@ -413,10 +429,10 @@ impl<'c> Planner<'c> {
             return Ok((X::Reg(reg), m));
         }
         if c.filter.is_some() { return err(format!("FILTER may not be used with non-aggregate {}()", c.name)) }
-        if c.distinct { return err(format!("DISTINCT is not supported for {}()", c.name)) }
+        if !c.order.is_empty() { return err(format!("ORDER BY may not be used with non-aggregate {}()", c.name)) }
         if WINDOWS.contains(&&c.name[..]) { return err(format!("misuse of window function {}()", c.name)) }
         let Some((lo, hi)) = func::known(&c.name) else { return err(format!("no such function: {}", c.name)) };
-        if c.star || c.args.len() < lo || c.args.len() > hi { return err(format!("wrong number of arguments to function {}()", c.name)) }
+        if c.args.len() < lo || c.args.len() > hi { return err(format!("wrong number of arguments to function {}()", c.name)) }
         let a = c.args.iter().map(|e| self.expr(e, s)).collect::<Res<Vec<_>>>()?;
         if a.iter().any(|a| matches!(a.0, X::Row(_))) { return err("row value misused") }
         let json: Vec<bool> = a.iter().map(|a| a.1.json).collect();
@@ -529,7 +545,7 @@ impl<'c> Planner<'c> {
                     let (p, n, m, _) = self.core(q2, None, &[], false)?;
                     if n.len() != names.len() { return err("SELECTs to the left and right of UNION ALL do not have the same number of result columns") }
                     for (x, y) in meta_.iter_mut().zip(&m) { if x.coll.is_none() { x.coll = y.coll } }
-                    if self.cte_hits.remove(&id) { b.push((*op, p)) } else { if !b.is_empty() { return err(format!("circular reference: {}", c.name)) } a.push((*op, p)) }
+                    if self.cte_hits.remove(&id) { if !matches!(op, Compound::Union | Compound::UnionAll) { return err(format!("circular reference: {}", c.name)) } b.push((*op, p)) } else { if !b.is_empty() { return err(format!("circular reference: {}", c.name)) } a.push((*op, p)) }
                 }
                 let none = Scope::default();
                 let (limit, offset) = (q.limit.as_ref().map(|e| self.x(e, &none)).transpose()?, q.offset.as_ref().map(|e| self.x(e, &none)).transpose()?);
@@ -692,7 +708,7 @@ impl<'c> Planner<'c> {
             }
             Core::Query(q) => q,
         };
-        let exists = std::mem::replace(&mut self.exists, false);
+        let (exists, mine) = (std::mem::replace(&mut self.exists, false), std::mem::replace(&mut self.finds, false));
         let mut s = Scope { up, windows: q.windows.clone(), ..Scope::default() };
         let (mut levels, mut conds) = (vec![], vec![]);
         let (joins, fixed) = (std::mem::take(&mut self.joins), std::mem::replace(&mut self.fixed, false));
@@ -704,9 +720,11 @@ impl<'c> Planner<'c> {
         for o in &q.cols {
             let mut star = |of: Option<&String>| -> Res<()> {
                 let mut any = false;
-                for src in &s.srcs {
+                for (k, src) in s.srcs.iter().enumerate() {
                     if of.is_some_and(|n| !same(n, &src.name)) { continue }
                     any = true;
+                    // with two sources of one name there is no telling which is meant
+                    if let Some(two) = s.srcs.iter().enumerate().find(|(j, x)| *j != k && !x.name.is_empty() && same(&x.name, &src.name) && x.db == src.db) { if let Some(c) = src.cols.iter().find(|c| !c.hidden && !c.hide && two.1.cols.iter().any(|d| !d.hidden && same(&c.name, &d.name))) { return err(format!("ambiguous column name: {}.{}.{}", src.db.as_deref().unwrap_or("*"), src.name, c.name)) } }
                     for (i, c) in src.cols.iter().enumerate() {
                         if c.hidden || (c.hide && of.is_none()) { continue }
                         let m = Meta { aff: c.aff, coll: Some((c.coll, false)), json: false };
@@ -740,9 +758,14 @@ impl<'c> Planner<'c> {
         s.used.take();
         let mut out = vec![];
         let mut meta = vec![];
+        // names given to outputs do not count among the outputs themselves
+        let aliases = std::mem::take(&mut *s.aliases.borrow_mut());
         for (e, _, x) in &outs { let (x, m) = match x { Some((x, m)) => { reads(x, &mut |r| { s.used.borrow_mut().insert(r); }); (x.clone(), *m) } None => match self.expr(e, &s) { Err(e) if exists && e.message.starts_with("misuse of aggregate: ") => { s.agg_ok.set(true); s.win_ok.set(true); (X::Lit(Null), PLAIN) } r => r? } }; if matches!(x, X::Row(_)) || (Self::width(&x) > 1) { return err(format!("sub-select returns {} columns - expected 1", Self::width(&x))) } out.push(x); meta.push(m) }
+        *s.aliases.borrow_mut() = aliases;
         let having = match &q.having { Some(h) => { s.win_ok.set(false); let x = self.x(h, &s)?; s.win_ok.set(true); Some(x) } None => None };
         let (mut extra, mut sorts) = (vec![], vec![]);
+        // sorting does not make a query one about groups
+        s.agg_ok.set(grouped || q.from.is_none() || having.is_some() || !s.aggs.borrow().is_empty());
         for (i, t) in order.iter().enumerate() {
             let (mut e, mut coll) = (&t.e, None);
             while let Ex::Collate(x, c) = &e.k { coll = Some(collation(c)?); e = x }
@@ -789,12 +812,12 @@ impl<'c> Planner<'c> {
         if let Some((x, s)) = best {
             let out = std::mem::replace(&mut core.out, vec![x]);
             let group = core.group.take();
-            let r = self.arrange(&mut core, tests, &[s], true, fixed);
+            let r = self.arrange(&mut core, tests, &[s], true, fixed, mine);
             (core.out, core.group) = (out, group);
             r?;
             if let Some(g) = &mut core.group { g.first = core.sorted }
             core.sorted = false;
-        } else { self.arrange(&mut core, tests, &sorts, limited, fixed)? }
+        } else { self.arrange(&mut core, tests, &sorts, limited, fixed, mine)? }
         let names = outs.into_iter().map(|o| o.1).collect();
         Ok((core, names, meta, sorts))
     }
@@ -802,7 +825,7 @@ impl<'c> Planner<'c> {
     // ---- the order of a join, and how to read each source ----
 
     fn size(&mut self, l: &Level) -> f64 { match &l.src { Source::Table(t) => self.c.estimate(t), Source::Func(..) => 20.0, _ => 1000.0 } }
-    fn arrange(&mut self, core: &mut Core_, tests: Vec<(X, Option<usize>)>, sorts: &[Sort], limited: bool, fixed: bool) -> Res<()> {
+    fn arrange(&mut self, core: &mut Core_, tests: Vec<(X, Option<usize>)>, sorts: &[Sort], limited: bool, fixed: bool, mine: bool) -> Res<()> {
         let n = core.levels.len();
         let range = |l: &Level| l.base..l.base + l.width + 1;
         let ranges: Vec<_> = core.levels.iter().map(range).collect();
@@ -842,7 +865,7 @@ impl<'c> Planner<'c> {
                 if args[i] & !done != 0 { continue }
                 // sources stay in order around outer joins
                 if (outer || fixed) && i != place.len() { continue }
-                let (_, cost) = self.access(&core.levels[i], i, &tests, done, sizes[i], &[], false);
+                let (_, cost) = self.access(&core.levels[i], i, &tests, done, sizes[i], &[], false, mine);
                 // one that is joined to what is there goes before one that is not
                 let joined = place.is_empty() || tests.iter().any(|t| t.2 >> i & 1 == 1 && t.2 & done != 0 && t.2 & !(done | 1 << i) == 0);
                 let cost = if joined { cost } else { cost * 1000.0 };
@@ -864,7 +887,7 @@ impl<'c> Planner<'c> {
         for (k, i) in place.iter().enumerate() {
             let mut l = old[*i].take().expect("once");
             let ask: Vec<(usize, bool, Collation)> = if k == 0 && want.len() == sorts.len() && last.is_none() { want.iter().zip(&want_coll).map(|(w, c)| (w.0, w.1, *c)).collect() } else { vec![] };
-            let (a, _) = self.access(&l, *i, &tests, done, sizes[*i], &ask, limited);
+            let (a, _) = self.access(&l, *i, &tests, done, sizes[*i], &ask, limited, mine);
             l.access = a.0;
             l.fill_slots();
             if k == 0 { sorted = a.1 }
@@ -904,7 +927,7 @@ impl<'c> Planner<'c> {
     /// The best way to read a source when those in `done` are known, whether it comes in the order
     /// asked for, and about how many rows it takes to look at.
     #[allow(clippy::too_many_arguments)]
-    fn access(&mut self, l: &Level, me: usize, tests: &[(X, Option<usize>, u128)], done: u128, size: f64, ask: &[(usize, bool, Collation)], limited: bool) -> ((Access, bool), f64) {
+    fn access(&mut self, l: &Level, me: usize, tests: &[(X, Option<usize>, u128)], done: u128, size: f64, ask: &[(usize, bool, Collation)], limited: bool, mine: bool) -> ((Access, bool), f64) {
         if l.right { return ((Access::Scan(false), false), size) }
         let range = l.base..l.base + l.width + 1;
         // conditions on a column that the sources so far decide
@@ -1020,6 +1043,20 @@ impl<'c> Planner<'c> {
         if done != 0 && matches!(best.0 .0, Access::Scan(_)) || (done != 0 && best.1 > scan * 0.25) {
             let eq: Vec<_> = hits.iter().filter(|h| h.op == Op::Eq).map(|h| (h.col, h.x.clone(), h.aff, h.coll)).collect();
             if !eq.is_empty() { return ((Access::Hash(eq), false), 10.0 + scan / 50.0) }
+        }
+        // all rows, then: from the smallest index that has all it takes, as SQLite does, whose order programs get used to
+        let whole = match &best.0 .0 { Access::Scan(_) => true, Access::Index { eq, lo: None, hi: None, .. } => eq.is_empty() && !best.0 .1 && t.clustered.is_some(), _ => false };
+        if whole && !mine {
+            let all = t.row_room().max(1);
+            let mut least = if t.clustered.is_none() { 15 } else { i32::MAX };
+            for ix in t.indexes.iter().rev().filter(|i| i.root > 0 && i.filter.is_none()).chain(&t.clustered) {
+                let has = |c: usize| ix.cols.iter().any(|(k, _)| matches!(k, Key::Col(d) if *d == c));
+                if !(0..l.width).all(|i| !l.need[i] || has(i) || Some(i) == t.alias) || l.made.iter().any(|m| l.need[m.0]) { continue }
+                let size = t.key_room(ix);
+                if t.clustered.is_none() && size >= all { continue }
+                let cost = 15 * size / all;
+                if cost < least { least = cost; best = ((Access::Index { ix: ix.clone(), eq: vec![], lo: None, hi: None, rev: false, covers: true }, false), scan) }
+            }
         }
         best
     }

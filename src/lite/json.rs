@@ -185,7 +185,7 @@ fn patch(a: J, b: &J) -> J {
 }
 /// Does this function return JSON, which goes into other JSON as such and not as a string?
 pub fn makes(name: &str) -> bool { matches!(name, "json" | "json_array" | "json_object" | "json_set" | "json_insert" | "json_replace" | "json_remove" | "json_patch" | "json_group_array" | "json_group_object" | "json_extract" | "->" | "json_quote") }
-fn arrow(p: &Cell) -> Result<Vec<Step>, String> { match p { Int(i) => Ok(vec![if *i < 0 { Step::Back(i.unsigned_abs() as usize) } else { Step::At(*i as usize) }]), p => { let s = string(p); if s.starts_with('$') { path(&s) } else if let Some(n) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).and_then(|s| s.parse().ok()) { Ok(vec![Step::At(n)]) } else { Ok(vec![Step::Key(s)]) } } } }
+fn arrow(p: &Cell) -> Result<Vec<Step>, String> { if matches!(p, Text(t) | Blob(t) if t.is_empty()) { return Err("bad JSON path: ''".into()) } match p { Int(i) => Ok(vec![if *i < 0 { Step::Back(i.unsigned_abs() as usize) } else { Step::At(*i as usize) }]), p => { let s = string(p); if s.starts_with('$') { path(&s) } else if let Some(n) = s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).and_then(|s| s.parse().ok()) { Ok(vec![Step::At(n)]) } else { Ok(vec![Step::Key(s)]) } } } }
 
 /// `json[i]` tells whether argument `i` is JSON already. `None`: not one of these functions.
 pub fn call(name: &str, a: &[Cell], json: &[bool]) -> Option<Result<Cell, String>> {
@@ -208,6 +208,7 @@ pub fn call(name: &str, a: &[Cell], json: &[bool]) -> Option<Result<Cell, String
             text(J::Obj(v).show())
         }
         "json_extract" => {
+            if a.len() < 2 { return Ok(Null) }
             let Some(j) = doc(&a[0])? else { return Ok(Null) };
             if a[1..].iter().any(|p| matches!(p, Null)) { return Ok(Null) }
             if a.len() == 2 { return Ok(get(&j, &path(&string(&a[1]))?).map_or(Null, J::cell)) }

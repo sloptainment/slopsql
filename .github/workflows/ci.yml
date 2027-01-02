@@ -33,3 +33,5 @@ jobs:
           ./target/release/interop damage 2000
           ./target/release/shapes 1500 3
           ./target/release/duel 300 1 file
+          ./target/release/fuzz 400 1
+          ./target/release/same -q sql/*.sql | tail -1

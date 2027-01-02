@@ -37,7 +37,7 @@ impl std::fmt::Display for Error {
 fn corrupt<T>(m: impl Into<String>) -> Res<T> { Err(Error::Corrupt(m.into())) }
 
 /// A row of the schema table.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct Entry { pub rowid: i64, pub kind: String, pub name: String, pub table: String, pub root: u32, pub sql: Option<String> }
 
 impl File {

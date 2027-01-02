@@ -17,7 +17,7 @@ type Go<'s> = &'s mut dyn FnMut(&mut Run) -> Res<bool>;
 pub type Map<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<crate::earley::Fx>>;
 
 /// Everything one statement needs while it runs.
-pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, /** answers of queries that read rows of others, by what they read */ memos: Map<usize, Memo>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, /** what the statement says to do about conflicts */ pub or: Option<Conflict>, /** rows changed so far */ pub counted: i64, partners: HashMap<usize, HashSet<usize>>, /** the query that groups what is being read */ groups: Option<Box<Groups>>, bar: Option<Box<Bar>>, /** buffers */ pub b: Scraps }
+pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, /** answers of queries that read rows of others, by what they read */ memos: Map<usize, Memo>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, /** the table an UPDATE or DELETE is for */ pub target: (usize, u32), /** what the statement says to do about conflicts */ pub or: Option<Conflict>, /** rows changed so far */ pub counted: i64, partners: HashMap<usize, HashSet<usize>>, /** the query that groups what is being read */ groups: Option<Box<Groups>>, bar: Option<Box<Bar>>, /** buffers */ pub b: Scraps }
 /// Buffers that go from one statement to the next, for their memory.
 #[derive(Default)]
 pub struct Scraps { regs: Vec<Cell>, pub lay: Vec<(u64, u32)>, pub open: Vec<u32>, /** new numbers for a record: where, and their bytes */ pub poke: Vec<(usize, [u8; 8], usize)>, /** buffers */ pub lay2: Vec<(u64, u32)>, pub rec: Vec<u8>, pub out: Vec<u8>, pub spare: (Vec<Cell>, Vec<Cell>), pub keys: Vec<Cell> }
@@ -31,13 +31,19 @@ pub fn sort_cmp(a: &Cell, b: &Cell, desc: bool, first: bool, c: Collation) -> Or
 fn holds(op: Op, o: Ordering) -> bool { match op { Op::Eq | Op::Is => o.is_eq(), Op::Ne | Op::IsNot => o.is_ne(), Op::Lt => o.is_lt(), Op::Le => o.is_le(), Op::Gt => o.is_gt(), _ => o.is_ge() } }
 fn logic(b: Option<bool>) -> Cell { b.map_or(Null, int) }
 /// The row id a value stands for, if it is one.
-pub fn as_rowid(c: &Cell) -> Option<i64> { match soften(c.clone(), Some(Aff::Numeric)) { Int(i) => Some(i), Real(f) => if f == 0.0 { Some(0) } else { whole(f) }, _ => None } }
+pub fn as_rowid(c: &Cell) -> Option<i64> { match soften(c.clone(), Some(Aff::Numeric)) { Int(i) => Some(i),  Real(f) => if f == 0.0 { Some(0) } else { whole(f) }, _ => None } }
 
+/// Does a query without grouping and the like read this table (its database and root)?
+fn plain_over(s: &Sel, t: (usize, u32)) -> bool {
+    let Body::Core(c) = &s.body else { return false };
+    s.limit.is_none() && s.order.is_empty() && !c.distinct && c.group.is_none() && c.wins.is_empty()
+        && c.levels.iter().any(|l| match &l.src { Source::Table(x) => (x.db, x.root) == t, Source::Query(q) => plain_over(&q.sel, t), _ => false })
+}
 impl<'c> Run<'c> {
     pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { let mut b = c.scraps.take().unwrap_or_default();
         let mut r = std::mem::take(&mut b.regs);
         r.resize(regs, Null);
-        Run { c, regs: r, b, binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), memos: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, or: None, counted: 0, partners: HashMap::new(), groups: None, bar: None }
+        Run { c, regs: r, b, binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), memos: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, target: (0, 0), or: None, counted: 0, partners: HashMap::new(), groups: None, bar: None }
     }
     /// Leaves the buffers for the next statement.
     pub fn done(mut self) { self.regs.clear(); self.b.regs = self.regs; self.c.scraps = Some(self.b) }
@@ -98,7 +104,7 @@ impl<'c> Run<'c> {
                 if null { Null } else { int(*not) }
             }
             X::InSel(not, a, q, how) => self.in_query(*not, a, q, how)?,
-            X::Case(_, v, other) => { for (c, r) in v { if self.holds(c)? { return self.eval(r) } } match other { Some(e) => self.eval(e)?, None => Null } }
+            X::Case(held, v, other) => { if let Some(h) = held { let c = self.eval(&h.0)?; self.regs[h.1] = c } for (c, r) in v { if self.holds(c)? { return self.eval(r) } } match other { Some(e) => self.eval(e)?, None => Null } }
             X::Coalesce(v) => { for x in v { let c = self.eval(x)?; if !matches!(c, Null) { return Ok(c) } } Null }
             X::Fn(n, a, json, c) => {
                 let mut v: Vec<Cell> = Vec::with_capacity(a.len());
@@ -239,7 +245,7 @@ impl<'c> Run<'c> {
                     let mut other = HashMap::new();
                     self.core(c, &mut |_, r| { other.entry(key(r)).or_insert_with(|| Row::from(r)); Ok(true) })?;
                     let mut seen = HashSet::new();
-                    match op { Compound::Union => { rows.retain(|r| seen.insert(key(r))); rows.extend(other.into_iter().filter(|(k, _)| !seen.contains(k)).map(|x| x.1)) } Compound::Except => rows.retain(|r| { let k = key(r); !other.contains_key(&k) && seen.insert(k) }), _ => rows.retain(|r| { let k = key(r); other.contains_key(&k) && seen.insert(k) }) }
+                    match op { Compound::Union => { /* of equal rows the one that comes last in the query */ rows.retain(|r| { let k = key(r); !other.contains_key(&k) && seen.insert(k) }); rows.extend(other.into_values()) } Compound::Except => rows.retain(|r| { let k = key(r); !other.contains_key(&k) && seen.insert(k) }), _ => rows.retain(|r| { let k = key(r); other.contains_key(&k) && seen.insert(k) }) }
                     sorted = true;
                 }
                 // SQLite finds duplicates by sorting, and programs have come to rely on the order
@@ -365,6 +371,7 @@ impl<'c> Run<'c> {
         let mut at = 0;
         let more = self.read(l, &mut |run| {
             at += 1;
+            run.c.tick()?;
             for x in &l.on { if !run.holds(x)? { return Ok(true) } }
             matched = true;
             if l.right { hits.insert(at); }
@@ -435,6 +442,8 @@ impl<'c> Run<'c> {
     /// The rows of a source that is not a table. `None` if it should be run on the spot.
     fn stored(&mut self, l: &Level) -> Res<Option<Rc<Vec<Row>>>> {
         Ok(Some(match &l.src {
+            // over a table that is changing, a plain query is part of the one around it and sees what it is now
+            Source::Query(q) if self.target != (0, 0) && q.outer.is_empty() && plain_over(&q.sel, self.target) => return Ok(None),
             Source::Query(q) => { if q.steady && q.outer.is_empty() && !self.subs.contains_key(&q.id) && (!self.seen.insert(q.id) || self.changing) || self.subs.contains_key(&q.id) { self.rows(q, None)? } else if q.steady && !q.outer.is_empty() && !self.changing && !self.seen.insert(q.id) { self.rows(q, None)? } else { return Ok(None) } }
             Source::Cte(id) => self.cte(*id)?,
             Source::Func(n, a) => { let mut v = vec![]; for x in a { v.push(self.eval(x)?) } Rc::new(match *n { "json_each" | "json_tree" => json::rows(&v, *n == "json_tree").or_else(fail)?.into_iter().map(|mut r| { r.push(v.first().cloned().unwrap_or(Null)); r.push(v.get(1).cloned().unwrap_or(Null)); r.into() }).collect(), n => super::pragma::rows(self.c, n, &v)?.into_iter().map(Row::from).collect() }) }
@@ -449,6 +458,7 @@ impl<'c> Run<'c> {
         let mut row = vec![Null; l.width];
         'rows: while !queue.is_empty() {
             for (x, v) in row.iter_mut().zip(queue.drain(..l.width)) { *x = v }
+            self.c.tick()?;
             if !sink(self, &row)? { return Ok(false) }
             self.regs[l.base..l.base + l.width].swap_with_slice(&mut row);
             self.to_reals(l);
@@ -480,6 +490,7 @@ impl<'c> Run<'c> {
             let mut i = 0;
             // each row is taken from the queue in turn, and what it leads to goes in
             loop {
+                self.c.tick()?;
                 let r = if p.order.is_empty() { let Some(r) = queue.get(i).cloned() else { break }; i += 1; if i > 4096 && i * 2 > queue.len() { queue.drain(..i); i = 0 } r } else {
                     let Some(k) = (0..queue.len()).min_by(|a, b| p.order.iter().map(|o| sort_cmp(&queue[*a][o.x], &queue[*b][o.x], o.desc, o.first, o.coll)).find(|o| o.is_ne()).unwrap_or(a.cmp(b))) else { break };
                     queue.remove(k)
@@ -600,6 +611,7 @@ impl<'c> Run<'c> {
             while let Some((mut n, mut i)) = cur.leaf() {
                 let end = match hi { Some(h) => n.upto(h)?, None => n.len() };
                 let from = i;
+                self.c.stopped()?;
                 let quick = match &mut self.bar { Some(b) => b.read(&n, i, end)?, None => false };
                 loop {
                     if let (true, Some(b)) = (quick, &self.bar) { i = from + b.next(i - from) }
@@ -670,6 +682,7 @@ impl<'c> Run<'c> {
     }
     /// Gives rows of a page to the query that groups them, if it can take them all at once.
     fn by_page(&mut self, l: &Level, with: &[Cell], n: &crate::sqlite::Node, a: usize, b: usize) -> Res<bool> {
+        self.c.stopped()?;
         let Some(mut g) = self.groups.take() else { return Ok(false) };
         let r = g.eat(l, with, self.c.world.case, n, a, b);
         self.groups = Some(g);
@@ -818,7 +831,10 @@ impl<'c> Run<'c> {
                 let Some((node, mut i, end)) = cur.stretch(stop, &parts)? else { break };
                 let more = end == node.len() || !node.is_leaf() && end > i;
                 if covers && end > i && self.groups.as_ref().is_some_and(|g| g.for_level(l)) && self.by_page(l, &with, &node, i, end)? { i = end }
+                let from = i;
+                let quick = match &mut self.bar { Some(b) if covers && b.level == l.id => b.read(&node, i, end)?, _ => false };
                 while i < end {
+                    if let (true, Some(b)) = (quick, &self.bar) { i = from + b.next(i - from); if i >= end { break } }
                     if covers {
                         let mut rowid = 0;
                         open.clear();

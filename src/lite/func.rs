@@ -219,7 +219,7 @@ impl Acc {
                 Int(i) if !self.is_real => match self.int.checked_add(*i) { Some(n) => self.int = n, None => { self.start_real(); self.over = true; self.step(*i as f64) } },
                 Int(i) => self.step(*i as f64),
                 Real(f) => { self.start_real(); self.over = false; self.step(*f) }
-                x => { let (v, w) = read_number(&bytes(x)); return self.one(&if w && matches!(x, Text(_)) { v } else { Real(to_real(&v)) }, coll).inspect(|_| self.n -= 1) }
+                x => { let (v, w) = read_number(&bytes(x)); return self.one(&if w && matches!(x, Text(_)) { v } else { Real(to_real(x)) }, coll).inspect(|_| self.n -= 1) }
             },
             _ => {
                 let better = self.n == 1 || { let o = if let (Int(a), Int(b)) = (x, &self.best) { a.cmp(b) } else { compare(x, &self.best, coll) }; if self.kind == Agg::Min { o.is_lt() } else { o.is_gt() } };
@@ -252,7 +252,7 @@ impl Acc {
         if matches!(x, Null) { return }
         self.n -= 1;
         if self.kind == Agg::Count { return }
-        let x = match x { Int(_) | Real(_) => x.clone(), x => { let (v, w) = read_number(&bytes(x)); if w && matches!(x, Text(_)) { v } else { Real(to_real(&v)) } } };
+        let x = match x { Int(_) | Real(_) => x.clone(), x => { let (v, w) = read_number(&bytes(x)); if w && matches!(x, Text(_)) { v } else { Real(to_real(x)) } } };
         match x {
             Int(i) if !self.is_real => match self.int.checked_sub(i) { Some(n) => self.int = n, None => { self.start_real(); self.over = true; self.step(-(i as f64)) } },
             x => self.step(-to_real(&x)),

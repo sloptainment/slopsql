@@ -30,9 +30,9 @@ impl Bar {
     pub fn plan(c: &Core_, x: usize, desc: bool) -> Option<Bar> {
         let [l] = &c.levels[..] else { return None };
         let Source::Table(t) = &l.src else { return None };
-        if t.clustered.is_some() || l.left || l.right || c.group.is_some() || !c.wins.is_empty() || c.distinct || !l.on.is_empty() || !l.tests.is_empty() || !matches!(l.access, Access::Scan(false) | Access::RowidRange(_, _, false)) { return None }
+        if t.clustered.is_some() || l.left || l.right || c.group.is_some() || !c.wins.is_empty() || c.distinct || !l.on.is_empty() || !l.tests.is_empty() || !matches!(l.access, Access::Scan(false) | Access::RowidRange(_, _, false) | Access::Index { covers: true, rev: false, .. }) { return None }
         if !c.out.iter().chain(&c.extra).all(|x| matches!(x, X::Reg(_) | X::Lit(_))) { return None }
-        Some(Bar { level: l.id, at: place(l.there(), t, None, c.out.iter().chain(&c.extra).nth(x)?)?, desc, last: None, cols: [vec![]], ids: vec![] })
+        Some(Bar { level: l.id, at: place(l.there(), t, if let Access::Index { ix, .. } = &l.access { Some(ix.cols.len() - 1) } else { None }, c.out.iter().chain(&c.extra).nth(x)?)?, desc, last: None, cols: [vec![]], ids: vec![] })
     }
     /// Reads the column out of a page. `false`: it does not only hold whole numbers.
     pub fn read(&mut self, n: &Node, a: usize, b: usize) -> Res<bool> {

@@ -52,8 +52,9 @@ fn shift(w: &mut When, m: &str, first: bool) -> Option<()> {
     if w.raw.is_some() {
         let f = w.raw.expect("checked");
         match &m[..] {
-            "unixepoch" if first => { w.ms = (f * 1000.0).round() as i64 + EPOCH; w.raw = None; return Some(()) }
-            "auto" if first => { if !(0.0..5373484.5).contains(&f) { w.ms = (f * 1000.0).round() as i64 + EPOCH } w.raw = None; return Some(()) }
+            "unixepoch" if first => { if !(-210866760000.0..253402300800.0).contains(&f) { return None } w.ms = (f * 1000.0).round() as i64 + EPOCH; w.raw = None; return Some(()) }
+            "auto" if first => { if !(-210866760000.0..253402300800.0).contains(&f) { return None } if !(0.0..5373484.5).contains(&f) { w.ms = (f * 1000.0).round() as i64 + EPOCH } w.raw = None; return Some(()) }
+            _ if !(0.0..5373484.5).contains(&f) => return None,
             "julianday" if first => { w.raw = None; return Some(()) }
             _ => w.raw = None,
         }
@@ -99,6 +100,9 @@ fn shift(w: &mut When, m: &str, first: bool) -> Option<()> {
     let f = to_real(&f);
     let u = u.trim();
     let u = u.strip_suffix('s').unwrap_or(u);
+    // more than all the time there is
+    let most = match u { "day" => 5373485.0, "hour" => 1.2897e8, "minute" => 7.7379e9, "second" => 4.6427e11, "month" => 176546.0, "year" => 14713.0, _ => return None };
+    if f.abs() >= most { return None }
     let ms = match u { "day" => DAY as f64, "hour" => 3_600_000.0, "minute" => 60_000.0, "second" => 1000.0,
         "month" => { add_months(w, f as i64); f.fract() * 30.0 * DAY as f64 / f.abs().max(1e-300) * 0.0 + f.fract() * 30.0 * DAY as f64 }
         "year" => { add_months(w, f as i64 * 12); f.fract() * 365.0 * DAY as f64 } _ => return None };

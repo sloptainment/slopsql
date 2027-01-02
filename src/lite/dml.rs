@@ -187,6 +187,7 @@ impl Planner<'_> {
             } }
         }
         let q = Select { with: with.to_vec(), recursive, first: Core::Query(Box::new(Query { distinct: false, cols, from: Some(from), filter: filter.cloned(), group: vec![], having: None, windows: vec![] })), rest: vec![], order: order.to_vec(), limit: limit.cloned(), offset: offset.cloned() };
+        self.finds = true;
         let sel = self.select(&q, frame)?;
         let Body::Core(source) = sel.body else { return fail("a change needs a table") };
         let set = match set { None => None, Some(_) if early => Some(targets.iter().enumerate().map(|(i, c)| (*c, X::Lit(Int((width + i) as i64)))).collect()), Some(a) => { let s = Scope { srcs: vec![table_src(&t, to.old, shown.clone(), Some(self.c.dbs[t.db].name.clone()))], up: frame, ..Scope::default() }; Some(self.assigns(a, &t, &s)?) } };
@@ -480,7 +481,7 @@ impl Run<'_> {
             self.regs[to.new + n] = if matches!(id, Null) { Int(-1) } else { id.clone() };
             if let (Some(a), true) = (t.alias, matches!(id, Null)) { self.regs[to.new + a] = Int(-1) }
             self.make(to)?;
-            if t.view.is_some() { if self.fire(to, Time::Instead, 0, &[])? { self.count(&mut st.done) } return Ok(()) }
+            if t.view.is_some() { self.fire(to, Time::Instead, 0, &[])?; return Ok(()) }
             if !self.fire(to, Time::Before, 0, &[])? { return Ok(()) }
         }
         let known = !matches!(id, Null);
@@ -656,6 +657,7 @@ impl Run<'_> {
         };
         let (mut picked, mut values, mut rest) = (vec![], vec![], vec![]);
         while let Some((n, from)) = cur.leaf() {
+            self.c.stopped()?;
             if let Some((see, set)) = &mut sheet {
                 let to = match hi { Some(h) => n.upto(h)?, None => n.len() };
                 let m = to.saturating_sub(from);
@@ -775,7 +777,7 @@ impl Run<'_> {
         for (c, x) in set {
             let v = match vals { Some(v) => { let X::Lit(Int(i)) = x else { unreachable!() }; v[*i as usize].clone() } None => self.eval(x)? };
             if *c == n || Some(*c) == t.alias {
-                let Some(i) = as_rowid(&v) else { return Err(Fault { code: 20, message: "datatype mismatch".into(), how: None }.into()) };
+                let Some(i) = as_rowid(&v).filter(|i| *i != i64::MIN || !matches!(apply(v, Aff::Integer), Real(_))) else { return Err(Fault { code: 20, message: "datatype mismatch".into(), how: None }.into()) };
                 new[n] = Int(i);
                 if let Some(a) = t.alias { new[a] = Int(i) }
             } else { new[*c] = apply(v, t.cols[*c].aff) }
@@ -801,6 +803,7 @@ impl Run<'_> {
         self.or = p.or;
         let to = &p.to;
         let t = to.t.clone();
+        self.target = (t.db, t.root);
         // which rows, and for some statements with what
         let mut rows: Vec<super::Row> = vec![];
         let c = &p.source;
@@ -824,6 +827,14 @@ impl Run<'_> {
         self.gather(p, &mut rows)?;
         let mut done = 0;
         let mut given: Vec<Vec<Cell>> = vec![];
+        // in the order of their keys, unless the rows change while they are being found. A row that
+        // several rows of FROM match takes the last of them
+        if t.view.is_none() && p.order.is_empty() && (p.early || !self.passing(p)) {
+            let parts: Vec<crate::sqlite::Part> = t.clustered.as_ref().map_or(vec![], |c| c.parts[..c.own].to_vec());
+            let key = |a: &super::Row, b: &super::Row| crate::sqlite::compare_keys(&a[..p.width], &b[..p.width], &parts);
+            if p.early { rows.reverse() }
+            if !rows.is_sorted_by(|a, b| key(a, b).is_lt()) { rows.sort_by(|a, b| key(a, b)); rows.dedup_by(|b, a| key(a, b).is_eq()) }
+        }
         let mut seen = std::collections::HashSet::new();
         for r in rows {
             let id = match (&t.clustered, t.view.is_some()) { (_, true) => Id::Row(0), (None, _) => Id::Row(to_int(&r[0])), _ => Id::Key(r[..p.width].to_vec()) };
@@ -831,12 +842,24 @@ impl Run<'_> {
             if t.view.is_some() { for (i, v) in r[..p.width].iter().enumerate() { self.regs[to.old + i] = v.clone() } } else if !self.load(to, &id)? { continue }
             let ok = match &p.set { Some(s) => self.update_row(to, &id, s, p.early.then_some(&r[..]), p.or)?, None if t.view.is_some() => self.fire(to, Time::Instead, 2, &[])?, None => self.delete_row(to, &id, true)? };
             if !ok { continue }
-            self.count(&mut done);
+            // what a trigger does instead does not count
+            if t.view.is_none() { self.count(&mut done) }
             if let Some(r) = &p.ret { given.push(r.out.iter().map(|x| self.eval(x)).collect::<Res<_>>()?) }
         }
         for g in given { sink(self, &g)?; }
         let _ = &p.ret;
         Ok(done)
+    }
+    /// Does SQLite change each row as soon as it finds it?
+    fn passing(&self, p: &ChangePlan) -> bool {
+        let (t, Some(set)) = (&p.to.t, &p.set) else { return false };
+        let of_key = |c: usize| match &t.clustered { None => c == t.cols.len() || Some(c) == t.alias, Some(k) => k.cols[..k.own].iter().any(|(k, _)| matches!(k, Key::Col(d) if *d == c)) };
+        let swaps = p.or == Some(Conflict::Replace) || p.or.is_none() && t.indexes.iter().chain(&t.clustered).any(|i| i.unique == Some(Conflict::Replace));
+        let l = &p.source.levels[0];
+        let used = match &l.access { Access::Index { ix, .. } => !ix.cols.iter().any(|(k, _)| match k { Key::Col(c) => set.iter().any(|s| s.0 == *c), Key::Rowid => false, Key::Expr(_) => true }), _ => true };
+        p.ret.is_none() && t.triggers.is_empty() && !swaps && used && !set.iter().any(|s| of_key(s.0))
+            && !(self.c.foreign_keys && (!t.fks.is_empty() || !self.c.pointing(t).is_empty()))
+            && p.source.levels.iter().flat_map(|l| l.on.iter().chain(&l.tests).chain(l.quick.iter().map(|q| &q.all))).chain(&p.source.pre).all(super::plan::simple)
     }
     fn gather(&mut self, p: &ChangePlan, rows: &mut Vec<super::Row>) -> Res<()> {
         let num = |run: &mut Self, x: &Option<X>| -> Res<Option<i64>> { match x { Some(x) => { let v = run.eval(x)?; match apply(v, Aff::Numeric) { Int(i) => Ok(Some(i)), _ => Err(Fault { code: 20, message: "datatype mismatch".into(), how: None }.into()) } } None => Ok(None) } };

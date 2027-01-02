@@ -282,7 +282,7 @@ fn damage(dir: &Path, files: u64, seed: u64) {
             if r.n(4) == 0 { f.drop("t")?; }
             f.commit()
         };
-        match run(&mut f, &mut r) { Ok(()) => fine += 1, Err(slopsql::sqlite::Error::Corrupt(_) | slopsql::sqlite::Error::Unsupported(_)) => told += 1, Err(e) => panic!("file {k}: {e}") }
+        match run(&mut f, &mut r) { Ok(()) => fine += 1, Err(slopsql::sqlite::Error::Corrupt(_) | slopsql::sqlite::Error::Stranger | slopsql::sqlite::Error::Unsupported(_)) => told += 1, Err(e) => panic!("file {k}: {e}") }
         assert!(start.elapsed().as_secs() < 5, "file {k} took {:?}", start.elapsed());
     }
     println!("{files} damaged files: {told} reported, {fine} usable anyway, no crash");

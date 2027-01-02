@@ -13,7 +13,9 @@ enum T { Word(String), /** a name in quotes, and whether those were double quote
 struct Tok { t: T, a: usize, b: usize }
 
 /// Words that cannot be names.
-const RESERVED: &[&str] = &["ADD", "ALL", "ALTER", "AND", "AS", "AUTOINCREMENT", "BETWEEN", "CASE", "CHECK", "COLLATE", "COMMIT", "CONSTRAINT", "CREATE", "DEFAULT", "DEFERRABLE", "DELETE", "DISTINCT", "DROP", "ELSE", "ESCAPE", "EXISTS", "FOREIGN", "FROM", "GROUP", "HAVING", "IN", "INDEX", "INSERT", "INTO", "IS", "ISNULL", "JOIN", "LIMIT", "NOT", "NOTHING", "NOTNULL", "NULL", "ON", "OR", "ORDER", "PRIMARY", "REFERENCES", "RETURNING", "SELECT", "SET", "TABLE", "THEN", "TO", "TRANSACTION", "UNION", "UNIQUE", "UPDATE", "USING", "VALUES", "WHEN", "WHERE"];
+const RESERVED: &[&str] = &["ADD", "ALL", "ALTER", "AND", "AS", "AUTOINCREMENT", "BETWEEN", "CASE", "CHECK", "COLLATE", "COMMIT", "CONSTRAINT", "CREATE", "DEFAULT", "DEFERRABLE", "DELETE", "DISTINCT", "DROP", "ELSE", "ESCAPE", "EXCEPT", "EXISTS", "FOREIGN", "FROM", "GROUP", "HAVING", "IN", "INDEX", "INSERT", "INTERSECT", "INTO", "IS", "ISNULL", "JOIN", "LIMIT", "NOT", "NOTHING", "NOTNULL", "NULL", "ON", "OR", "ORDER", "PRIMARY", "REFERENCES", "RETURNING", "SELECT", "SET", "TABLE", "THEN", "TO", "TRANSACTION", "UNION", "UNIQUE", "UPDATE", "USING", "VALUES", "WHEN", "WHERE"];
+/// Every word that means something to SQLite; a name that is one goes in quotes when SQLite writes it.
+pub const WORDS: &[&str] = &["ABORT", "ACTION", "ADD", "AFTER", "ALL", "ALTER", "ALWAYS", "ANALYZE", "AND", "AS", "ASC", "ATTACH", "AUTOINCREMENT", "BEFORE", "BEGIN", "BETWEEN", "BY", "CASCADE", "CASE", "CAST", "CHECK", "COLLATE", "COLUMN", "COMMIT", "CONFLICT", "CONSTRAINT", "CREATE", "CROSS", "CURRENT", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "DATABASE", "DEFAULT", "DEFERRABLE", "DEFERRED", "DELETE", "DESC", "DETACH", "DISTINCT", "DO", "DROP", "EACH", "ELSE", "END", "ESCAPE", "EXCEPT", "EXCLUDE", "EXCLUSIVE", "EXISTS", "EXPLAIN", "FAIL", "FILTER", "FIRST", "FOLLOWING", "FOR", "FOREIGN", "FROM", "FULL", "GENERATED", "GLOB", "GROUP", "GROUPS", "HAVING", "IF", "IGNORE", "IMMEDIATE", "IN", "INDEX", "INDEXED", "INITIALLY", "INNER", "INSERT", "INSTEAD", "INTERSECT", "INTO", "IS", "ISNULL", "JOIN", "KEY", "LAST", "LEFT", "LIKE", "LIMIT", "MATCH", "MATERIALIZED", "NATURAL", "NO", "NOT", "NOTHING", "NOTNULL", "NULL", "NULLS", "OF", "OFFSET", "ON", "OR", "ORDER", "OTHERS", "OUTER", "OVER", "PARTITION", "PLAN", "PRAGMA", "PRECEDING", "PRIMARY", "QUERY", "RAISE", "RANGE", "RECURSIVE", "REFERENCES", "REGEXP", "REINDEX", "RELEASE", "RENAME", "REPLACE", "RESTRICT", "RETURNING", "RIGHT", "ROLLBACK", "ROW", "ROWS", "SAVEPOINT", "SELECT", "SET", "STORED", "TABLE", "TEMP", "TEMPORARY", "THEN", "TIES", "TO", "TRANSACTION", "TRIGGER", "UNBOUNDED", "UNION", "UNIQUE", "UPDATE", "USING", "VACUUM", "VALUES", "VIEW", "VIRTUAL", "WHEN", "WHERE", "WINDOW", "WITH", "WITHIN", "WITHOUT"];
 const JOINS: &[&str] = &["CROSS", "FULL", "INNER", "LEFT", "NATURAL", "OUTER", "RIGHT"];
 const SYMS: &[&str] = &["->>", "->", "||", "<<", ">>", "<=", ">=", "<>", "==", "!=", "(", ")", ",", ";", ".", "+", "-", "*", "/", "%", "&", "|", "~", "<", ">", "="];
 
@@ -24,6 +26,8 @@ fn lex(s: &str, start: usize) -> Res<Vec<Tok>> {
     let bad = |at: usize, end: usize| Bad { message: format!("unrecognized token: \"{}\"", &s[at..end]), at };
     while i < b.len() {
         let (a, c) = (i, s[i..].chars().next().expect("in range"));
+        // what calls SQLite hands over a C string
+        if c == '\0' { break }
         if c.is_ascii_whitespace() || c == '\u{feff}' || c == '\x0b' { i += c.len_utf8(); continue }
         if s[i..].starts_with("--") { i += s[i..].find('\n').unwrap_or(b.len() - i); continue }
         if s[i..].starts_with("/*") { i += s[i + 2..].find("*/").map_or(b.len() - i, |k| k + 4); continue }
@@ -71,7 +75,7 @@ fn lex(s: &str, start: usize) -> Res<Vec<Tok>> {
             }
             '?' => { i += 1; while b.get(i).is_some_and(u8::is_ascii_digit) { i += 1 } T::Var(s[a..i].into()) }
             ':' | '@' | '$' | '#' if run(i + 1) > i + 1 => { i = run(i + 1); while s[i..].starts_with("::") { i = run(i + 2) } T::Var(s[a..i].into()) }
-            c if ident(c) => { i = run(i); T::Word(s[a..i].into()) }
+            c if ident(c) && c != '$' => { i = run(i); T::Word(s[a..i].into()) }
             _ => match SYMS.iter().find(|x| s[i..].starts_with(**x)) { Some(x) => { i += x.len(); T::Sym(x) } None => return Err(bad(a, a + c.len_utf8())) },
         };
         let semi = t == T::Sym(";");
@@ -131,10 +135,13 @@ impl P<'_> {
         self.i += 1;
         match &self.v[self.i - 1].t { T::Word(w) => Ok(w.clone()), T::Quoted(w, _) | T::Str(w) => Ok(w.clone()), _ => unreachable!() }
     }
+    /// A name that cannot be a word of joins: a type, a collation.
+    fn plain_name(&mut self) -> Res<String> { if self.joiny(0) { return Err(self.unexpected()) } self.name() }
+    fn joiny(&self, i: usize) -> bool { self.word(i, "INDEXED") || JOINS.iter().any(|w| self.word(i, w)) }
     fn dotted(&mut self) -> Res<(Option<String>, String)> { let a = self.name()?; if self.eat(".") { Ok((Some(a), self.name()?)) } else { Ok((None, a)) } }
     fn list<X>(&mut self, f: impl Fn(&mut Self) -> Res<X>) -> Res<Vec<X>> { let mut v = vec![f(self)?]; while self.eat(",") { v.push(f(self)?) } Ok(v) }
     fn names(&mut self) -> Res<Vec<String>> { self.need("(")?; let v = self.list(Self::name)?; self.need(")")?; Ok(v) }
-    fn quiet(&mut self, no: bool) -> Res<bool> { if self.word(0, "IF") && self.word(1, if no { "NOT" } else { "EXISTS" }) { self.i += 1; if no { self.need("NOT")? } self.need("EXISTS")?; return Ok(true) } Ok(false) }
+    fn quiet(&mut self, no: bool) -> Res<bool> { if self.word(0, "IF") && self.word(1, if no { "NOT" } else { "EXISTS" }) { self.i += 1; if no { self.need("NOT")? } self.need("EXISTS")?; return Ok(true) } if no && self.word(0, "IF") { self.i += 1; return Err(self.unexpected()) } Ok(false) }
 
     // ---- statements ----
 
@@ -180,7 +187,8 @@ impl P<'_> {
         let neg = if self.eat("-") { "-" } else { self.eat("+"); "" };
         let t = self.v[self.i].clone();
         self.i += 1;
-        match t.t { T::Word(w) | T::Quoted(w, _) | T::Str(w) => Ok(w), T::Int(_) | T::Real(_) => Ok(format!("{neg}{}", &self.s[t.a..t.b])), _ => { self.i -= 1; Err(self.unexpected()) } }
+        let named = { self.i -= 1; let y = self.can_name(0, true) || ["ON", "DELETE", "DEFAULT"].iter().any(|w| self.word(0, w)); self.i += 1; y };
+        match t.t { T::Word(w) | T::Quoted(w, _) | T::Str(w) if named && neg.is_empty() => Ok(w), T::Int(_) | T::Real(_) => Ok(format!("{neg}{}", &self.s[t.a..t.b])), _ => { self.i -= 1; Err(self.unexpected()) } }
     }
     fn with(&mut self) -> Res<(Vec<Cte>, bool)> {
         if !self.eat("WITH") { return Ok((vec![], false)) }
@@ -284,12 +292,15 @@ impl P<'_> {
             let (db, name) = self.dotted()?;
             let cols = if self.is("(") { self.names()? } else { vec![] };
             self.need("AS")?;
-            return Ok(Stmt::CreateView { temp, quiet, db, name, cols, q: Rc::new(self.select()?) });
+            let q = Rc::new(self.select()?);
+            if !self.names.is_empty() { return Err(Bad { message: "parameters are not allowed in views".into(), at: 0 }) }
+            return Ok(Stmt::CreateView { temp, quiet, db, name, cols, q });
         }
         if self.eat("TRIGGER") {
             let quiet = self.quiet(true)?;
             let (db, name) = self.dotted()?;
             let time = if self.eat("AFTER") { Time::After } else if self.eats("INSTEAD OF") { Time::Instead } else { self.eat("BEFORE"); Time::Before };
+            let binds = self.names.len();
             let event = if self.eat("DELETE") { Event::Delete } else if self.eat("INSERT") { Event::Insert } else { self.need("UPDATE")?; Event::Update(if self.eat("OF") { self.list(Self::name)? } else { vec![] }) };
             self.need("ON")?;
             let table = self.dotted()?.1;
@@ -299,6 +310,7 @@ impl P<'_> {
             let mut body = vec![];
             while !self.eat("END") { body.push(self.data()?); self.need(";")? }
             if body.is_empty() { self.i -= 1; return Err(self.unexpected()) }
+            if self.names.len() > binds { return Err(Bad { message: "trigger cannot use variables".into(), at: 0 }) }
             return Ok(Stmt::CreateTrigger { temp, quiet, db, t: Box::new(Trigger { name, time, event, table, when, body }) });
         }
         if self.is("VIRTUAL") { return Err(Bad { message: "no such module: virtual tables are not supported yet".into(), at: self.v[self.i].a }) }
@@ -315,12 +327,12 @@ impl P<'_> {
     }
     fn type_name(&mut self) -> Res<String> {
         let mut ty = vec![];
-        while self.can_name(0, true) && !(self.word(0, "GENERATED") && self.word(1, "ALWAYS")) { ty.push(self.name()?) }
+        while self.can_name(0, true) && !self.joiny(0) && !(self.word(0, "GENERATED") && self.word(1, "ALWAYS")) { ty.push(self.name()?) }
         let mut t = ty.join(" ");
         if !t.is_empty() && self.is("(") {
             let a = self.v[self.i].a;
             self.i += 1;
-            loop { if !self.eat("-") { self.eat("+"); } match self.v[self.i].t { T::Int(_) | T::Real(_) => self.i += 1, _ => { self.name()?; } } if !self.eat(",") { break } }
+            for n in 0..2 { if n == 1 && !self.eat(",") { break } if !self.eat("-") { self.eat("+"); } match self.v[self.i].t { T::Int(_) | T::Real(_) => self.i += 1, _ => return Err(self.unexpected()) } }
             self.need(")")?;
             t += &self.s[a..self.v[self.i - 1].b];
         }
@@ -344,13 +356,14 @@ impl P<'_> {
                         if !neg { self.eat("+"); }
                         // a bare word is a string here
                         let mut e = if matches!(&self.v[self.i].t, T::Word(w) if !["NULL", "TRUE", "FALSE", "CURRENT_TIME", "CURRENT_DATE", "CURRENT_TIMESTAMP"].contains(&&w.to_ascii_uppercase()[..])) || matches!(self.v[self.i].t, T::Quoted(..)) { let n = self.name()?; Expr { k: Ex::Lit(Cell::Text(n.as_bytes().into())), at: (a, self.v[self.i - 1].b) } } else { self.primary()? };
-                        if neg { e = Expr { at: (a, e.at.1), k: Ex::Un(Un::Neg, Box::new(e)) } }
+                        if neg && matches!(e.k, Ex::Lit(Cell::Real(f)) if f == 9223372036854775808.0) && self.s[e.at.0..e.at.1].bytes().all(|c| c.is_ascii_digit()) { e.k = Ex::Lit(Cell::Int(i64::MIN)) } else if neg { e = Expr { at: (a, e.at.1), k: Ex::Un(Un::Neg, Box::new(e)) } }
                         e
                     })
                 }
                 else if self.eat("COLLATE") { ColCon::Collate(self.name()?) }
                 else if self.eat("REFERENCES") { ColCon::References(self.references(vec![name.clone()])?) }
                 else if self.eats("GENERATED ALWAYS AS") || self.eat("AS") { self.need("(")?; let e = self.expr()?; self.need(")")?; let s = self.eat("STORED"); if !s { self.eat("VIRTUAL"); } ColCon::Generated(e, s) }
+                else if self.eat("DEFERRABLE") || self.eats("NOT DEFERRABLE") { if self.eat("INITIALLY") && !self.eat("DEFERRED") { self.need("IMMEDIATE")? } continue }
                 else if n.is_some() { continue } else { break };
             cons.push((n, c));
         }
@@ -460,6 +473,7 @@ impl P<'_> {
             }
             if !any { return Ok(l) }
             let r = self.source()?;
+            if natural && (self.is("ON") || self.is("USING")) { return Err(Bad { message: "a NATURAL join may not have an ON or USING clause".into(), at: self.v[self.i].a }) }
             let on = if self.eat("ON") { On::Expr(self.expr()?) } else if self.eat("USING") { On::Using(self.names()?) } else if natural { On::Natural } else { On::None };
             l = From::Join(Box::new(l), Box::new(r), kind, on);
         }
@@ -570,7 +584,7 @@ impl P<'_> {
                         l = Expr { at: (a, self.v[self.i - 1].b), k: Ex::Like(not, w.into(), Box::new(l), Box::new(r), esc) };
                         continue;
                     }
-                    "COLLATE" => { self.i += 1; let c = self.name()?; l = Expr { at: (a, self.v[self.i - 1].b), k: Ex::Collate(Box::new(l), c) }; continue }
+                    "COLLATE" => { self.i += 1; let c = self.plain_name()?; l = Expr { at: (a, self.v[self.i - 1].b), k: Ex::Collate(Box::new(l), c) }; continue }
                     _ => return Ok(l),
                 },
                 _ => return Ok(l),
@@ -585,6 +599,8 @@ impl P<'_> {
     }
     fn unary(&mut self) -> Res<Expr> {
         let a = self.v[self.i].a;
+        // `1 = NOT x = y` is `1 = (NOT (x = y))`
+        if self.word(0, "NOT") { self.i += 1; self.deeper()?; let e = self.level(3)?; self.depth -= 1; return Ok(Expr { at: (a, e.at.1), k: Ex::Un(Un::Not, Box::new(e)) }) }
         for (w, u) in [("-", Un::Neg), ("+", Un::Plus), ("~", Un::BitNot)] {
             if self.eat(w) {
                 if u == Un::Neg && matches!(self.v[self.i].t, T::Real(f) if f == 9223372036854775808.0) && self.s[self.v[self.i].a..self.v[self.i].b].bytes().all(|c| c.is_ascii_digit() || c == b'_') { self.i += 1; return Ok(Expr { k: Ex::Lit(Cell::Int(i64::MIN)), at: (a, self.v[self.i - 1].b) }) }
@@ -656,6 +672,7 @@ impl P<'_> {
                     }
                     _ => {}
                 }
+                if matches!(&u[..], "CAST" | "RAISE" | "CURRENT_TIME" | "CURRENT_DATE" | "CURRENT_TIMESTAMP") { self.i += 1; return Err(self.unexpected()) }
                 if call && (!RESERVED.contains(&&u[..]) || u == "REPLACE") { return self.call() }
                 self.ids(a, b)
             }
@@ -684,7 +701,7 @@ impl P<'_> {
         }
         self.need(")")?;
         if self.word(0, "FILTER") && self.sym(1, "(") { self.i += 2; self.need("WHERE")?; c.filter = Some(self.expr()?); self.need(")")? }
-        if self.word(0, "OVER") && (self.sym(1, "(") || self.can_name(1, true)) { self.i += 1; c.over = Some(if self.eat("(") { Over::Window(self.window()?) } else { Over::Name(self.name()?) }) }
+        if self.word(0, "OVER") && (self.sym(1, "(") || self.can_name(1, true) && !self.word(1, "INDEXED")) { self.i += 1; c.over = Some(if self.eat("(") { Over::Window(self.window()?) } else { Over::Name(self.name()?) }) }
         Ok(Expr { k: Ex::Call(Box::new(c)), at: (a, self.v[self.i - 1].b) })
     }
 }
