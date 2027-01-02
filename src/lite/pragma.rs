@@ -178,7 +178,12 @@ impl Conn {
                 let wal = self.turn(|c| Ok(c.dbs[i].file.is_wal()))?;
                 one(text(if self.dbs[i].file.in_memory() { "memory" } else if wal { "wal" } else { "delete" }))
             }
-            "synchronous" => { if v.is_some() { return none() } one(Int(2)) }
+            "synchronous" => {
+                let Some(v) = v else { return one(Int(self.dbs[i].file.sync as i64)) };
+                if self.tx { return fail("Safety level may not be changed inside a transaction") }
+                self.dbs[i].file.sync = match &v.to_ascii_lowercase()[..] { "off" | "no" | "false" => 0, "on" | "yes" | "true" | "normal" => 1, "full" => 2, "extra" => 3, v => match v.parse::<i64>() { Ok(n) if n & 7 <= 3 => (n & 7) as u8, _ => 1 } };
+                none()
+            }
             "wal_checkpoint" => Ok(Outcome { names: ["busy", "log", "checkpointed"].map(String::from).into(), rows: vec![Row::from([Int(0), Int(-1), Int(-1)])], is_query: true }),
             "optimize" | "shrink_memory" | "incremental_vacuum" | "analysis_limit" => none(),
             "max_page_count" => one(Int(4294967294)),

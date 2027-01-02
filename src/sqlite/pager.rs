@@ -28,6 +28,11 @@ pub struct File {
     lock: Lock,
     /// how long to wait for other connections
     pub patience: Duration,
+    /// what `PRAGMA synchronous` says: 0 waits for no disk, 1 once for the journal and once for the file, 2 also makes
+    /// sure of the pages in the journal before it counts them, and 3 that the journal is gone
+    pub sync: u8,
+    /// did this connection leave an empty journal?
+    emptied: bool,
     /// the first 100 bytes of the file, as this transaction sees them
     pub(super) head: [u8; 100],
     pub(super) size: usize,
@@ -87,6 +92,16 @@ struct Mark { serial: u64, old: HashMap<u32, Slot, std::hash::BuildHasherDefault
 /// How much to keep of what was read, in bytes.
 const KEEP: usize = 256 << 20;
 
+impl Drop for File {
+    fn drop(&mut self) {
+        // takes the empty journal away, if nobody else is writing
+        if !self.emptied || self.writing { return }
+        let path = self.beside("-journal");
+        let Some(f) = &self.disk else { return };
+        if self.lock.up(f, Level::Shared).unwrap_or(false) && self.lock.up(f, Level::Reserved).unwrap_or(false) && fs::metadata(&path).is_ok_and(|m| m.len() == 0) { let _ = fs::remove_file(path); }
+        let _ = self.lock.down(f, Level::None);
+    }
+}
 impl File {
     /// Opens a database, or starts one if the file is missing or empty.
     pub fn open(path: impl AsRef<Path>) -> Res<File> {
@@ -97,7 +112,7 @@ impl File {
     /// A database that lives as long as this does.
     pub fn memory() -> File { File::with(None, PathBuf::new()) }
     fn with(disk: Option<fs::File>, path: PathBuf) -> File {
-        File { disk, path, lock: Lock::new(), patience: Duration::from_secs(5), head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, pages: Pages::default(), dirty: vec![], marks: vec![], serial: 0, tail: None, scratch: vec![], shape: 0, freed: BTreeSet::new(), writing: false, reading: false, epoch: 0, seen: None, fresh: 4096 }
+        File { disk, path, lock: Lock::new(), patience: Duration::from_secs(5), sync: 2, emptied: false, head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, pages: Pages::default(), dirty: vec![], marks: vec![], serial: 0, tail: None, scratch: vec![], shape: 0, freed: BTreeSet::new(), writing: false, reading: false, epoch: 0, seen: None, fresh: 4096 }
     }
     /// Is this the start of a SQLite database?
     pub fn is(path: impl AsRef<Path>) -> bool {
@@ -439,17 +454,32 @@ impl File {
             j.extend(&b);
             j.extend(checksum(nonce, &b).to_be_bytes());
         }
+        // an empty journal may be there from the last commit; then the directory knows about it already
+        let known = fs::metadata(path).is_ok();
         let mut f = fs::File::create(path)?;
         // nothing in the file has changed yet, so a journal that cannot be written is just removed
         // the count goes in once the pages are safe, so that a torn journal is an empty one
-        if let Err(e) = f.write_all(&j).and_then(|_| f.sync_all()).and_then(|_| write_at(&f, &n.to_be_bytes(), 8)).and_then(|_| f.sync_all()) { let _ = fs::remove_file(path); return Err(e.into()) }
-        if let Err(e) = self.sync_dir().and_then(|_| self.wait(Level::Exclusive)) { let _ = fs::remove_file(path); return Err(e) }
-        for (p, b) in out { write_at(self.disk(), b, (*p as u64 - 1) * self.size as u64)? }
+        let sync = self.sync;
+        if sync < 2 { put(&mut j, 8, n) }
+        let flush = |f: &fs::File| if sync > 0 { f.sync_data() } else { Ok(()) };
+        if let Err(e) = f.write_all(&j).and_then(|_| flush(&f)).and_then(|_| if sync < 2 { Ok(()) } else { write_at(&f, &n.to_be_bytes(), 8).and_then(|_| flush(&f)) }) { let _ = fs::remove_file(path); return Err(e.into()) }
+        if let Err(e) = (if sync > 0 && !known { self.sync_dir() } else { Ok(()) }).and_then(|_| self.wait(Level::Exclusive)) { let _ = fs::remove_file(path); return Err(e) }
+        // pages beside each other go in one piece
+        let (mut run, mut at): (Vec<u8>, u32) = (vec![], 0);
+        for (p, b) in out {
+            if !run.is_empty() && (*p != at + (run.len() / self.size) as u32 || run.len() >= 1 << 20) { write_at(self.disk(), &run, (at as u64 - 1) * self.size as u64)?; run.clear() }
+            if run.is_empty() { at = *p }
+            run.extend_from_slice(b);
+        }
+        if !run.is_empty() { write_at(self.disk(), &run, (at as u64 - 1) * self.size as u64)? }
         if self.count < self.was { self.disk().set_len(self.count as u64 * self.size as u64)? }
-        self.disk().sync_all()?;
+        flush(self.disk())?;
         // this is the moment of the commit
-        fs::remove_file(path)?;
-        self.sync_dir()
+        if sync > 2 { fs::remove_file(path)?; return self.sync_dir() }
+        // an empty journal counts as none, and the next commit can go without telling the directory
+        f.set_len(0)?;
+        self.emptied = true;
+        Ok(())
     }
 
     // ---- pages ----
