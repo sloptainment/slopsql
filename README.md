@@ -93,40 +93,40 @@ answers checked to be equal. Measured on a 2.8 GHz Xeon with SQLite 3.55.0 from 
 crate, both built with optimization, slopsql also with link-time optimization. Times under a
 microsecond or so vary by a tenth from run to run, and those with a disk by more.
 
-| | slopsql | SQLite | ratio | fresh parse |
+|  | slopsql | SQLite | ratio | fresh parse |
 |---|--:|--:|--:|--:|
-| insert 10000 rows, one statement | 4.61 ms | 4.12 ms | 1.1x slower | 716.5 us |
-| insert 200000 rows, one statement | 121.66 ms | 154.90 ms | 1.3x faster | 1.24 ms |
-| create an index | 14.77 ms | 55.53 ms | 3.8x faster | 105.3 us |
-| create a second index | 14.74 ms | 64.64 ms | 4.4x faster | 143.3 us |
-| count rows | 0.5 us | 11.6 us | 25.4x faster | 97.5 us |
-| filter without an index, then sum | 2.64 ms | 6.76 ms | 2.6x faster | 325.4 us |
-| text search (LIKE) | 7.07 ms | 12.13 ms | 1.7x faster | 185.2 us |
-| range on an index (1%) | 71.2 us | 111.8 us | 1.6x faster | 390.7 us |
-| group by | 8.46 ms | 19.78 ms | 2.3x faster | 430.3 us |
-| join everything, then group | 18.12 ms | 94.23 ms | 5.2x faster | 754.7 us |
-| join through an index | 143.6 us | 343.9 us | 2.4x faster | 724.3 us |
-| correlated EXISTS | 17.18 ms | 81.01 ms | 4.7x faster | 549.9 us |
-| top 10 without an index | 3.88 ms | 12.52 ms | 3.2x faster | 343.1 us |
-| top 10 from an index | 2.9 us | 5.9 us | 2.0x faster | 363.0 us |
-| highest value from an index | 0.9 us | 2.6 us | 3.0x faster | 146.1 us |
-| window function | 84.01 ms | 232.74 ms | 2.8x faster | 579.2 us |
-| sort everything | 167.69 ms | 363.92 ms | 2.2x faster | 566.4 us |
-| copy a table | 25.29 ms | 32.38 ms | 1.3x faster | 105.1 us |
-| update every row | 10.68 ms | 26.98 ms | 2.5x faster | 112.6 us |
-| delete half the rows | 11.74 ms | 15.42 ms | 1.3x faster | 137.7 us |
-| select by primary key, each | 1.2 us | 4.3 us | 3.6x faster | 118.7 us |
-| select by index, each | 6.3 us | 13.8 us | 2.2x faster | 193.1 us |
-| insert, each | 3.2 us | 5.2 us | 1.7x faster | 215.4 us |
-| update by key, each | 2.0 us | 5.2 us | 2.5x faster | 163.5 us |
-| delete by key, each | 2.1 us | 3.7 us | 1.8x faster | 97.9 us |
-| prepared: select by primary key, each | 1.0 us | 1.1 us | 1.0x faster |  |
-| prepared: select by index, each | 5.9 us | 10.4 us | 1.8x faster |  |
-| prepared: insert, each | 2.0 us | 2.7 us | 1.4x faster |  |
-| prepared: update by key, each | 1.8 us | 2.3 us | 1.3x faster |  |
-| prepared: delete by key, each | 2.1 us | 2.1 us | 1.0x faster |  |
-| insert and commit to disk, each (SQLite WAL) | 104.6 us | 194.6 us | 1.9x faster |  |
-| insert and commit to disk, each (SQLite DELETE) | 104.6 us | 493.9 us | 4.7x faster |  |
+| insert 10000 rows, one statement | 4.77 ms | 4.15 ms | 1.1x slower | 828.1 us |
+| insert 200000 rows, one statement | 126.89 ms | 154.17 ms | 1.2x faster | 1.26 ms |
+| create an index | 16.50 ms | 56.75 ms | 3.4x faster | 119.9 us |
+| create a second index | 17.66 ms | 64.99 ms | 3.7x faster | 146.3 us |
+| count rows | 0.5 us | 11.5 us | 25.4x faster | 89.2 us |
+| filter without an index, then sum | 3.03 ms | 6.84 ms | 2.3x faster | 332.8 us |
+| text search (LIKE) | 7.47 ms | 12.26 ms | 1.6x faster | 178.8 us |
+| range on an index (1%) | 73.4 us | 111.7 us | 1.5x faster | 365.3 us |
+| group by | 8.90 ms | 19.84 ms | 2.2x faster | 434.8 us |
+| join everything, then group | 18.72 ms | 95.13 ms | 5.1x faster | 715.6 us |
+| join through an index | 143.2 us | 325.0 us | 2.3x faster | 680.5 us |
+| correlated EXISTS | 18.80 ms | 83.81 ms | 4.5x faster | 557.2 us |
+| top 10 without an index | 4.26 ms | 12.62 ms | 3.0x faster | 311.3 us |
+| top 10 from an index | 3.2 us | 5.9 us | 1.9x faster | 371.0 us |
+| highest value from an index | 0.9 us | 2.8 us | 3.0x faster | 148.3 us |
+| window function | 89.96 ms | 243.41 ms | 2.7x faster | 621.7 us |
+| sort everything | 195.77 ms | 361.07 ms | 1.8x faster | 534.7 us |
+| copy a table | 28.20 ms | 34.07 ms | 1.2x faster | 108.9 us |
+| update every row | 13.03 ms | 28.12 ms | 2.2x faster | 117.6 us |
+| delete half the rows | 16.09 ms | 19.13 ms | 1.2x faster | 174.4 us |
+| select by primary key, each | 1.5 us | 4.3 us | 2.9x faster | 124.5 us |
+| select by index, each | 6.7 us | 15.1 us | 2.3x faster | 203.2 us |
+| insert, each | 3.7 us | 5.9 us | 1.6x faster | 225.3 us |
+| update by key, each | 2.9 us | 6.4 us | 2.2x faster | 167.3 us |
+| delete by key, each | 2.7 us | 4.2 us | 1.6x faster | 102.5 us |
+| prepared: select by primary key, each | 1.3 us | 1.3 us | 1.0x slower |  |
+| prepared: select by index, each | 7.4 us | 11.0 us | 1.5x faster |  |
+| prepared: insert, each | 2.5 us | 3.0 us | 1.2x faster |  |
+| prepared: update by key, each | 2.5 us | 2.8 us | 1.1x faster |  |
+| prepared: delete by key, each | 2.8 us | 2.5 us | 1.1x slower |  |
+| insert and commit to disk, each (SQLite WAL) | 106.5 us | 145.3 us | 1.4x faster |  |
+| insert and commit to disk, each (SQLite DELETE) | 106.5 us | 495.1 us | 4.6x faster |  |
 
 "Fresh parse" is what a statement costs extra the first time. The parser interprets ISO's grammar
 directly, which takes 0.2 to 1 ms, so parses are reused: statements that differ only in numbers,
@@ -174,46 +174,47 @@ JSON, dates, `ALTER TABLE`, `VACUUM`, `ATTACH`, savepoints, most `PRAGMA`s.
 - `libsqlite3` itself: programs written for SQLite's C functions cannot use this yet.
 
 **Commits** wait for the disk as SQLite's do by default (`PRAGMA synchronous` works). Between commits
-an empty `-journal` file stays beside the database, which SQLite takes for none.
+a `-journal` file with its header wiped stays beside the database, as with SQLite's `journal_mode=PERSIST`.
+It goes away when the database is closed.
 
 ### Speed
 
 The same work as above, on a file each and in memory, answers compared and the files checked
 with `PRAGMA integrity_check`:
 
-| | slopsql, file | SQLite, file | ratio | slopsql, memory | SQLite, memory | ratio |
+|  | slopsql | SQLite | ratio | slopsql | SQLite | ratio |
 |---|--:|--:|--:|--:|--:|--:|
-| insert 10000 rows, one statement | 4.17 ms | 5.21 ms | 1.3x faster | 3.06 ms | 4.31 ms | 1.4x faster |
-| insert 200000 rows, one statement | 103.61 ms | 180.64 ms | 1.7x faster | 97.60 ms | 155.98 ms | 1.6x faster |
-| create an index | 39.11 ms | 59.82 ms | 1.5x faster | 39.14 ms | 56.73 ms | 1.4x faster |
-| create a second index | 45.09 ms | 70.09 ms | 1.6x faster | 41.81 ms | 64.36 ms | 1.5x faster |
-| count rows | 12.0 us | 293.6 us | 24.4x faster | 8.2 us | 11.4 us | 1.4x faster |
-| filter without an index, then sum | 2.70 ms | 7.23 ms | 2.7x faster | 2.79 ms | 6.70 ms | 2.4x faster |
-| text search (LIKE) | 5.27 ms | 13.52 ms | 2.6x faster | 5.09 ms | 12.41 ms | 2.4x faster |
-| range on an index (1%) | 46.4 us | 115.7 us | 2.5x faster | 37.5 us | 111.9 us | 3.0x faster |
-| group by | 9.74 ms | 20.08 ms | 2.1x faster | 9.70 ms | 19.43 ms | 2.0x faster |
-| join everything, then group | 50.06 ms | 98.48 ms | 2.0x faster | 51.36 ms | 95.25 ms | 1.9x faster |
-| join through an index | 120.3 us | 230.5 us | 1.9x faster | 108.4 us | 230.6 us | 2.1x faster |
-| correlated EXISTS | 40.83 ms | 173.82 ms | 4.3x faster | 42.08 ms | 79.99 ms | 1.9x faster |
-| top 10 without an index | 2.60 ms | 13.21 ms | 5.1x faster | 2.62 ms | 12.82 ms | 4.9x faster |
-| top 10 from an index | 5.5 us | 7.8 us | 1.4x faster | 2.4 us | 5.0 us | 2.1x faster |
-| highest value from an index | 4.1 us | 5.5 us | 1.4x faster | 0.7 us | 2.7 us | 3.7x faster |
-| window function | 98.29 ms | 335.60 ms | 3.4x faster | 100.52 ms | 234.11 ms | 2.3x faster |
-| sort everything | 136.80 ms | 359.87 ms | 2.6x faster | 137.95 ms | 358.27 ms | 2.6x faster |
-| copy a table | 21.67 ms | 42.89 ms | 2.0x faster | 13.93 ms | 33.50 ms | 2.4x faster |
-| update every row | 22.64 ms | 43.37 ms | 1.9x faster | 9.91 ms | 27.40 ms | 2.8x faster |
-| delete half the rows | 18.71 ms | 30.15 ms | 1.6x faster | 8.29 ms | 13.29 ms | 1.6x faster |
-| select by primary key, each | 4.5 us | 7.2 us | 1.6x faster | 1.0 us | 3.7 us | 3.7x faster |
-| select by index, each | 10.1 us | 16.2 us | 1.6x faster | 6.1 us | 12.1 us | 2.0x faster |
-| insert, each | 2.6 us | 9.1 us | 3.5x faster | 3.6 us | 5.4 us | 1.5x faster |
-| update by key, each | 2.1 us | 9.3 us | 4.3x faster | 2.7 us | 5.3 us | 2.0x faster |
-| delete by key, each | 2.0 us | 7.2 us | 3.6x faster | 2.3 us | 3.6 us | 1.6x faster |
-| prepared: select by primary key, each | 0.6 us | 1.2 us | 1.9x faster | 0.6 us | 0.9 us | 1.3x faster |
-| prepared: select by index, each | 5.0 us | 8.4 us | 1.7x faster | 5.0 us | 8.2 us | 1.6x faster |
-| prepared: insert, each | 1.8 us | 6.4 us | 3.6x faster | 2.0 us | 2.7 us | 1.4x faster |
-| prepared: update by key, each | 1.7 us | 10.6 us | 6.2x faster | 1.8 us | 2.1 us | 1.2x faster |
-| prepared: delete by key, each | 1.8 us | 5.5 us | 3.0x faster | 2.0 us | 2.2 us | 1.1x faster |
-| insert and commit to disk, each | 475.4 us | 560.6 us | 1.2x faster |  |  |  |
+| insert 10000 rows, one statement | 4.17 ms | 5.32 ms | 1.3x faster | 3.20 ms | 4.23 ms | 1.3x faster |
+| insert 200000 rows, one statement | 107.65 ms | 183.37 ms | 1.7x faster | 97.29 ms | 156.67 ms | 1.6x faster |
+| create an index | 42.30 ms | 63.18 ms | 1.5x faster | 39.95 ms | 55.35 ms | 1.4x faster |
+| create a second index | 47.07 ms | 72.33 ms | 1.5x faster | 41.63 ms | 64.28 ms | 1.5x faster |
+| count rows | 12.2 us | 345.7 us | 28.4x faster | 8.3 us | 11.6 us | 1.4x faster |
+| filter without an index, then sum | 2.21 ms | 7.67 ms | 3.5x faster | 2.18 ms | 6.70 ms | 3.1x faster |
+| text search (LIKE) | 5.52 ms | 13.89 ms | 2.5x faster | 5.46 ms | 12.42 ms | 2.3x faster |
+| range on an index (1%) | 40.5 us | 114.9 us | 2.8x faster | 37.6 us | 110.8 us | 2.9x faster |
+| group by | 7.67 ms | 20.61 ms | 2.7x faster | 7.58 ms | 19.57 ms | 2.6x faster |
+| join everything, then group | 59.01 ms | 100.69 ms | 1.7x faster | 58.57 ms | 94.93 ms | 1.6x faster |
+| join through an index | 123.5 us | 244.5 us | 2.0x faster | 108.9 us | 220.7 us | 2.0x faster |
+| correlated EXISTS | 49.24 ms | 178.75 ms | 3.6x faster | 43.73 ms | 79.94 ms | 1.8x faster |
+| top 10 without an index | 2.16 ms | 13.56 ms | 6.3x faster | 2.08 ms | 12.53 ms | 6.0x faster |
+| top 10 from an index | 5.8 us | 7.8 us | 1.3x faster | 1.9 us | 5.0 us | 2.6x faster |
+| highest value from an index | 4.3 us | 5.4 us | 1.3x faster | 1.2 us | 2.5 us | 2.0x faster |
+| window function | 111.06 ms | 359.57 ms | 3.2x faster | 104.67 ms | 235.00 ms | 2.2x faster |
+| sort everything | 146.83 ms | 364.13 ms | 2.5x faster | 141.73 ms | 353.16 ms | 2.5x faster |
+| copy a table | 22.85 ms | 43.52 ms | 1.9x faster | 14.32 ms | 33.53 ms | 2.3x faster |
+| update every row | 25.98 ms | 46.67 ms | 1.8x faster | 10.01 ms | 27.17 ms | 2.7x faster |
+| delete half the rows | 21.37 ms | 32.38 ms | 1.5x faster | 8.42 ms | 13.33 ms | 1.6x faster |
+| select by primary key, each | 4.7 us | 7.4 us | 1.6x faster | 0.9 us | 3.8 us | 4.0x faster |
+| select by index, each | 10.2 us | 16.6 us | 1.6x faster | 6.3 us | 12.3 us | 1.9x faster |
+| insert, each | 2.7 us | 9.4 us | 3.5x faster | 3.7 us | 5.5 us | 1.5x faster |
+| update by key, each | 2.2 us | 9.4 us | 4.3x faster | 2.8 us | 5.6 us | 2.0x faster |
+| delete by key, each | 2.1 us | 7.5 us | 3.6x faster | 2.5 us | 3.8 us | 1.5x faster |
+| prepared: select by primary key, each | 0.7 us | 1.3 us | 1.9x faster | 0.7 us | 0.9 us | 1.3x faster |
+| prepared: select by index, each | 5.1 us | 8.8 us | 1.7x faster | 5.2 us | 8.1 us | 1.5x faster |
+| prepared: insert, each | 2.0 us | 6.7 us | 3.4x faster | 2.1 us | 2.7 us | 1.3x faster |
+| prepared: update by key, each | 1.7 us | 4.7 us | 2.7x faster | 1.9 us | 2.1 us | 1.1x faster |
+| prepared: delete by key, each | 2.1 us | 5.9 us | 2.7x faster | 2.1 us | 2.2 us | 1.0x faster |
+| insert and commit to disk, each | 412.4 us | 577.6 us | 1.4x faster |  |  |  |
 
 "Each" lines send a new text every time. Like the statements above, those that differ only in their
 values share a plan (`src/lite/shape.rs`). To repeat it: `cd tools/bench && cargo run --release --bin files`,
@@ -228,8 +229,25 @@ All in `tools/interop`, against SQLite 3.55.0:
 - `duel`: random databases and queries, every answer, error and table compared. Differences are in about
   one database of 1,000, nearly all about an order that SQLite leaves open.
 - `shapes`: statements that share a plan, with awkward values.
+- `same`: scripts side by side, comparing rows, names, errors with their extended codes, and counts of changes.
 - `interop`: both take turns on the same files, write at the same time, get killed in the middle of
   commits, and read files with random damage.
+- `fuzz`: statements with words taken out, added and swapped. In 695,000 of them nothing crashed, and
+  slopsql judged 423 (0.06%) otherwise than SQLite: other orders, and odd things like `INDEXED BY` on a view.
+- `torture power`: writes since the last sync get lost, reordered or torn. In 8,000 such power cuts no
+  file was damaged and no confirmed commit was missing. SQLite in its default mode, in 4,800 under the same
+  rules, had 17 damaged files and lost the last commit 941 times. The rules are harsher than most file
+  systems: they also let a deleted file come back after a later write has arrived.
+- `torture faults`: a read, write, sync or delete fails, once or for good. 2,400 runs, none wrong.
+- `torture journals`: damaged journals and WALs. In 4,000, both recovered the same rows or both refused.
+- `torture files`: SQL that reads and writes on damaged files, 4,400 of them, without a crash or a hang.
+- `deep`: statements nested up to 60,000 deep, on a stack of 512 kB.
+- `own`: the same for the ANSI engine and its file format.
+
+`tools/mutate` checks the checks: it puts one mistake at a time into the storage and the SQLite engine, and
+sees whether a quick selection of the above notices. In three samples, 1,100 mistakes in all, about 69% were noticed.
+Many of the others change only speed or the size of a buffer, but not all, and nobody has gone through each one. SQLite's
+own tests cover every branch of its code, so by that measure slopsql is not there yet.
 
 ## How a statement is judged
 
