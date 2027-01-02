@@ -280,6 +280,9 @@ pub fn mark(key: &[Cell], parts: &[Part]) -> u64 {
     let Some(a) = key.first() else { return 0 };
     join(a, p.desc, match key.get(1) { Some(b) if near => second(b, q), _ => 0 }).unwrap_or_else(|| alone(a, p))
 }
+/// The same for the first two columns something is sorted by.
+#[inline]
+pub fn sort_mark(a: &Cell, p: Part, b: Option<(&Cell, Part)>) -> u64 { join(a, p.desc, b.map_or(0, |(b, q)| second(b, q))).unwrap_or_else(|| alone(a, p)) }
 /// The lowest and highest number of keys that start with `key`, and whether no others have such numbers.
 #[inline]
 pub fn marks(key: &[Cell], parts: &[Part]) -> (u64, u64, bool) {

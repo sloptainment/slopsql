@@ -181,6 +181,32 @@ impl Acc {
     /// Counts a row that has nothing to look at.
     #[inline]
     pub fn tick(&mut self) { self.n += 1 }
+    pub fn ticks(&mut self, n: i64) { self.n += n }
+    /// Adds a whole number, the same way as `one`.
+    #[inline]
+    pub fn integer(&mut self, v: i64) -> bool {
+        match self.kind {
+            Agg::Count => { self.n += 1; false }
+            Agg::Sum | Agg::Total | Agg::Avg if !self.is_real => match self.int.checked_add(v) { Some(n) => { self.n += 1; self.int = n; false } None => self.one(&Int(v), Collation::Binary).unwrap_or(false) },
+            Agg::Min | Agg::Max => {
+                self.n += 1;
+                let better = self.n == 1 || match &self.best { Int(b) => if self.kind == Agg::Min { v < *b } else { v > *b }, b => { let o = compare(&Int(v), b, Collation::Binary); if self.kind == Agg::Min { o.is_lt() } else { o.is_gt() } } };
+                if better { self.best = Int(v) }
+                better
+            }
+            _ => self.one(&Int(v), Collation::Binary).unwrap_or(false),
+        }
+    }
+    /// Adds many.
+    pub fn whole(&mut self, v: &[i64]) {
+        match self.kind {
+            Agg::Count => self.n += v.len() as i64,
+            Agg::Sum | Agg::Total | Agg::Avg if !self.is_real && self.int.unsigned_abs() < 1 << 62 && v.iter().all(|x| x.wrapping_add(1 << 40) as u64 <= 1 << 41) => { self.n += v.len() as i64; self.int += v.iter().sum::<i64>() }
+            Agg::Min => if let Some(m) = v.iter().min() { self.n += v.len() as i64 - 1; if self.n == 0 || matches!(self.best, Null) { self.best = Int(*m); self.n += 1 } else { self.integer(*m); } },
+            Agg::Max => if let Some(m) = v.iter().max() { self.n += v.len() as i64 - 1; if self.n == 0 || matches!(self.best, Null) { self.best = Int(*m); self.n += 1 } else { self.integer(*m); } },
+            _ => for x in v { self.integer(*x); }
+        }
+    }
     /// Adds one value. Returns whether it is the best so far, for MIN and MAX.
     #[inline]
     pub fn one(&mut self, x: &Cell, coll: Collation) -> Result<bool, String> {
@@ -220,6 +246,18 @@ impl Acc {
     /// Adds with a running correction, as SQLite does.
     fn step(&mut self, x: f64) { let t = self.real + x; if self.real.abs() > x.abs() { self.err += (self.real - t) + x } else { self.err += (x - t) + self.real } self.real = t }
     fn sum(&self) -> f64 { let s = self.real + self.err; if s.is_nan() { self.real } else { s } }
+    /// Takes a value out again that was added before, for SUM, TOTAL, AVG and COUNT. What has been a float stays one.
+    pub fn undo(&mut self, x: Option<&Cell>) {
+        let Some(x) = x else { self.n -= 1; return };
+        if matches!(x, Null) { return }
+        self.n -= 1;
+        if self.kind == Agg::Count { return }
+        let x = match x { Int(_) | Real(_) => x.clone(), x => { let (v, w) = read_number(&bytes(x)); if w && matches!(x, Text(_)) { v } else { Real(to_real(&v)) } } };
+        match x {
+            Int(i) if !self.is_real => match self.int.checked_sub(i) { Some(n) => self.int = n, None => { self.start_real(); self.over = true; self.step(-(i as f64)) } },
+            x => self.step(-to_real(&x)),
+        }
+    }
     pub fn finish(&self) -> Result<Cell, String> {
         let none = More::default();
         let more = self.more.as_deref().unwrap_or(&none);

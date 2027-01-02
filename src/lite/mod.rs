@@ -1,6 +1,7 @@
 //! SQLite's dialect on SQLite's files: what a program written for SQLite expects, where the rest
 //! of slopsql follows ANSI SQL and PostgreSQL.
 pub mod ast;
+mod bulk;
 mod date;
 mod ddl;
 mod dml;

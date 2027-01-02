@@ -178,6 +178,49 @@ impl Node {
     /// The row id and record of a row in a leaf of a table, if all of it is here.
     #[inline(always)]
     pub fn cell(&self, i: usize) -> Res<Option<(i64, &[u8])>> { let r = self.raw(i)?; Ok(if r.spills() || !self.leaf || !self.table { None } else { Some((r.key, &self.data[r.body..r.end])) }) }
+    /// The record or key in a place, if all of it is here.
+    #[inline(always)]
+    pub fn here(&self, i: usize) -> Res<Option<&[u8]>> { let r = self.raw(i)?; Ok(if r.spills() { None } else { Some(&self.data[r.body..r.end]) }) }
+    /// The place after the last row with an id up to this one.
+    pub fn upto(&self, id: i64) -> Res<usize> { self.row(id).map(|(i, hit)| i + hit as usize) }
+    /// Takes the columns `want`, which are in order, and the row ids out of the rows in these places,
+    /// if they are all whole numbers.
+    #[inline]
+    pub fn pull(&self, rows: impl Iterator<Item = usize>, want: &[usize], out: &mut [Vec<i64>], mut ids: Option<&mut Vec<i64>>) -> Res<bool> {
+        const SIZES: [u8; 10] = [0, 1, 2, 3, 4, 6, 8, 0, 0, 0];
+        for i in rows {
+            let r = self.raw(i)?;
+            if r.spills() { return Ok(false) }
+            if let Some(v) = &mut ids { v.push(r.key) }
+            let b = &self.data[r.body..r.end];
+            let Some(&head) = b.first() else { return Ok(false) };
+            if head > 127 || head as usize > b.len() { return Ok(false) }
+            let (head, mut at, mut p, mut c) = (head as usize, head as usize, 1, 0);
+            for (w, o) in want.iter().zip(&mut *out) {
+                while c < *w {
+                    if p >= head { return Ok(false) }
+                    let t = b[p];
+                    if t < 10 { at += SIZES[t as usize] as usize; p += 1 } else { let (t, k) = varint(&b[p..])?; if t > 0xffff_ffff { return Ok(false) } at += t.saturating_sub(12) as usize / 2; p += k }
+                    c += 1;
+                }
+                if p >= head { return Ok(false) }
+                let t = b[p];
+                if t == 0 || t == 7 || t > 9 { return Ok(false) }
+                let n = SIZES[t as usize] as usize;
+                let end = at + n;
+                if end > b.len() { return corrupt("a value runs past its record") }
+                o.push(if t > 7 { t as i64 - 8 } else {
+                    // the bytes before it come along, and are shifted out
+                    let e = r.body + end;
+                    if e >= 8 { let mut x = [0; 8]; x.copy_from_slice(&self.data[e - 8..e]); let out = 64 - 8 * n; i64::from_be_bytes(x) << out >> out } else { b[at..end].iter().skip(1).fold(b[at] as i8 as i64, |v, c| v << 8 | *c as i64) }
+                });
+                at = end;
+                p += 1;
+                c += 1;
+            }
+        }
+        Ok(true)
+    }
     /// Is no part of any row elsewhere?
     pub fn in_one_piece(&self) -> Res<bool> { for i in 0..self.len() { if self.raw(i)?.spills() { return Ok(false) } } Ok(true) }
     pub fn id(&self, i: usize) -> Res<i64> { self.raw(i).map(|r| r.key) }

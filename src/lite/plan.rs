@@ -135,6 +135,21 @@ fn nullish(x: &X, r: &std::ops::Range<usize>) -> bool {
         _ => false,
     }
 }
+/// The COLLATE in an expression that goes for all of it: the first one on the way down.
+fn explicit(e: &Expr) -> Option<&str> {
+    match &e.k {
+        Ex::Collate(_, c) => Some(c),
+        Ex::Cast(a, _) | Ex::Un(_, a) | Ex::Null(_, a) => explicit(a),
+        Ex::Bin(_, a, b) => explicit(a).or_else(|| explicit(b)),
+        Ex::Call(c) => c.args.iter().find_map(explicit),
+        Ex::Case(a, v, z) => a.as_deref().and_then(explicit).or_else(|| v.iter().find_map(|(a, b)| explicit(a).or_else(|| explicit(b)))).or_else(|| z.as_deref().and_then(explicit)),
+        Ex::In(_, a, Set::List(v)) => explicit(a).or_else(|| v.iter().find_map(explicit)),
+        Ex::In(_, a, _) => explicit(a),
+        Ex::Between(_, a, b, c) => explicit(a).or_else(|| explicit(b)).or_else(|| explicit(c)),
+        Ex::Like(_, _, a, b, c) => explicit(b).or_else(|| explicit(a)).or_else(|| c.as_deref().and_then(explicit)),
+        _ => None,
+    }
+}
 /// Is it never true if all of these registers are NULL?
 fn drops(x: &X, r: &std::ops::Range<usize>) -> bool { match x { X::And(a, b) => drops(a, r) || drops(b, r), X::Or(a, b) => drops(a, r) && drops(b, r), X::Null(true, a) => nullish(a, r), x => nullish(x, r) } }
 /// Could it give another answer next time, or none at all?
@@ -217,6 +232,11 @@ impl<'c> Planner<'c> {
     fn row_of(&mut self, e: &Expr, s: &Scope) -> Res<Vec<(X, Meta)>> { if let Ex::Row(v) = &e.k { return v.iter().map(|e| self.expr(e, s)).collect() } let (x, m) = self.expr(e, s)?; Ok(self.parts(x, m)) }
 
     pub fn expr(&mut self, e: &Expr, s: &Scope) -> Res<(X, Meta)> {
+        let (x, mut m) = self.expr_(e, s)?;
+        if matches!(e.k, Ex::Cast(..) | Ex::Un(..) | Ex::Null(..) | Ex::Bin(..) | Ex::Call(_) | Ex::Case(..) | Ex::In(..) | Ex::Between(..) | Ex::Like(..)) && !matches!(e.k, Ex::Bin(Op::And | Op::Or, ..)) { if let Some(c) = explicit(e) { m.coll = Some((collation(c)?, true)) } }
+        Ok((x, m))
+    }
+    fn expr_(&mut self, e: &Expr, s: &Scope) -> Res<(X, Meta)> {
         let b = Box::new;
         Ok(match &e.k {
             Ex::Lit(c) => (X::Lit(c.clone()), PLAIN),
@@ -235,7 +255,11 @@ impl<'c> Planner<'c> {
             Ex::Cast(a, t) => { let x = self.x(a, s)?; (X::Cast(b(x), t.clone()), Meta { aff: Some(Aff::of(t)), ..PLAIN }) }
             Ex::Null(not, a) => { let x = self.expr(a, s)?.0; if matches!(x, X::Row(_)) { return err("row value misused") } (X::Null(*not, b(x)), PLAIN) }
             Ex::Bin(Op::And, ..) if never(e) => (X::Lit(Int(0)), PLAIN),
-            Ex::Bin(op @ (Op::And | Op::Or), l, r) => { let (l, r) = (self.x(l, s)?, self.x(r, s)?); (if *op == Op::And { X::And(b(l), b(r)) } else { X::Or(b(l), b(r)) }, PLAIN) }
+            Ex::Bin(op @ (Op::And | Op::Or), l, r) => { let (l, r) = (self.x(l, s)?, self.x(r, s)?);
+                // the side without a query goes first
+                let asks = |x: &X| { let mut y = false; walk(x, &mut |x| y |= matches!(x, X::Sub(..) | X::Exists(_) | X::InSel(..))); y };
+                let (l, r) = if !self.sql.is_empty() && asks(&l) && !asks(&r) { (r, l) } else { (l, r) };
+                (if *op == Op::And { X::And(b(l), b(r)) } else { X::Or(b(l), b(r)) }, PLAIN) }
             Ex::Bin(op @ (Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Is | Op::IsNot), l, r) => {
                 if let (Op::Is | Op::IsNot, Ex::Id(n, false)) = (op, &r.k) { if n.len() == 1 && (same(&n[0], "true") || same(&n[0], "false")) && self.find(n, s)?.is_none() { return Ok((X::Truth(b(self.x(l, s)?), same(&n[0], "true"), *op == Op::IsNot), PLAIN)) } }
                 let (l, r) = (self.row_of(l, s)?, self.row_of(r, s)?);
@@ -299,7 +323,7 @@ impl<'c> Planner<'c> {
                 if base.is_some() { return err("a random value in CASE is not supported yet") }
                 (X::Case(None, arms, other.as_ref().map(|e| self.x(e, s)).transpose()?.map(b)), PLAIN)
             }
-            Ex::Sub(q) => { let q = self.sub(q, s)?; let m = q.sel.meta[0]; (X::Sub(q, 0), Meta { json: false, ..m }) }
+            Ex::Sub(q) => { let q = self.sub(q, s)?; let m = q.sel.meta[0]; (X::Sub(q, 0), Meta { json: false, coll: None, ..m }) }
             Ex::Exists(q) => { let was = std::mem::replace(&mut self.exists, true); let q = self.sub(q, s); self.exists = was; (X::Exists(q?), PLAIN) }
             Ex::Row(v) => (X::Row(self.exprs(v, s)?), PLAIN),
             Ex::Raise(k, m) => (X::Raise(*k, m.as_ref().map(|m| self.x(m, s)).transpose()?.map(b)), PLAIN),

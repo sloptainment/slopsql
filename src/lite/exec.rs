@@ -1,11 +1,12 @@
 //! Runs plans.
 use super::ast::{Compound, Conflict, Exclude, Op, Un, Unit};
+use super::bulk::{Bar, Groups, One};
 use super::func::{self, hash_key, Acc, Agg};
 use super::plan::*;
 use super::schema::{Index, Table};
 use super::value::*;
 use super::{fail, json, Conn, Err, Fault, Res};
-use crate::sqlite::{body, columns, compare, layout, value, whole_number, Cell, Collation, Cursor};
+use crate::sqlite::{sort_mark, Part, body, columns, compare, layout, value, whole_number, Cell, Collation, Cursor};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -13,10 +14,10 @@ use std::rc::Rc;
 pub type Row = Rc<[Cell]>;
 pub type Sink<'s> = &'s mut dyn FnMut(&mut Run, &[Cell]) -> Res<bool>;
 type Go<'s> = &'s mut dyn FnMut(&mut Run) -> Res<bool>;
-type Map<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<crate::earley::Fx>>;
+pub type Map<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<crate::earley::Fx>>;
 
 /// Everything one statement needs while it runs.
-pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, /** what the statement says to do about conflicts */ pub or: Option<Conflict>, /** rows changed so far */ pub counted: i64, partners: HashMap<usize, HashSet<usize>>, /** buffers */ pub b: Scraps }
+pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, /** what the statement says to do about conflicts */ pub or: Option<Conflict>, /** rows changed so far */ pub counted: i64, partners: HashMap<usize, HashSet<usize>>, /** the query that groups what is being read */ groups: Option<Box<Groups>>, bar: Option<Box<Bar>>, /** buffers */ pub b: Scraps }
 /// Buffers that go from one statement to the next, for their memory.
 #[derive(Default)]
 pub struct Scraps { regs: Vec<Cell>, pub lay: Vec<(u64, u32)>, pub open: Vec<u32>, /** new numbers for a record: where, and their bytes */ pub poke: Vec<(usize, [u8; 8], usize)>, /** buffers */ pub lay2: Vec<(u64, u32)>, pub rec: Vec<u8>, pub out: Vec<u8>, pub spare: (Vec<Cell>, Vec<Cell>), pub keys: Vec<Cell> }
@@ -34,7 +35,7 @@ impl<'c> Run<'c> {
     pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { let mut b = c.scraps.take().unwrap_or_default();
         let mut r = std::mem::take(&mut b.regs);
         r.resize(regs, Null);
-        Run { c, regs: r, b, binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, or: None, counted: 0, partners: HashMap::new() }
+        Run { c, regs: r, b, binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, or: None, counted: 0, partners: HashMap::new(), groups: None, bar: None }
     }
     /// Leaves the buffers for the next statement.
     pub fn done(mut self) { self.regs.clear(); self.b.regs = self.regs; self.c.scraps = Some(self.b) }
@@ -179,19 +180,22 @@ impl<'c> Run<'c> {
         let n = s.names.len();
         let mut pass = |run: &mut Run, r: &[Cell]| -> Res<bool> { if skip > 0 { skip -= 1; return Ok(true) } left -= 1; Ok(sink(run, &r[..n])? && left > 0) };
         if s.order.is_empty() { return self.body(s, &mut pass).map(|_| ()) }
-        let cmp = |a: &Row, b: &Row| { for o in &s.order { let c = sort_cmp(&a[o.x], &b[o.x], o.desc, o.first, o.coll); if c.is_ne() { return c } } Ordering::Equal };
         // with a limit, only so many rows can matter
         let most = limit.map(|l| l.saturating_add(self.number(&s.offset).ok().flatten().unwrap_or(0).max(0)) as usize).unwrap_or(usize::MAX);
-        let mut rows: Vec<Row> = vec![];
-        let mut worst: Option<Row> = None;
-        self.body(s, &mut |_, r| {
-            if let Some(w) = &worst { if s.order.iter().map(|o| sort_cmp(&r[o.x], &w[o.x], o.desc, o.first, o.coll)).find(|o| o.is_ne()).is_none_or(|o| o.is_gt()) { return Ok(true) } }
-            rows.push(r.into());
-            if most < 100_000 && rows.len() >= (2 * most).max(256) { rows.sort_by(cmp); rows.truncate(most); worst = rows.last().cloned() }
+        let by: Vec<_> = s.order.iter().map(|o| (o.x, o.desc, o.first, o.coll)).collect();
+        let (mut rows, mut full) = (Sorter::new(by), false);
+        let bar = match &s.body { Body::Core(c) if most < 100_000 && !self.changing => Bar::plan(c, s.order[0].x, s.order[0].desc).map(Box::new), _ => None };
+        let outer = std::mem::replace(&mut self.bar, bar);
+        self.body(s, &mut |run, r| {
+            let m = rows.mark(r);
+            if full && rows.late(m, r) { return Ok(true) }
+            rows.push(m, r);
+            if most < 100_000 && rows.at.len() >= (2 * most).max(256) { rows.keep(most); full = most > 0; if let (Some(b), true) = (&mut run.bar, full) { b.last = if let Int(i) = &rows.row(rows.at[rows.worst()].1)[s.order[0].x] { Some(*i) } else { None } } }
             Ok(true)
         })?;
-        rows.sort_by(cmp);
-        for r in rows { if !pass(self, &r)? { break } }
+        self.bar = outer;
+        rows.sort();
+        for k in 0..rows.at.len() { if !pass(self, rows.row(rows.at[k].1))? { break } }
         Ok(())
     }
     /// Rows before sorting, with the values only for sorting after the others.
@@ -238,15 +242,16 @@ impl<'c> Run<'c> {
         if c.wins.is_empty() { return match &c.group { Some(g) => self.groups(c, g, none, &mut emit), None => self.level(c, 0, &mut emit) } }
         // windows look at all rows at once
         let keep: Vec<usize> = c.keep.iter().copied().chain(c.group.iter().flat_map(|g| g.aggs.iter().map(|a| a.reg))).collect();
-        let mut rows: Vec<Vec<Cell>> = vec![];
-        let mut save = |run: &mut Run| -> Res<bool> { rows.push(keep.iter().map(|r| run.regs[*r].clone()).collect()); Ok(true) };
+        let (mut rows, mut n): (Vec<Cell>, usize) = (vec![], 0);
+        let mut save = |run: &mut Run| -> Res<bool> { n += 1; for r in &keep { rows.push(run.regs[*r].clone()) } Ok(true) };
         match &c.group { Some(g) => self.groups(c, g, none, &mut save)?, None => self.level(c, 0, &mut save)? };
-        let mut vals: Vec<Vec<Cell>> = vec![vec![]; rows.len()];
-        let mut order: Vec<usize> = (0..rows.len()).collect();
-        for (k, w) in c.wins.iter().enumerate() { let (v, o) = self.window(w, &keep, &rows)?; for (a, b) in vals.iter_mut().zip(v) { a.push(b) } if k == 0 { order = o } }
+        let mut vals: Vec<Vec<Cell>> = vec![];
+        let mut order: Vec<u32> = (0..n as u32).collect();
+        for (k, w) in c.wins.iter().enumerate() { let (v, o) = self.window(w, &keep, &rows, n)?; vals.push(v); if k == 0 { order = o } }
         for i in order {
-            for (r, v) in keep.iter().zip(&rows[i]) { self.regs[*r] = v.clone() }
-            for (w, v) in c.wins.iter().zip(&vals[i]) { self.regs[w.reg] = v.clone() }
+            let i = i as usize;
+            for (r, v) in keep.iter().zip(&rows[i * keep.len()..]) { self.regs[*r] = v.clone() }
+            for (w, v) in c.wins.iter().zip(&mut vals) { self.regs[w.reg] = std::mem::replace(&mut v[i], Null) }
             if !emit(self)? { return Ok(false) }
         }
         Ok(true)
@@ -259,18 +264,20 @@ impl<'c> Run<'c> {
         if let ([l], true, [a], false) = (&c.levels[..], g.keys.is_empty() && c.pre.is_empty() && c.keep.is_empty(), &g.aggs[..], none) {
             if let (Source::Table(t), true) = (&l.src, a.kind == Agg::Count && a.args.is_empty() && a.filter.is_none() && l.tests.is_empty() && l.quick.is_empty() && l.on.is_empty()) { if matches!(l.access, Access::Scan(_) | Access::RowidRange(None, None, _)) || t.clustered.is_some() && matches!(&l.access, Access::Index { eq, lo: None, hi: None, .. } if eq.is_empty()) { let n = self.c.dbs[t.db].file.count(t.root)?; self.regs[a.reg] = Int(n as i64); if let Some(h) = &c.having { if !self.holds(h)? { return Ok(true) } } return go(self) } }
         }
-        struct One { key: Vec<Cell>, accs: Vec<Acc>, late: Vec<Vec<(Vec<Cell>, Vec<Cell>)>>, saved: Vec<Cell> }
-        let fresh = |key: Vec<Cell>| One { key, accs: g.aggs.iter().map(|a| Acc::new(a.kind, a.distinct)).collect(), late: vec![vec![]; g.aggs.len()], saved: vec![Null; c.keep.len()] };
-        let mut all: Vec<One> = vec![];
-        let (mut index, mut ints): (HashMap<Vec<u8>, usize>, Map<u64, usize>) = (HashMap::new(), Map::default());
-        if g.keys.is_empty() { all.push(fresh(vec![])) }
+        let fresh = |key: Vec<Cell>| Groups::fresh(g, c, key);
+        let mut all = Box::new(Groups::default());
+        if !self.changing { all.plan(c, g) }
+        if g.keys.is_empty() { all.all.push(fresh(vec![])) }
         // columns beside a MIN or MAX come from the row that has it, the last of them if there are
         // more, and otherwise from the first row
         let best = g.aggs.iter().rposition(|a| matches!(a.kind, Agg::Min | Agg::Max));
         let mut args: Vec<Cell> = vec![];
         let mut first = g.keys.is_empty();
+        let outer = self.groups.replace(all);
         if !none {
             self.level(c, 0, &mut |run| {
+                let mut all_ = run.groups.take().expect("put there");
+                let Groups { all, index, ints, .. } = &mut *all_;
                 let mut new = std::mem::take(&mut first);
                 let i = if g.keys.is_empty() { 0 } else {
                     let lone = if let [k] = &g.keys[..] { match run.peek(k) { Some(Int(i)) => Some(*i), _ => None } } else { None };
@@ -300,9 +307,12 @@ impl<'c> Run<'c> {
                     if best == Some(k) { take = b || new }
                 }
                 if take { for (s, r) in o.saved.iter_mut().zip(&c.keep) { *s = run.regs[*r].clone() } }
-                Ok(!(g.first && o.accs[0].any()))
+                let go = !(g.first && o.accs[0].any());
+                run.groups = Some(all_);
+                Ok(go)
             })?;
         }
+        let mut all = std::mem::replace(&mut self.groups, outer).expect("put there").all;
         // SQLite groups by sorting, so groups come in the order of their keys
         if !g.keys.is_empty() { all.sort_by(|a, b| a.key.iter().zip(&b.key).zip(&g.colls).map(|((x, y), c)| compare(x, y, *c)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)) }
         for mut o in all {
@@ -534,6 +544,40 @@ impl<'c> Run<'c> {
         let (mut open, case) = (vec![], self.c.world.case);
         let first = l.quick.iter().map(|q| q.at + 1).max().unwrap_or(0);
         let mut lay = vec![(0, 0); first.max(slots.len())];
+        if !rev && self.bar.as_ref().is_some_and(|b| b.level == l.id) {
+            while let Some((mut n, mut i)) = cur.leaf() {
+                let end = match hi { Some(h) => n.upto(h)?, None => n.len() };
+                let from = i;
+                let quick = match &mut self.bar { Some(b) => b.read(&n, i, end)?, None => false };
+                loop {
+                    if let (true, Some(b)) = (quick, &self.bar) { i = from + b.next(i - from) }
+                    if i >= end { break }
+                    let (id, at) = (n.id(i)?, (n, i));
+                    if self.fetch_from(l, slots, t, id, &with, Some(&at))? == Some(true) && !f(self)? { return Ok(false) }
+                    (n, _) = at;
+                    i += 1;
+                }
+                if end < n.len() { break }
+                cur.next_leaf(&mut self.c.dbs[t.db].file)?;
+            }
+            return Ok(true);
+        }
+        if !rev && self.groups.as_ref().is_some_and(|g| g.for_level(l)) {
+            while let Some((mut n, mut i)) = cur.leaf() {
+                let end = match hi { Some(h) => n.upto(h)?, None => n.len() };
+                if i < end && self.by_page(l, &with, &n, i, end)? { i = end }
+                while i < end {
+                    let id = n.id(i)?;
+                    let at = (n, i);
+                    if self.fetch_from(l, slots, t, id, &with, Some(&at))? == Some(true) && !f(self)? { return Ok(false) }
+                    (n, _) = at;
+                    i += 1;
+                }
+                if end < n.len() { break }
+                cur.next_leaf(&mut self.c.dbs[t.db].file)?;
+            }
+            return Ok(true);
+        }
         while cur.valid() {
             let (b, regs, mut hit, mut over) = (l.base, &mut self.regs, None, false);
             let file = &self.c.dbs[t.db].file;
@@ -571,6 +615,13 @@ impl<'c> Run<'c> {
             if rev { cur.prev(file)? } else { cur.next(file)? }
         }
         Ok(true)
+    }
+    /// Gives rows of a page to the query that groups them, if it can take them all at once.
+    fn by_page(&mut self, l: &Level, with: &[Cell], n: &crate::sqlite::Node, a: usize, b: usize) -> Res<bool> {
+        let Some(mut g) = self.groups.take() else { return Ok(false) };
+        let r = g.eat(l, with, self.c.world.case, n, a, b);
+        self.groups = Some(g);
+        r
     }
     /// The row ids between which to look. `None`: there can be no row.
     #[allow(clippy::type_complexity)]
@@ -712,6 +763,7 @@ impl<'c> Run<'c> {
             while cur.valid() {
                 let Some((node, mut i, end)) = cur.stretch(stop, &parts)? else { break };
                 let more = end == node.len() || !node.is_leaf() && end > i;
+                if covers && end > i && self.groups.as_ref().is_some_and(|g| g.for_level(l)) && self.by_page(l, &with, &node, i, end)? { i = end }
                 while i < end {
                     if covers {
                         let mut rowid = 0;
@@ -786,32 +838,40 @@ impl<'c> Run<'c> {
 
     // ---- window functions ----
 
-    fn window(&mut self, w: &Win, keep: &[usize], rows: &[Vec<Cell>]) -> Res<(Vec<Cell>, Vec<usize>)> {
-        let n = rows.len();
-        let (mut part, mut ord, mut args, mut pass, mut offs) = (vec![], vec![], vec![], vec![], vec![]);
-        for r in rows {
-            for (k, v) in keep.iter().zip(r) { self.regs[*k] = v.clone() }
-            let mut ev = |v: &mut dyn Iterator<Item = &X>| -> Res<Vec<Cell>> { v.map(|x| self.eval(x)).collect() };
-            part.push(ev(&mut w.partition.iter().map(|p| &p.0))?);
-            ord.push(ev(&mut w.order.iter().map(|o| &o.0))?);
-            args.push(ev(&mut w.args.iter())?);
-            offs.push((match &w.from { End::Before(x) | End::After(x) => Some(self.eval(x)?), _ => None }, match &w.to { End::Before(x) | End::After(x) => Some(self.eval(x)?), _ => None }));
-            pass.push(match &w.filter { Some(f) => self.holds(f)?, None => true });
+    fn window(&mut self, w: &Win, keep: &[usize], rows: &[Cell], n: usize) -> Res<(Vec<Cell>, Vec<u32>)> {
+        let (np, na) = (w.partition.len(), w.args.len());
+        let by = w.partition.iter().map(|p| (false, true, p.1)).chain(w.order.iter().map(|o| (o.1, o.2, o.3))).enumerate().map(|(i, o)| (i, o.0, o.1, o.2)).collect();
+        // what they are divided and sorted by, and the arguments
+        let (mut keys, mut args, mut pass, mut offs, mut key) = (Sorter::new(by), Vec::with_capacity(n * na), vec![], vec![], vec![]);
+        let moving = [&w.from, &w.to].iter().any(|e| matches!(e, End::Before(_) | End::After(_)));
+        for i in 0..n {
+            for (k, v) in keep.iter().zip(&rows[i * keep.len()..]) { self.regs[*k] = v.clone() }
+            key.clear();
+            for x in w.partition.iter().map(|p| &p.0).chain(w.order.iter().map(|o| &o.0)) { let v = match self.peek(x) { Some(v) => v.clone(), None => self.eval(x)? }; key.push(v) }
+            let m = if key.is_empty() { 0 } else { keys.mark(&key) };
+            keys.push(m, &key);
+            for x in &w.args { let v = self.eval(x)?; args.push(v) }
+            if moving { offs.push((match &w.from { End::Before(x) | End::After(x) => Some(self.eval(x)?), _ => None }, match &w.to { End::Before(x) | End::After(x) => Some(self.eval(x)?), _ => None })) }
+            if let Some(f) = &w.filter { pass.push(self.holds(f)?) }
         }
-        let pcmp = |a: usize, b: usize| part[a].iter().zip(&part[b]).zip(&w.partition).map(|((x, y), p)| compare(x, y, p.1)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal);
-        let ocmp = |a: usize, b: usize| ord[a].iter().zip(&ord[b]).zip(&w.order).map(|((x, y), o)| sort_cmp(x, y, o.1, o.2, o.3)).find(|o| o.is_ne()).unwrap_or(Ordering::Equal);
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|a, b| pcmp(*a, *b).then_with(|| ocmp(*a, *b)));
+        if !keys.by.is_empty() { keys.sort() }
+        let order: Vec<u32> = keys.at.iter().map(|x| x.1).collect();
+        let args = |i: u32| &args[i as usize * na..][..na];
+        let passes = |i: u32| pass.is_empty() || pass[i as usize];
+        let same = |a: u32, b: u32, r: std::ops::Range<usize>| { let (a, b) = (keys.row(a), keys.row(b)); r.into_iter().all(|k| match (&a[k], &b[k]) { (Int(x), Int(y)) => x == y, (x, y) => compare(x, y, keys.by[k].3).is_eq() }) };
+        let no = w.order.len();
+        let ord0 = |i: u32| &keys.row(i)[np];
         let mut out = vec![Null; n];
         let mut s = 0;
         while s < n {
-            let e = s + order[s..].iter().take_while(|i| pcmp(order[s], **i).is_eq()).count();
+            let mut e = s + 1;
+            while e < n && same(order[e - 1], order[e], 0..np) { e += 1 }
             let p = &order[s..e];
             let m = p.len();
             s = e;
             // peers: where each row's run of equals starts and ends, and its number
             let (mut start, mut end, mut group) = (vec![0; m], vec![m; m], vec![0; m]);
-            for i in 1..m { let same = ocmp(p[i], p[i - 1]).is_eq(); start[i] = if same { start[i - 1] } else { i }; group[i] = group[i - 1] + !same as usize }
+            for i in 1..m { let same = same(p[i], p[i - 1], np..np + no); start[i] = if same { start[i - 1] } else { i }; group[i] = group[i - 1] + !same as usize }
             for i in (0..m.saturating_sub(1)).rev() { end[i] = if group[i] == group[i + 1] { end[i + 1] } else { i + 1 } }
             let groups = group[m - 1] + 1;
             let first: Vec<usize> = (0..m).filter(|i| start[*i] == *i).collect();
@@ -822,10 +882,10 @@ impl<'c> Run<'c> {
                 if w.unit == Unit::Range {
                     let (Int(_) | Real(_)) = k else { return fail(format!("frame {what} offset must be a non-negative number")) };
                     if to_real(k) < 0.0 { return fail(format!("frame {what} offset must be a non-negative number")) }
-                    let x = &ord[p[i]][0];
+                    let x = ord0(p[i]);
                     if !matches!(x, Int(_) | Real(_)) { return Ok(if last { end[i] } else { start[i] }) }
                     let (desc, lim) = (w.order[0].1, binary(if fwd != w.order[0].1 { Op::Add } else { Op::Sub }, x, k));
-                    let before = |j: usize| { let v = &ord[p[j]][0]; if matches!(v, Null) { return w.order[0].2 } let o = compare(v, &lim, Collation::Binary); let o = if desc { o.reverse() } else { o }; o.is_lt() || (last && o.is_eq()) };
+                    let before = |j: usize| { let v = ord0(p[j]); if matches!(v, Null) { return w.order[0].2 } let o = compare(v, &lim, Collation::Binary); let o = if desc { o.reverse() } else { o }; o.is_lt() || (last && o.is_eq()) };
                     let (mut a, mut b) = (0, m);
                     while a < b { let c = (a + b) / 2; if before(c) { a = c + 1 } else { b = c } }
                     return Ok(a);
@@ -838,25 +898,41 @@ impl<'c> Run<'c> {
             let sorts = !grows && w.exclude == Exclude::None && matches!(w.agg, Some(Agg::Min | Agg::Max));
             let (mut acc, mut done) = (w.agg.map(|a| Acc::new(a, false)), 0);
             let mut last: Option<(usize, usize, Cell)> = None;
+            // for a frame that moves: where it starts and ends, and for MIN and MAX the rows that could be next
+            let slides = !grows && w.exclude == Exclude::None && matches!(w.agg, Some(Agg::Sum | Agg::Total | Agg::Avg | Agg::Count));
+            let (mut from, mut to, mut line) = (0, 0, std::collections::VecDeque::new());
             for i in 0..m {
                 let me = p[i];
-                let arg = |k: usize| args[me].get(k).cloned().unwrap_or(Null);
-                out[me] = match &w.name[..] {
+                let off = |last: bool| -> &Option<Cell> { if moving { let o = &offs[me as usize]; if last { &o.1 } else { &o.0 } } else { &None } };
+                let arg = |k: usize| args(me).get(k).cloned().unwrap_or(Null);
+                out[me as usize] = match &w.name[..] {
                     "row_number" => Int(i as i64 + 1), "rank" => Int(start[i] as i64 + 1), "dense_rank" => Int(group[i] as i64 + 1),
                     "percent_rank" => Real(if m > 1 { start[i] as f64 / (m - 1) as f64 } else { 0.0 }), "cume_dist" => Real(end[i] as f64 / m as f64),
                     "ntile" => { let k = to_int(&arg(0)); if k <= 0 { return fail("argument of ntile must be a positive integer") } let (k, q, r) = (k as usize, m / k as usize, m % k as usize); Int(if i < r * (q + 1) { i / (q + 1) } else { r + (i - r * (q + 1)) / q.max(1) } as i64 + 1) }
-                    "lag" | "lead" => { let k = if args[me].len() > 1 { to_int(&arg(1)) } else { 1 }; let j = if w.name == "lag" { i as i64 - k } else { i as i64 + k }; if (0..m as i64).contains(&j) { args[p[j as usize]][0].clone() } else { arg(2) } }
+                    "lag" | "lead" => { let k = if args(me).len() > 1 { to_int(&arg(1)) } else { 1 }; let j = if w.name == "lag" { i as i64 - k } else { i as i64 + k }; if (0..m as i64).contains(&j) { args(p[j as usize])[0].clone() } else { arg(2) } }
                     name => {
-                        let (a, b) = (edge(i, &w.from, &offs[me].0, false)?, edge(i, &w.to, &offs[me].1, true)?);
+                        let (a, b) = (edge(i, &w.from, off(false), false)?, edge(i, &w.to, off(true), true)?);
                         let b = b.max(a);
                         let inside = |j: &usize| match w.exclude { Exclude::None => true, Exclude::Current => *j != i, Exclude::Group => group[*j] != group[i], Exclude::Ties => *j == i || group[*j] != group[i] };
                         match name {
-                            "first_value" => (a..b).find(inside).map_or(Null, |j| args[p[j]][0].clone()),
-                            "last_value" => (a..b).rev().find(inside).map_or(Null, |j| args[p[j]][0].clone()),
-                            "nth_value" => { let k = match apply(arg(1), Aff::Numeric) { Int(k) if k > 0 => k as usize, _ => return fail("second argument to nth_value must be a positive integer") }; (a..b).filter(inside).nth(k - 1).map_or(Null, |j| args[p[j]][0].clone()) }
+                            "first_value" => (a..b).find(inside).map_or(Null, |j| args(p[j])[0].clone()),
+                            "last_value" => (a..b).rev().find(inside).map_or(Null, |j| args(p[j])[0].clone()),
+                            "nth_value" => { let k = match apply(arg(1), Aff::Numeric) { Int(k) if k > 0 => k as usize, _ => return fail("second argument to nth_value must be a positive integer") }; (a..b).filter(inside).nth(k - 1).map_or(Null, |j| args(p[j])[0].clone()) }
                             _ => {
-                                if let Some((x, y, v)) = &last { if (*x, *y) == (a, b) && w.exclude == Exclude::None { out[me] = v.clone(); continue } }
-                                let v = if grows { let acc = acc.as_mut().expect("an aggregate"); while done < b { if pass[p[done]] { acc.add(&args[p[done]], &w.json, w.coll).or_else(fail)?; } done += 1 } acc.finish() } else { let mut acc = Acc::new(w.agg.expect("an aggregate"), false); for j in (a..b).filter(inside).map(|j| if sorts { a + b - 1 - j } else { j }) { if pass[p[j]] { acc.add(&args[p[j]], &w.json, w.coll).or_else(fail)?; } } acc.finish() }.or_else(fail)?;
+                                if let Some((x, y, v)) = &last { if (*x, *y) == (a, b) && w.exclude == Exclude::None { out[me as usize] = v.clone(); continue } }
+                                let v = if grows { let acc = acc.as_mut().expect("an aggregate"); while done < b { if passes(p[done]) { acc.add(args(p[done]), &w.json, w.coll).or_else(fail)?; } done += 1 } acc.finish() } else if slides || sorts {
+                                    if a < from || b < to || a >= b { (from, to) = (a, a); line.clear(); acc = w.agg.map(|a| Acc::new(a, false)) }
+                                    let acc = acc.as_mut().expect("an aggregate");
+                                    // rows that come and go between two frames were never there
+                                    if a > to { for j in from..to { if slides && passes(p[j]) { acc.undo(args(p[j]).first()) } } line.clear(); (from, to) = (a, a) }
+                                    while to < b { if passes(p[to]) { let x = args(p[to]); if slides { acc.add(x, &w.json, w.coll).or_else(fail)?; } else if !matches!(x[0], Null) {
+                                        while let Some(k) = line.back() { let o = compare(&args(p[*k])[0], &x[0], w.coll); if if w.agg == Some(Agg::Min) { o.is_ge() } else { o.is_le() } { line.pop_back(); } else { break } }
+                                        line.push_back(to);
+                                    } } to += 1 }
+                                    while from < a { if slides && passes(p[from]) { acc.undo(args(p[from]).first()) } from += 1 }
+                                    while line.front().is_some_and(|k| *k < a) { line.pop_front(); }
+                                    if slides { acc.finish() } else { Ok(line.front().map_or(Null, |k| args(p[*k])[0].clone())) }
+                                } else { let mut acc = Acc::new(w.agg.expect("an aggregate"), false); for j in (a..b).filter(inside) { if passes(p[j]) { acc.add(args(p[j]), &w.json, w.coll).or_else(fail)?; } } acc.finish() }.or_else(fail)?;
                                 last = Some((a, b, v.clone()));
                                 v
                             }
@@ -878,6 +954,41 @@ fn last(b: &[u8]) -> crate::sqlite::Res<Option<i64>> {
     let mut at = None;
     columns(b, |_, t, d| { at = whole_number(t, d); true })?;
     Ok(at)
+}
+
+/// Rows to be sorted, all in one list, with a number for each that sorts like its first two columns.
+struct Sorter { by: Vec<(usize, bool, bool, Collation)>, /** do the numbers say anything? */ sure: bool, width: usize, cells: Vec<Cell>, at: Vec<(u64, u32)>, kept: usize }
+impl Sorter {
+    fn new(by: Vec<(usize, bool, bool, Collation)>) -> Sorter { Sorter { sure: by.iter().take(2).all(|o| o.1 != o.2), by, width: 0, cells: vec![], at: vec![], kept: 0 } }
+    #[inline]
+    fn mark(&self, r: &[Cell]) -> u64 {
+        if !self.sure { return 0 }
+        let part = |o: &(usize, bool, bool, Collation)| Part { collation: o.3, desc: o.1 };
+        sort_mark(&r[self.by[0].0], part(&self.by[0]), self.by.get(1).map(|o| (&r[o.0], part(o))))
+    }
+    fn cmp(&self, a: &[Cell], b: &[Cell]) -> Ordering { for o in &self.by { let c = match (&a[o.0], &b[o.0]) { (Int(x), Int(y)) => if o.1 { y.cmp(x) } else { x.cmp(y) }, (x, y) => sort_cmp(x, y, o.1, o.2, o.3) }; if c.is_ne() { return c } } Ordering::Equal }
+    #[inline]
+    fn push(&mut self, m: u64, r: &[Cell]) { self.width = r.len(); self.at.push((m, self.at.len() as u32)); self.cells.extend_from_slice(r) }
+    #[inline]
+    fn row(&self, i: u32) -> &[Cell] { &self.cells[i as usize * self.width..][..self.width] }
+    /// Does a row come after all those that `keep` left?
+    fn late(&self, m: u64, r: &[Cell]) -> bool { let w = self.at[self.worst()]; m > w.0 || m == w.0 && !self.cmp(r, self.row(w.1)).is_lt() }
+    fn worst(&self) -> usize { self.kept - 1 }
+    fn sort(&mut self) {
+        let mut at = std::mem::take(&mut self.at);
+        at.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| self.cmp(self.row(a.1), self.row(b.1))).then(a.1.cmp(&b.1)));
+        self.at = at;
+    }
+    /// Leaves only the first `n`.
+    fn keep(&mut self, n: usize) {
+        self.sort();
+        self.at.truncate(n);
+        let w = self.width;
+        let mut cells = Vec::with_capacity(self.cells.len());
+        for (k, x) in self.at.iter_mut().enumerate() { cells.extend_from_slice(&self.cells[x.1 as usize * w..][..w]); x.1 = k as u32 }
+        self.cells = cells;
+        self.kept = self.at.len();
+    }
 }
 
 /// Is a query about rows with certain keys, and nothing is read whole?

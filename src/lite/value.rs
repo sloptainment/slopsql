@@ -124,6 +124,19 @@ pub fn like_plain(p: &[u8], s: &[u8]) -> Option<bool> {
     }
     Some(true)
 }
+/// A word to look for anywhere, for `LIKE '%word%'`: as it is in small letters.
+pub fn word_of(p: &[u8]) -> Option<Vec<u8>> {
+    let w = p.strip_prefix(b"%")?.strip_suffix(b"%")?;
+    (!w.is_empty() && !w.iter().any(|c| matches!(c, b'_' | b'%' | 0))).then(|| w.to_ascii_lowercase())
+}
+#[inline]
+pub fn has_word(s: &[u8], w: &[u8]) -> bool {
+    let (a, b) = (w[0], w[w.len() - 1]);
+    let low = |c: u8| if c.is_ascii_uppercase() { c | 32 } else { c };
+    if s.len() < w.len() { return false }
+    let last = w.len() - 1;
+    (0..s.len() - last).any(|i| low(s[i]) == a && low(s[i + last]) == b && s[i..=i + last].iter().zip(w).all(|(x, y)| low(*x) == *y))
+}
 pub fn like(p: &[u8], s: &[u8], esc: Option<char>, glob: bool) -> bool {
     if let (None, false) = (esc, glob) { if let Some(y) = like_plain(p, s) { return y } }
     let (Ok(p), Ok(s)) = (std::str::from_utf8(p), std::str::from_utf8(s)) else { let f = |b: &[u8]| String::from_utf8_lossy(b).into_owned(); return pattern(&f(p).chars().collect::<Vec<_>>(), &f(s).chars().collect::<Vec<_>>(), esc, glob) };
