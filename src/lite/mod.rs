@@ -38,21 +38,23 @@ impl std::convert::From<sqlite::Error> for Err {
 pub fn without_rowid(sql: &str) -> bool { matches!(parse::statement(sql, 0), Ok(parse::Parsed { stmt: Some(Stmt::CreateTable(c)), .. }) if c.without) }
 
 struct Db { name: String, file: File, schema: Rc<Schema>, /** the cookie and the file's epoch that `schema` is for */ seen: Option<(u32, u64)> }
-/// A change to take back.
-enum Undo { Row(usize, u32, i64, Option<Vec<u8>>), /** was it added? */ Key(usize, u32, Vec<Cell>, Rc<[sqlite::Part]>, bool), All(usize, Box<sqlite::Snapshot>) }
-
 /// What a statement did.
 #[derive(Debug, Default)]
 pub struct Outcome { pub names: Vec<String>, pub rows: Vec<Row>, /** does it return rows, even if none? */ pub is_query: bool }
 
 enum Kind { Select(Sel), Insert(Box<dml::InsertPlan>), Change(Box<dml::ChangePlan>) }
-struct Prog { kind: Kind, regs: usize, plans: Vec<Rc<CtePlan>>, names: Vec<String>, writes: Option<usize>, gen: u64 }
+struct Prog { /** could it fail halfway, with something written? */ careful: bool, kind: Kind, regs: usize, plans: Vec<Rc<CtePlan>>, names: Vec<String>, writes: Option<usize>, gen: u64 }
+
+/// A savepoint: its name, how many marks each database had if it was being written, how much was put off, and whether it began the transaction.
+struct Save { name: String, marks: Vec<Option<usize>>, later: usize, began: bool }
 
 /// A connection: a main database, a temporary one, and those attached.
 pub struct Conn {
     dbs: Vec<Db>, world: func::World,
     /// inside BEGIN or a SAVEPOINT?
-    tx: bool, saves: Vec<(String, usize, usize, bool)>, undo: Vec<Undo>,
+    tx: bool, saves: Vec<Save>,
+    /// may the statement fail with something written; the databases that got a mark to go back to if so; and was anything written without one?
+    careful: bool, marked: Vec<usize>, loose: bool,
     /// foreign keys whose rows may have no parent: those to look at when the statement ends, and when the transaction does
     due: Vec<dml::Due>, later: Vec<dml::Due>,
     pub foreign_keys: bool, recursive: bool, defer: bool, read_only: bool, no_check: bool,
@@ -66,7 +68,7 @@ impl Conn {
     fn with(main: File) -> Conn {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
         let db = |name: &str, file| Db { name: name.into(), file, schema: Rc::default(), seen: None };
-        Conn { dbs: vec![db("main", main), db("temp", File::memory())], world: func::World { changes: 0, total: 0, last: 0, now: 0, seed: t | 1, case: false }, tx: false, saves: vec![], undo: vec![], due: vec![], later: vec![], foreign_keys: false, recursive: false, defer: false, read_only: false, no_check: false, cache: HashMap::new(), gen: 0, programs: HashMap::new(), depth: 0, firing: vec![], settings: HashMap::new() }
+        Conn { dbs: vec![db("main", main), db("temp", File::memory())], world: func::World { changes: 0, total: 0, last: 0, now: 0, seed: t | 1, case: false }, tx: false, saves: vec![], careful: true, marked: vec![], loose: false, due: vec![], later: vec![], foreign_keys: false, recursive: false, defer: false, read_only: false, no_check: false, cache: HashMap::new(), gen: 0, programs: HashMap::new(), depth: 0, firing: vec![], settings: HashMap::new() }
     }
     pub fn changes(&self) -> i64 { self.world.changes }
     pub fn total_changes(&self) -> i64 { self.world.total }
@@ -86,7 +88,13 @@ impl Conn {
     /// Runs the statement at `at`. Returns where it ends, and `None` if there was none left.
     pub fn step(&mut self, sql: &str, at: usize, binds: &[Cell]) -> (usize, Option<Res<Outcome>>) {
         if at == 0 {
-            if let Some(p) = self.cache.get(sql).cloned() { return (sql.len(), Some(self.turn(p.writes, |c| { if p.gen != c.gen { c.cache.remove(sql); return c.fresh(sql, sql, 0, binds).1.unwrap_or_else(|| fail("the statement is gone")) } c.run(&p, binds) }))) }
+            if let Some(p) = self.cache.get(sql).cloned() {
+                return (sql.len(), Some(self.turn(|c| {
+                    if p.gen == c.gen { c.ready(&p)?; if p.gen == c.gen { return c.run(&p, binds) } }
+                    c.cache.remove(sql);
+                    c.fresh(sql, sql, 0, binds).1.unwrap_or_else(|| fail("the statement is gone"))
+                })))
+            }
         }
         match parse::statement(sql, at) {
             Err(e) => (sql.len(), Some(fail(e.message))),
@@ -106,46 +114,50 @@ impl Conn {
             }
             Stmt::Commit => { if !self.tx { return fail("cannot commit - no transaction is active") } self.commit()?; done() }
             Stmt::Rollback(None) => { if !self.tx { return fail("cannot rollback - no transaction is active") } self.abandon()?; done() }
-            Stmt::Savepoint(n) => { let began = !self.tx; self.tx = true; self.saves.push((n, self.undo.len(), self.later.len(), began)); done() }
+            Stmt::Savepoint(n) => { let began = !self.tx; self.tx = true; let marks = self.dbs.iter_mut().map(|d| d.file.in_write().then(|| { d.file.mark(); d.file.marks() - 1 })).collect(); self.saves.push(Save { name: n, marks, later: self.later.len(), began }); done() }
             Stmt::Release(n) => {
-                let Some(i) = self.saves.iter().rposition(|s| same(&s.0, &n)) else { return fail(format!("no such savepoint: {n}")) };
-                if i == 0 && self.saves[0].3 { self.commit()? } else { self.saves.truncate(i) }
+                let Some(i) = self.saves.iter().rposition(|s| same(&s.name, &n)) else { return fail(format!("no such savepoint: {n}")) };
+                if i == 0 && self.saves[0].began { self.commit()? } else {
+                    for (d, m) in self.saves[i].marks.iter().enumerate() { if let (Some(m), Some(d)) = (m, self.dbs.get_mut(d)) { while d.file.marks() > *m { d.file.unmark() } } }
+                    self.saves.truncate(i)
+                }
                 done()
             }
             Stmt::Rollback(Some(n)) => {
-                let Some(i) = self.saves.iter().rposition(|s| same(&s.0, &n)) else { return fail(format!("no such savepoint: {n}")) };
-                let (_, undo, later, _) = self.saves[i];
+                let Some(i) = self.saves.iter().rposition(|s| same(&s.name, &n)) else { return fail(format!("no such savepoint: {n}")) };
                 self.saves.truncate(i + 1);
-                self.take_back(undo)?;
+                let (marks, later) = (self.saves[i].marks.clone(), self.saves[i].later);
+                for (d, x) in self.dbs.iter_mut().enumerate() {
+                    match marks.get(d).copied().flatten() { Some(m) => { while x.file.marks() > m { x.file.back() } x.file.mark() } None => if x.file.in_write() { x.file.rollback()? } }
+                }
                 self.later.truncate(later);
                 done()
             }
-            s @ (Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)) => {
-                let w = match &s { Stmt::Select(_) => None, Stmt::Insert(Insert { db, table, .. }) | Stmt::Update(Update { db, table, .. }) | Stmt::Delete(Delete { db, table, .. }) => Some((db.clone(), table.clone())), _ => unreachable!() };
-                self.turn(None, |c| {
-                    if let Some((db, t)) = w { let d = c.table(db.as_deref(), &t)?.db; c.writing(d)? }
-                    c.data(&s, sql, text, binds)
-                }).inspect_err(|e| if e.code == 19 && !matches!(e.how, Some(Conflict::Fail)) { self.world.changes = 0 })
-            }
-            Stmt::Explain(_, s) => self.turn(None, |c| c.explain(&s, sql)),
+            s @ (Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)) => self.turn(|c| c.data(&s, sql, text, binds)).inspect_err(|e| if e.code == 19 && !matches!(e.how, Some(Conflict::Fail)) { self.world.changes = 0 }),
+            Stmt::Explain(_, s) => self.turn(|c| c.explain(&s, sql)),
             Stmt::Pragma(db, n, v) => self.pragma(db, &n, v),
-            s => self.turn(None, |c| c.define(s, text)),
+            s => self.turn(|c| c.define(s, text)),
         }
     }
     /// Does something with the databases held for reading, and ends the transaction if it was only for this.
-    fn turn<T>(&mut self, writes: Option<usize>, f: impl FnOnce(&mut Conn) -> Res<T>) -> Res<T> {
-        self.world.now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
-        let (mark, later) = (self.undo.len(), self.later.len());
-        let r = self.refresh().and_then(|_| { if let Some(d) = writes { self.writing(d)? } f(self) }).and_then(|x| self.settle_due().map(|_| x));
-        self.due.clear();
+    fn turn<T>(&mut self, f: impl FnOnce(&mut Conn) -> Res<T>) -> Res<T> {
+        self.world.now = 0;
+        self.careful = true;
+        let later = self.later.len();
+        let r = self.refresh().and_then(|_| f(self)).and_then(|x| { if !self.due.is_empty() { self.settle_due()? } Ok(x) });
         match r {
-            Ok(x) => { if !self.tx { self.commit()? } Ok(x) }
+            Ok(x) => { for d in std::mem::take(&mut self.marked) { self.dbs[d].file.unmark() } self.loose = false; if !self.tx { self.commit()? } Ok(x) }
             Err(e) => {
+                self.due.clear();
                 (self.depth, self.firing) = (0, vec![]);
+                let marked = std::mem::take(&mut self.marked);
+                let loose = std::mem::take(&mut self.loose);
                 match e.how {
-                    Some(Conflict::Fail) => if !self.tx { self.commit()? },
+                    Some(Conflict::Fail) => { for d in marked { self.dbs[d].file.unmark() } if !self.tx { self.commit()? } }
                     Some(Conflict::Rollback) => self.abandon()?,
-                    _ => { self.take_back(mark)?; self.later.truncate(later); if !self.tx { self.abandon()? } }
+                    // something broke in the middle of a statement that could not fail there
+                    _ if loose => self.abandon()?,
+                    _ => { for d in marked { self.dbs[d].file.back() } self.later.truncate(later); if !self.tx { self.abandon()? } }
                 }
                 Err(e)
             }
@@ -174,7 +186,21 @@ impl Conn {
         if self.cache.len() > 500 { self.cache.clear() }
         Ok(())
     }
-    fn writing(&mut self, db: usize) -> Res<()> { if self.read_only { return Err(Err { code: 8, message: "attempt to write a readonly database".into(), how: None }) } let f = &mut self.dbs[db].file; let before = f.epoch; f.begin_write()?; if f.epoch != before { self.refresh()? } Ok(()) }
+    /// Before anything in a database changes.
+    fn writing(&mut self, db: usize) -> Res<()> {
+        if self.read_only { return Err(Err { code: 8, message: "attempt to write a readonly database".into(), how: None }) }
+        let f = &mut self.dbs[db].file;
+        if !f.in_write() {
+            let before = f.epoch;
+            f.begin_write()?;
+            // a database in memory has no file to go back to
+            if self.tx && f.in_memory() { f.mark() }
+            if f.epoch != before { self.refresh()? }
+        }
+        let f = &mut self.dbs[db].file;
+        if self.careful && (self.tx || f.in_memory()) && !self.marked.contains(&db) { f.mark(); self.marked.push(db) }
+        Ok(())
+    }
     fn commit(&mut self) -> Res<()> {
         // what was put off until now
         let later = std::mem::take(&mut self.later);
@@ -184,23 +210,10 @@ impl Conn {
     }
     fn abandon(&mut self) -> Res<()> {
         self.later.clear();
-        if self.dbs.iter().any(|d| d.file.in_memory()) { self.take_back(0)? }
-        for d in &mut self.dbs { if d.file.in_write() && !d.file.in_memory() { let _ = d.file.rollback(); d.seen = None } else if d.file.in_write() { d.file.commit()? } }
+        for d in &mut self.dbs { if d.file.in_write() { let _ = d.file.rollback(); } }
         self.over()
     }
-    fn over(&mut self) -> Res<()> { self.tx = false; self.defer = false; self.saves.clear(); self.undo.clear(); for d in &mut self.dbs { d.file.end()? } Ok(()) }
-    fn take_back(&mut self, left: usize) -> Res<()> {
-        let mut schemas = vec![];
-        while self.undo.len() > left {
-            match self.undo.pop().expect("checked") {
-                Undo::Row(d, root, id, old) => { let f = &mut self.dbs[d].file; if !f.in_write() { continue } match old { Some(r) => f.insert(root, id, &r)?, None => { f.delete(root, id)?; } } }
-                Undo::Key(d, root, k, parts, added) => { let f = &mut self.dbs[d].file; if !f.in_write() { continue } if added { f.delete_key(root, &k, &parts)?; } else { f.insert_key(root, &k, &parts)?; } }
-                Undo::All(d, s) => { self.dbs[d].file.restore(*s); schemas.push(d) }
-            }
-        }
-        for d in schemas { self.reload(d)? }
-        Ok(())
-    }
+    fn over(&mut self) -> Res<()> { self.tx = false; self.defer = false; self.saves.clear(); for d in &mut self.dbs { d.file.end()? } Ok(()) }
 
     // ---- data ----
 
@@ -216,13 +229,18 @@ impl Conn {
             Stmt::Delete(d) => { let x = p.delete(d, frame)?; let n = x.ret_names(); let w = x.db(); (Kind::Change(Box::new(x)), n, Some(w)) }
             _ => return fail("not a statement about rows"),
         };
-        Ok(Prog { kind, regs: p.regs, plans: std::mem::take(&mut p.cte_log), names, writes, gen })
+        let careful = match &kind { Kind::Select(_) => false, Kind::Insert(i) => p.c.insert_careful(i), Kind::Change(c) => p.c.change_careful(c) };
+        Ok(Prog { careful, kind, regs: p.regs, plans: std::mem::take(&mut p.cte_log), names, writes, gen })
     }
     fn data(&mut self, s: &Stmt, sql: &str, text: &str, binds: &[Cell]) -> Res<Outcome> {
         let p = Rc::new(self.compile(s, sql, None, 0, false, None)?);
         if text.len() == sql.len() && sql.len() < 10_000 { self.cache.insert(sql.into(), p.clone()); }
+        self.ready(&p)?;
+        // another connection may have changed the schema just before this one could write
+        if p.gen != self.gen { let p = self.compile(s, sql, None, 0, false, None)?; return self.run(&p, binds) }
         self.run(&p, binds)
     }
+    fn ready(&mut self, p: &Prog) -> Res<()> { self.careful = p.careful; if let Some(d) = p.writes { self.writing(d)? } Ok(()) }
     fn run(&mut self, p: &Prog, binds: &[Cell]) -> Res<Outcome> {
         let mut o = Outcome { names: p.names.clone(), rows: vec![], is_query: !p.names.is_empty() };
         let n = self.start(p, vec![], binds.into(), &mut |_, r| { o.rows.push(r.into()); Ok(true) }).inspect_err(|e| if !matches!(p.kind, Kind::Select(_)) && !matches!(e.how, Some(Conflict::Fail)) { self.world.changes = 0 })?;

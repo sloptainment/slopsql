@@ -37,10 +37,15 @@ pub struct File {
     /// pages when the transaction began
     was: u32,
     /// b-tree pages read or changed
-    pub(super) nodes: HashMap<u32, Rc<Node>, std::hash::BuildHasherDefault<crate::earley::Fx>>,
-    pub(super) touched: BTreeSet<u32>,
-    /// other pages that changed: overflow, free list, pointer map
-    pub(super) plain: BTreeMap<u32, Vec<u8>>,
+    pages: Pages,
+    /// pages that changed, some of them perhaps twice or no longer
+    dirty: Vec<u32>,
+    /// states to go back to, the newest last
+    marks: Vec<Mark>,
+    serial: u64,
+    /// the table that got a new last row last, and its last leaf
+    pub(super) tail: Option<(u32, u32)>,
+    pub(super) scratch: Vec<u8>,
     /// pages freed in this transaction
     pub(super) freed: BTreeSet<u32>,
     writing: bool,
@@ -53,8 +58,32 @@ pub struct File {
     fresh: usize,
 }
 
-/// A database at some moment.
-pub struct Snapshot { nodes: HashMap<u32, Rc<Node>, std::hash::BuildHasherDefault<crate::earley::Fx>>, touched: BTreeSet<u32>, plain: BTreeMap<u32, Vec<u8>>, freed: BTreeSet<u32>, head: [u8; 100], count: u32, writing: bool, size: (usize, usize) }
+#[derive(Clone, Default)]
+enum Page { #[default] None, Tree(Rc<Node>), /** overflow, free list, pointer map */ Plain(Rc<Vec<u8>>) }
+#[derive(Clone, Default)]
+struct Slot { page: Page, dirty: bool, /** used since the last sweep */ used: bool, /** the mark that has this page as it was */ saved: u64 }
+/// The pages in memory, by number.
+#[derive(Default)]
+struct Pages { v: Vec<Option<Box<[Slot]>>>, /** how many were read */ loaded: usize }
+impl Pages {
+    #[inline]
+    fn get(&self, p: u32) -> Option<&Slot> { self.v.get(p as usize >> 8)?.as_ref().map(|c| &c[p as usize & 255]) }
+    #[inline]
+    fn at(&mut self, p: u32) -> &mut Slot {
+        let c = p as usize >> 8;
+        if c >= self.v.len() { self.v.resize_with(c + 1, || None) }
+        &mut self.v[c].get_or_insert_with(|| vec![Slot::default(); 256].into())[p as usize & 255]
+    }
+    /// Drops pages that were not used lately and are as they are in the file.
+    fn sweep(&mut self) {
+        self.loaded = 0;
+        for s in self.v.iter_mut().flatten().flat_map(|c| c.iter_mut()) { if !s.dirty && !s.used { s.page = Page::None } else { self.loaded += !matches!(s.page, Page::None) as usize; s.used = false } }
+    }
+}
+/// A state to go back to: pages as they were before they first changed since.
+struct Mark { serial: u64, old: HashMap<u32, Slot, std::hash::BuildHasherDefault<crate::earley::Fx>>, head: [u8; 100], count: u32, size: (usize, usize), freed: BTreeSet<u32> }
+/// How much to keep of what was read, in bytes.
+const KEEP: usize = 256 << 20;
 
 impl File {
     /// Opens a database, or starts one if the file is missing or empty.
@@ -66,7 +95,7 @@ impl File {
     /// A database that lives as long as this does.
     pub fn memory() -> File { File::with(None, PathBuf::new()) }
     fn with(disk: Option<fs::File>, path: PathBuf) -> File {
-        File { disk, path, lock: Lock::new(), patience: Duration::from_secs(5), head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, nodes: HashMap::default(), touched: BTreeSet::new(), plain: BTreeMap::new(), freed: BTreeSet::new(), writing: false, reading: false, epoch: 0, seen: None, fresh: 4096 }
+        File { disk, path, lock: Lock::new(), patience: Duration::from_secs(5), head: [0; 100], size: 4096, room: 4096, count: 0, was: 0, pages: Pages::default(), dirty: vec![], marks: vec![], serial: 0, tail: None, scratch: vec![], freed: BTreeSet::new(), writing: false, reading: false, epoch: 0, seen: None, fresh: 4096 }
     }
     /// Is this the start of a SQLite database?
     pub fn is(path: impl AsRef<Path>) -> bool {
@@ -121,8 +150,7 @@ impl File {
             put(&mut self.head, 44, 4);
             put(&mut self.head, 56, 1);
             (self.size, self.room, self.count) = (self.fresh, self.fresh, 1);
-            self.nodes.insert(1, Rc::new(Node::empty(true, true)));
-            self.touched.insert(1);
+            self.set_node(1, Node::empty(true, true, self.room));
         }
         Ok(())
     }
@@ -134,23 +162,86 @@ impl File {
         self.lock.down(self.disk.as_ref().expect("a file"), Level::None)?;
         Ok(())
     }
-    /// The state now, to go back to within this transaction.
-    pub fn snapshot(&self) -> Snapshot { Snapshot { nodes: self.nodes.clone(), touched: self.touched.clone(), plain: self.plain.clone(), freed: self.freed.clone(), head: self.head, count: self.count, writing: self.writing, size: (self.size, self.room) } }
-    pub fn restore(&mut self, s: Snapshot) { (self.nodes, self.touched, self.plain, self.freed, self.head, self.count, self.writing, (self.size, self.room)) = (s.nodes, s.touched, s.plain, s.freed, s.head, s.count, s.writing, s.size); self.epoch += 1 }
+    /// Notes the state now, to go back to within this transaction.
+    pub fn mark(&mut self) {
+        self.serial += 1;
+        self.marks.push(Mark { serial: self.serial, old: HashMap::default(), head: self.head, count: self.count, size: (self.size, self.room), freed: self.freed.clone() });
+    }
+    pub fn marks(&self) -> usize { self.marks.len() }
+    /// Forgets the newest mark, but not the changes since.
+    pub fn unmark(&mut self) {
+        let Some(m) = self.marks.pop() else { return };
+        let Some(up) = self.marks.last_mut() else { return };
+        for (p, s) in m.old { self.pages.at(p).saved = up.serial; up.old.entry(p).or_insert(s); }
+    }
+    /// Goes back to the newest mark, which goes too.
+    pub fn back(&mut self) {
+        let Some(m) = self.marks.pop() else { return };
+        for (p, s) in m.old { if s.dirty { self.dirty.push(p) } *self.pages.at(p) = Slot { saved: 0, ..s } }
+        if self.cookie() != be(&m.head, 40) { self.epoch += 1 }
+        (self.head, self.count, self.freed, (self.size, self.room)) = (m.head, m.count, m.freed, m.size);
+        self.tail = None;
+    }
+    /// A page is about to change.
+    #[inline]
+    fn changing(&mut self, p: u32) -> &mut Slot {
+        let s = self.pages.at(p);
+        if let Some(m) = self.marks.last_mut() { if s.saved != m.serial { m.old.entry(p).or_insert_with(|| s.clone()); s.saved = m.serial } }
+        if !s.dirty { s.dirty = true; self.dirty.push(p) }
+        s
+    }
+    /// Brings a b-tree page in.
+    #[inline]
+    pub(super) fn node(&mut self, p: u32) -> Res<&Rc<Node>> {
+        if !matches!(self.pages.get(p), Some(Slot { page: Page::Tree(_), .. })) { self.bring(p)? }
+        let s = self.pages.at(p);
+        s.used = true;
+        match &s.page { Page::Tree(n) => Ok(n), _ => unreachable!() }
+    }
+    #[cold]
+    fn bring(&mut self, p: u32) -> Res<()> {
+        let n = Node::read(Rc::unwrap_or_clone(self.raw(p)?), p, self.room)?;
+        if self.pages.loaded * self.size > KEEP && self.disk.is_some() { self.pages.sweep() }
+        self.pages.loaded += 1;
+        self.pages.at(p).page = Page::Tree(Rc::new(n));
+        Ok(())
+    }
+    /// The same, to change it.
+    #[inline]
+    pub(super) fn edit(&mut self, p: u32) -> Res<&mut Node> {
+        if !self.writing { return Err(Error::Unsupported("writing outside a write transaction")) }
+        self.node(p)?;
+        match &mut self.changing(p).page { Page::Tree(n) => Ok(Rc::make_mut(n)), _ => unreachable!() }
+    }
+    pub(super) fn set_node(&mut self, p: u32, n: Node) { self.changing(p).page = Page::Tree(Rc::new(n)) }
+    pub(super) fn set_plain(&mut self, p: u32, b: Vec<u8>) { self.changing(p).page = Page::Plain(Rc::new(b)) }
+    fn drop_page(&mut self, p: u32) { let s = self.changing(p); s.page = Page::None; s.dirty = false }
+    fn is_dirty(&self, p: u32) -> bool { self.pages.get(p).is_some_and(|s| s.dirty) }
+    /// The numbers of the changed pages, in order.
+    fn changed(&mut self) -> Vec<u32> { let mut d = std::mem::take(&mut self.dirty); d.sort_unstable(); d.dedup(); d.retain(|p| self.is_dirty(*p)); self.dirty = d.clone(); d }
     /// Takes the pages of another database in place of its own, as VACUUM does.
     pub fn adopt(&mut self, o: File) {
         let keep = self.head;
-        (self.nodes, self.plain, self.head, self.size, self.room, self.count) = (o.nodes, o.plain, o.head, o.size, o.room, o.count);
+        for p in 1..=self.count { if self.pages.get(p).is_some_and(|s| !matches!(s.page, Page::None)) || p <= o.count { self.drop_page(p) } }
+        (self.head, self.size, self.room, self.count, self.tail) = (o.head, o.size, o.room, o.count, None);
+        for p in 1..=o.count { if let Some(s) = o.pages.get(p) { if !matches!(s.page, Page::None) { self.changing(p).page = s.page.clone() } } }
         // versions, and what the user has set
         for at in [18, 19, 24, 25, 26, 27, 40, 41, 42, 43, 48, 49, 50, 51, 60, 61, 62, 63, 68, 69, 70, 71] { self.head[at] = keep[at] }
         self.freed.clear();
-        self.touched = self.nodes.keys().copied().collect();
         self.epoch += 1;
     }
-    /// Gives up the changes since `begin_write`. A database in memory has nothing to go back to: take a `Snapshot` before changing it.
+    /// Gives up the changes since `begin_write`. A database in memory goes back to its first mark.
     pub fn rollback(&mut self) -> Res<()> {
-        if self.disk.is_none() { self.writing = false; return Ok(()) }
-        self.forget();
+        if !self.writing { return Ok(()) }
+        if self.disk.is_none() { while !self.marks.is_empty() { self.back() } self.writing = false; self.dirty.clear(); return Ok(()) }
+        self.marks.clear();
+        for p in self.changed() { *self.pages.at(p) = Slot::default() }
+        self.dirty.clear();
+        self.freed.clear();
+        self.tail = None;
+        self.writing = false;
+        let head = self.seen.take().unwrap_or([0; 100]);
+        if self.cookie() != be(&head, 40) || self.was == 0 { self.forget() } else { (self.head, self.count, self.seen) = (head, self.was, Some(head)) }
         self.ease()?;
         self.look()
     }
@@ -158,9 +249,10 @@ impl File {
     /// there the file stays closed to them.
     fn ease(&mut self) -> Res<()> { if self.head[19] != 2 { self.lock.down(self.disk.as_ref().expect("a file"), Level::Shared)? } Ok(()) }
     fn forget(&mut self) {
-        self.nodes.clear();
-        self.touched.clear();
-        self.plain.clear();
+        self.pages = Pages::default();
+        self.dirty.clear();
+        self.marks.clear();
+        self.tail = None;
         self.freed.clear();
         self.seen = None;
         self.writing = false;
@@ -300,17 +392,18 @@ impl File {
     /// there for the next connection to put things back.
     pub fn commit(&mut self) -> Res<()> {
         if !self.writing { return Ok(()) }
-        if self.disk.is_none() { self.writing = false; self.touched.clear(); self.freed.clear(); return Ok(()) }
-        if self.touched.is_empty() && self.plain.is_empty() { self.writing = false; return self.ease() }
+        if self.disk.is_none() { self.writing = false; self.dirty.clear(); self.freed.clear(); self.marks.clear(); return Ok(()) }
+        self.marks.clear();
+        if self.changed().is_empty() { self.writing = false; return self.ease() }
         let n = be(&self.head, 24).wrapping_add(1);
         for (at, v) in [(24, n), (28, self.count), (92, n), (96, 3045000)] { put(&mut self.head, at, v) }
-        self.touched.insert(1);
-        self.node(1)?;
+        self.edit(1)?;
         if be(&self.head, 52) > 0 { self.map_pointers()? }
-        let mut out: BTreeMap<u32, Vec<u8>> = std::mem::take(&mut self.plain);
-        for p in &self.touched { let b = self.nodes[p].write(self.size, self.room, (*p == 1).then_some(&self.head))?; out.insert(*p, b); }
+        let all = self.changed();
+        let mut out: BTreeMap<u32, Rc<Vec<u8>>> = BTreeMap::new();
+        for p in &all { match &self.pages.at(*p).page { Page::Tree(n) => { let b = n.write(self.size, (*p == 1).then_some(&self.head))?; out.insert(*p, Rc::new(b)); } Page::Plain(b) => { out.insert(*p, b.clone()); } Page::None => {} } }
         // free pages in the middle keep what they had; one at the end must exist all the same
-        if self.count > self.was && !out.contains_key(&self.count) { out.insert(self.count, vec![0; self.size]); }
+        if self.count > self.was && !out.contains_key(&self.count) { out.insert(self.count, Rc::new(vec![0; self.size])); }
 
         let path = self.beside("-journal");
         let r = self.write_all(&path, &out);
@@ -321,12 +414,13 @@ impl File {
             return r;
         }
         self.seen = Some(self.head);
-        self.touched.clear();
+        for p in &all { self.pages.at(*p).dirty = false }
+        self.dirty.clear();
         self.freed.clear();
         self.writing = false;
         self.ease()
     }
-    fn write_all(&mut self, path: &Path, out: &BTreeMap<u32, Vec<u8>>) -> Res<()> {
+    fn write_all(&mut self, path: &Path, out: &BTreeMap<u32, Rc<Vec<u8>>>) -> Res<()> {
         let old: Vec<u32> = out.keys().copied().filter(|p| *p <= self.was).collect();
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() ^ d.as_secs() as u32);
         let mut j = vec![0u8; 512];
@@ -355,13 +449,14 @@ impl File {
 
     // ---- pages ----
 
-    pub(super) fn raw(&self, p: u32) -> Res<Vec<u8>> {
+    /// The bytes of a page that is not in a tree, or not in one yet.
+    pub(super) fn raw(&self, p: u32) -> Res<Rc<Vec<u8>>> {
         if p == 0 || p > self.count { return corrupt(format!("page {p} is outside the file")) }
-        if let Some(b) = self.plain.get(&p) { return Ok(b.clone()) }
+        match self.pages.get(p) { Some(Slot { page: Page::Plain(b), .. }) => return Ok(b.clone()), Some(Slot { page: Page::Tree(_), dirty: true, .. }) => return corrupt(format!("page {p} is used twice")), _ => {} }
         if self.disk.is_none() || (p > self.was && self.writing) { return corrupt(format!("page {p} was never written")) }
         let mut b = vec![0; self.size];
         read_at(self.disk(), &mut b, (p as u64 - 1) * self.size as u64)?;
-        Ok(b)
+        Ok(Rc::new(b))
     }
     /// A page for the locks or the pointer map, which trees must not use?
     fn special(&self, p: u32) -> bool { p as u64 == LOCK_BYTE / self.size as u64 + 1 || self.map_page(p) == Some(p) }
@@ -377,47 +472,49 @@ impl File {
         let trunk = be(&self.head, 32);
         let free = be(&self.head, 36);
         let p = if trunk > 0 {
-            let mut t = self.raw(trunk)?;
+            let mut t = Rc::unwrap_or_clone(self.raw(trunk)?);
             let n = be(&t, 4) as usize;
             if n > self.room / 4 - 2 || free == 0 { return corrupt("the free list is damaged") }
             put(&mut self.head, 36, free - 1);
-            if n == 0 { put(&mut self.head, 32, be(&t, 0)); trunk } else { put(&mut t, 4, n as u32 - 1); let p = be(&t, 4 + 4 * n); self.plain.insert(trunk, t); p }
+            if n == 0 { put(&mut self.head, 32, be(&t, 0)); trunk } else { put(&mut t, 4, n as u32 - 1); let p = be(&t, 4 + 4 * n); self.set_plain(trunk, t); p }
         } else {
             loop { if self.count >= 0xffff_fffe { return Err(Error::Unsupported("a file with that many pages")) } self.count += 1; if !self.special(self.count) { break self.count } }
         };
-        if p < 2 || p > self.count || self.special(p) || self.touched.contains(&p) { return corrupt("the free list has a page in use") }
-        self.touched.insert(1);
+        if p < 2 || p > self.count || self.special(p) || matches!(self.pages.get(p), Some(Slot { page: Page::Tree(_), dirty: true, .. })) { return corrupt("the free list has a page in use") }
+        self.touch_head();
         self.freed.remove(&p);
-        self.plain.remove(&p);
-        self.nodes.remove(&p);
+        self.drop_page(p);
         Ok(p)
     }
     pub(super) fn free_page(&mut self, p: u32) -> Res<()> {
         if p < 2 || p > self.count || self.special(p) || !self.freed.insert(p) { return corrupt(format!("page {p} is used twice")) }
-        self.nodes.remove(&p);
-        self.touched.remove(&p);
-        self.plain.remove(&p);
+        self.drop_page(p);
         let trunk = be(&self.head, 32);
         let free = be(&self.head, 36);
         put(&mut self.head, 36, free + 1);
-        self.touched.insert(1);
+        self.touch_head();
         if trunk > 0 {
-            let mut t = self.raw(trunk)?;
+            let mut t = Rc::unwrap_or_clone(self.raw(trunk)?);
             let n = be(&t, 4) as usize;
             // old versions of SQLite misread trunks that are quite full
-            if n < self.room / 4 - 8 { put(&mut t, 4, n as u32 + 1); put(&mut t, 8 + 4 * n, p); self.plain.insert(trunk, t); return Ok(()) }
+            if n < self.room / 4 - 8 { put(&mut t, 4, n as u32 + 1); put(&mut t, 8 + 4 * n, p); self.set_plain(trunk, t); return Ok(()) }
         }
         let mut t = vec![0; self.size];
         put(&mut t, 0, trunk);
         put(&mut self.head, 32, p);
-        self.plain.insert(p, t);
+        self.set_plain(p, t);
         Ok(())
     }
+    /// The header changed, which is in page 1.
+    fn touch_head(&mut self) { if !self.is_dirty(1) { let _ = self.edit(1); } }
     /// Notes the parents of pages that changed hands, for auto-vacuum databases.
     fn map_pointers(&mut self) -> Res<()> {
         let mut set: Vec<(u32, u8, u32)> = self.freed.iter().map(|p| (*p, 2, 0)).collect();
-        for p in self.touched.clone() {
-            let (kids, chains) = { let n = &self.nodes[&p]; (n.children(), n.chains()) };
+        let all = self.changed();
+        for p in &all {
+            let p = *p;
+            let Page::Tree(n) = &self.pages.at(p).page else { continue };
+            let (kids, chains) = (n.children(), n.chains());
             set.extend(kids.into_iter().map(|k| (k, 5, p)));
             for first in chains {
                 let (mut q, mut kind, mut from, mut left) = (first, 3, p, self.count);
@@ -425,23 +522,23 @@ impl File {
             }
         }
         let mut top = 1;
-        for e in self.schema()? { if e.root > 1 { if self.touched.contains(&e.root) || e.root > self.was { set.push((e.root, 1, 0)) } top = top.max(e.root) } }
+        for e in self.schema()? { if e.root > 1 { if self.is_dirty(e.root) || e.root > self.was { set.push((e.root, 1, 0)) } top = top.max(e.root) } }
         // SQLite keeps this at the largest root, to know where to put the next one
         put(&mut self.head, 52, top);
         for (p, kind, from) in set {
             let Some(m) = self.map_page(p).filter(|m| *m < p) else { return corrupt("a page has no place in the pointer map") };
-            let mut b = if m > self.was && !self.plain.contains_key(&m) { vec![0; self.size] } else { self.raw(m)? };
+            let mut b = if m > self.was && !self.is_dirty(m) { vec![0; self.size] } else { Rc::unwrap_or_clone(self.raw(m)?) };
             let at = (p - m - 1) as usize * 5;
             if at + 5 > self.room { return corrupt("a page has no place in the pointer map") }
             b[at] = kind;
             put(&mut b, at + 1, from);
-            self.plain.insert(m, b);
+            self.set_plain(m, b);
         }
         Ok(())
     }
     /// The header fields that PRAGMAs show: 40 schema_version, 60 user_version, 68 application_id.
     pub fn field(&self, at: usize) -> u32 { be(&self.head, at) }
-    pub fn set_field(&mut self, at: usize, v: u32) { put(&mut self.head, at, v); self.touched.insert(1); }
+    pub fn set_field(&mut self, at: usize, v: u32) { put(&mut self.head, at, v); self.touch_head(); }
     pub fn page_size(&self) -> usize { self.size }
     /// For a new, empty database.
     pub fn set_page_size(&mut self, n: usize) { if self.count == 0 && n.is_power_of_two() && (512..=65536).contains(&n) { self.fresh = n } }
@@ -449,7 +546,7 @@ impl File {
     pub fn is_wal(&self) -> bool { self.head[19] == 2 }
     /// SQLite's schema cookie: other connections read the schema again when it changes.
     pub fn cookie(&self) -> u32 { be(&self.head, 40) }
-    pub fn schema_changed(&mut self) -> Res<()> { let c = self.cookie().wrapping_add(1); put(&mut self.head, 40, c); self.touched.insert(1); Ok(()) }
+    pub fn schema_changed(&mut self) -> Res<()> { let c = self.cookie().wrapping_add(1); put(&mut self.head, 40, c); self.touch_head(); Ok(()) }
     pub fn old_records(&self) -> bool { (1..4).contains(&be(&self.head, 44)) }
 }
 

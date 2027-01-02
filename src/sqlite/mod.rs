@@ -11,7 +11,7 @@ mod lock;
 mod pager;
 mod record;
 pub use btree::Cursor;
-pub use pager::{File, Snapshot};
+pub use pager::File;
 pub use record::{columns, compare, compare_keys, compare_start, decode, encode, value, Cell, Collation, Part};
 
 pub type Res<T> = Result<T, Error>;

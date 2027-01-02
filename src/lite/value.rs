@@ -53,11 +53,12 @@ pub fn read_number(b: &[u8]) -> (Cell, bool) {
     if !some { return (Int(0), false) }
     if matches!(b.get(i), Some(b'e' | b'E')) { let k = i + 1 + matches!(b.get(i + 1), Some(b'-' | b'+')) as usize; let j = digits(k); if j > k { real = true; i = j } }
     let t = std::str::from_utf8(&b[a..i]).expect("ASCII");
-    let whole = b[i..].iter().all(space);
+    // a NUL ends the text here
+    let whole = b[i..].iter().find(|c| !space(c)).is_none_or(|c| *c == 0);
     (match t.parse::<i64>() { Ok(n) if !real && b.get(i) != Some(&0) => Int(n), _ => Real(t.parse().unwrap_or(0.0)) }, whole)
 }
 /// The integer a float stands for, if it is one that SQLite stores as such.
-pub fn whole(f: f64) -> Option<i64> { let i = f as i64; (i as f64 == f && i > i64::MIN && i < i64::MAX && (i != 0 || !f.is_sign_negative())).then_some(i) }
+pub fn whole(f: f64) -> Option<i64> { let i = f as i64; (i as f64 == f && i < i64::MAX && (i != 0 || !f.is_sign_negative())).then_some(i) }
 /// The integer that a float compares equal to.
 pub fn equal_int(f: f64) -> Option<i64> { (f as i64 as f64 == f && f < 9223372036854775808.0).then_some(f as i64) }
 fn close(i: i64) -> bool { (-2251799813685248..2251799813685248).contains(&i) }
@@ -80,7 +81,7 @@ pub fn apply(c: Cell, a: Aff) -> Cell {
     match (a, &c) {
         (Aff::Text, Int(_) | Real(_)) => to_text(&c),
         (Aff::Numeric | Aff::Integer, Real(f)) => whole(*f).map_or(c, Int),
-        (Aff::Numeric | Aff::Integer | Aff::Real, Text(t)) => match read_number(t) { (n, true) => match n { Real(f) if f == i64::MIN as f64 && a != Aff::Real => Int(i64::MIN), Real(f) if a != Aff::Real => whole(f).map_or(n, Int), Int(i) if a == Aff::Real => Real(i as f64), n => n }, _ => c },
+        (Aff::Numeric | Aff::Integer | Aff::Real, Text(t)) => match read_number(t) { (n, true) => match n { Real(f) if f == i64::MIN as f64 => n, Real(f) if a != Aff::Real => whole(f).map_or(n, Int), Int(i) if a == Aff::Real => Real(i as f64), n => n }, _ => c },
         (Aff::Real, Int(i)) => Real(*i as f64),
         _ => c,
     }

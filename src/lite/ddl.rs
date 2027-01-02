@@ -3,7 +3,7 @@ use super::ast::*;
 use super::plan::*;
 use super::schema::*;
 use super::value::*;
-use super::{fail, parse, Conn, Outcome, Res, Undo};
+use super::{fail, parse, Conn, Outcome, Res};
 use crate::sqlite::{decode, encode, Cell, File};
 use std::rc::Rc;
 
@@ -50,7 +50,6 @@ fn pieces(s: &str) -> (Vec<(usize, usize)>, usize) {
 }
 
 impl Conn {
-    fn save(&mut self, db: usize) { let s = self.dbs[db].file.snapshot(); self.undo.push(Undo::All(db, Box::new(s))) }
     fn free(&self, db: usize, name: &str) -> Res<()> {
         if name.to_lowercase().starts_with("sqlite_") { return fail(format!("object name reserved for internal use: {name}")) }
         if let Some(t) = self.dbs[db].schema.tables.get(&name.to_lowercase()) { return fail(format!("{} {} already exists", if t.view.is_some() { "view" } else { "table" }, t.name)) }
@@ -69,7 +68,6 @@ impl Conn {
                 let db = pick(self, c.temp, &c.db)?;
                 if let Err(e) = self.free(db, &c.name) { if c.quiet && self.dbs[db].schema.tables.contains_key(&c.name.to_lowercase()) { return Ok(Outcome::default()) } return Err(e) }
                 self.writing(db)?;
-                self.save(db);
                 let mut sql = format!("CREATE TABLE {}", rest(&c.name));
                 let query = c.query.take();
                 let mut rows = vec![];
@@ -108,7 +106,6 @@ impl Conn {
                 if self.dbs[db].schema.tables.contains_key(&c.name.to_lowercase()) { return fail(format!("there is already a table named {}", c.name)) }
                 self.free(db, &c.name)?;
                 self.writing(db)?;
-                self.save(db);
                 let sql = format!("CREATE {}INDEX {}", if c.unique { "UNIQUE " } else { "" }, rest(&c.name));
                 let ix = index(&c, &sql, 0, &t)?;
                 self.dbs[db].file.create("index", &c.name, &t.name, Some(&sql))?;
@@ -120,7 +117,6 @@ impl Conn {
                 let db = pick(self, temp, &db)?;
                 if let Err(e) = self.free(db, &name) { if quiet { return Ok(Outcome::default()) } return Err(e) }
                 self.writing(db)?;
-                self.save(db);
                 self.dbs[db].file.create("view", &name, &name, Some(&format!("CREATE VIEW {}", rest(&name))))?;
                 self.reload(db)?;
             }
@@ -131,7 +127,6 @@ impl Conn {
                 match (on.view.is_some(), t.time) { (true, Time::Before | Time::After) => return fail(format!("cannot create {} trigger on view: {}", if t.time == Time::Before { "BEFORE" } else { "AFTER" }, on.name)), (false, Time::Instead) => return fail(format!("cannot create INSTEAD OF trigger on table: {}", on.name)), _ => {} }
                 if on.name.starts_with("sqlite_") { return fail("cannot create trigger on system table") }
                 self.writing(db)?;
-                self.save(db);
                 self.dbs[db].file.create("trigger", &t.name, &on.name, Some(&format!("CREATE TRIGGER {}", rest(&t.name))))?;
                 self.reload(db)?;
             }
@@ -144,7 +139,6 @@ impl Conn {
                         let Some((t, i)) = self.index(d, &name) else { return missing("index") };
                         if i.sql.is_none() { return fail("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped") }
                         self.writing(t.db)?;
-                        self.save(t.db);
                         let f = &mut self.dbs[t.db].file;
                         for e in f.schema()? { if e.kind == "index" && same(&e.name, &name) { f.drop_entry(&e)? } }
                         self.changed(t.db)?;
@@ -152,7 +146,6 @@ impl Conn {
                     "trigger" => {
                         let Some(t) = self.dbs.iter().enumerate().filter(|(i, _)| d.is_none_or(|d| d == *i)).find(|(_, x)| x.schema.tables.values().any(|t| t.triggers.iter().any(|g| same(&g.name, &name)))).map(|x| x.0) else { return missing("trigger") };
                         self.writing(t)?;
-                        self.save(t);
                         let f = &mut self.dbs[t].file;
                         for e in f.schema()? { if e.kind == "trigger" && same(&e.name, &name) { f.drop_entry(&e)? } }
                         self.changed(t)?;
@@ -162,7 +155,6 @@ impl Conn {
                         if t.view.is_some() != (kind == "view") { return fail(format!("use DROP {} to delete {} {}", if t.view.is_some() { "VIEW" } else { "TABLE" }, if t.view.is_some() { "view" } else { "table" }, t.name)) }
                         if low.starts_with("sqlite_") && low != "sqlite_stat1" { return fail(format!("table {} may not be dropped", t.name)) }
                         self.writing(t.db)?;
-                        self.save(t.db);
                         // rows that point to it must be dealt with as if its rows were deleted
                         if self.foreign_keys && t.view.is_none() && self.referenced(&t) { let n = self.dbs[t.db].name.clone(); let triggers = t.triggers.len(); let _ = triggers; self.inner(&format!("DELETE FROM {}.{}", quoted(&n), quoted(&t.name)), t.db, &[])?; self.settle_due()? }
                         let auto = self.dbs[t.db].schema.tables.get("sqlite_sequence").map(|s| s.root);
@@ -173,7 +165,7 @@ impl Conn {
                     }
                 }
             }
-            Stmt::Alter(db, name, a) => { let t = self.table(db.as_deref(), &name)?; if t.name.starts_with("sqlite_") { return fail(format!("table {} may not be altered", t.name)) } self.writing(t.db)?; self.save(t.db); self.alter(&t, a)? }
+            Stmt::Alter(db, name, a) => { let t = self.table(db.as_deref(), &name)?; if t.name.starts_with("sqlite_") { return fail(format!("table {} may not be altered", t.name)) } self.writing(t.db)?; self.alter(&t, a)? }
             Stmt::Attach(f, n) => {
                 let word = |c: &mut Conn, e: &Expr| -> Res<String> { if let Ex::Id(v, _) = &e.k { return Ok(v.join(".")) } let s = Stmt::Select(Rc::new(Select { first: Core::Values(vec![vec![e.clone()]]), ..Select::default() })); let p = c.compile(&s, "", None, 0, false, None)?; let mut o = String::new(); c.start(&p, vec![], Rc::from([]), &mut |_, r| { o = string(&r[0]); Ok(true) })?; Ok(o) };
                 let (f, n) = (word(self, &f)?, word(self, &n)?);
@@ -208,7 +200,7 @@ impl Conn {
             Stmt::Reindex(n) => {
                 let all: Vec<(usize, String)> = self.dbs.iter().enumerate().flat_map(|(i, d)| d.schema.tables.values().flat_map(move |t| t.indexes.iter().filter(move |_| true).map(move |x| (i, t.name.clone(), x.name.clone())))).filter(|(_, t, x)| n.as_ref().is_none_or(|n| same(n, t) || same(n, x) || collation(n).is_ok())).map(|x| (x.0, x.2)).collect();
                 if let Some(n) = &n { if all.is_empty() && self.table(None, n).is_err() && collation(n).is_err() { return fail("unable to identify the object to be reindexed") } }
-                for (d, x) in all { self.writing(d)?; self.save(d); let root = self.index(Some(d), &x).expect("listed").1.root; self.dbs[d].file.clear(root)?; self.fill(d, &x)? }
+                for (d, x) in all { self.writing(d)?; let root = self.index(Some(d), &x).expect("listed").1.root; self.dbs[d].file.clear(root)?; self.fill(d, &x)? }
             }
             _ => return fail("not supported yet"),
         }

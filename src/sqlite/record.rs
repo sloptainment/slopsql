@@ -26,15 +26,20 @@ pub fn varint(b: &[u8]) -> Res<(u64, usize)> {
     }
     unreachable!()
 }
-pub fn put_varint(v: u64, out: &mut Vec<u8>) {
+/// Writes a number to the start of `out`, and returns how many bytes it took.
+#[inline]
+pub fn put_varint(v: u64, out: &mut [u8]) -> usize {
+    if v < 128 { out[0] = v as u8; return 1 }
     if v >> 56 != 0 {
-        for i in 0..8 { out.push((v >> (57 - 7 * i) & 127) as u8 | 128) }
-        out.push(v as u8);
-        return;
+        for (i, o) in out[..8].iter_mut().enumerate() { *o = (v >> (57 - 7 * i) & 127) as u8 | 128 }
+        out[8] = v as u8;
+        return 9;
     }
-    let n = (64 - v.leading_zeros()).div_ceil(7).max(1);
-    for i in (0..n).rev() { out.push((v >> (7 * i) & 127) as u8 | if i > 0 { 128 } else { 0 }) }
+    let n = (64 - v.leading_zeros()).div_ceil(7) as usize;
+    for (i, o) in out[..n].iter_mut().enumerate() { let k = n - 1 - i; *o = (v >> (7 * k) & 127) as u8 | if k > 0 { 128 } else { 0 } }
+    n
 }
+fn varint_len(v: u64) -> usize { if v < 128 { 1 } else if v >> 56 != 0 { 9 } else { (64 - v.leading_zeros()).div_ceil(7) as usize } }
 
 /// Reads all columns of a record.
 pub fn decode(b: &[u8]) -> Res<Vec<Cell>> {
@@ -61,12 +66,16 @@ pub fn decode(b: &[u8]) -> Res<Vec<Cell>> {
     }
     Ok(out)
 }
+#[inline]
+fn int(d: &[u8]) -> i64 {
+    match *d { [a] => a as i8 as i64, [a, b] => i16::from_be_bytes([a, b]) as i64, [a, b, c] => (i32::from_be_bytes([a, b, c, 0]) >> 8) as i64, [a, b, c, d] => i32::from_be_bytes([a, b, c, d]) as i64, _ => d.iter().skip(1).fold(d[0] as i8 as i64, |v, c| v << 8 | *c as i64) }
+}
 /// Reads one value.
 #[inline]
 pub fn value(t: u64, d: &[u8]) -> Cell {
     match t {
         0 | 10 | 11 => Null,
-        1..=6 => Int(d.iter().skip(1).fold(d[0] as i8 as i64, |v, c| v << 8 | *c as i64)),
+        1..=6 => Int(int(d)),
         7 => { let f = f64::from_be_bytes(d.try_into().expect("8 bytes")); if f.is_nan() { Null } else { Real(f) } }
         8 | 9 => Int(t as i64 - 8),
         t if t % 2 == 0 => Blob(d.into()),
@@ -98,7 +107,7 @@ pub fn compare_start(b: &[u8], key: &[Cell], parts: &[Part]) -> Res<Ordering> {
     columns(b, |i, t, d| {
         let p = parts.get(i).copied().unwrap_or_default();
         o = match (t, &key[i]) {
-            (1..=6 | 8 | 9, Int(y)) => { let Int(x) = value(t, d) else { unreachable!() }; x.cmp(y) }
+            (1..=6 | 8 | 9, Int(y)) => { if t > 7 { (t as i64 - 8).cmp(y) } else { int(d).cmp(y) } }
             (13.., Text(y)) if t % 2 == 1 && p.collation == Collation::Binary => d.cmp(y),
             (_, k) => compare(&value(t, d), k, p.collation),
         };
@@ -110,31 +119,71 @@ pub fn compare_start(b: &[u8], key: &[Cell], parts: &[Part]) -> Res<Ordering> {
 }
 fn size(t: u64) -> u64 { match t { 0 | 8..=11 => 0, 1..=4 => t, 5 => 6, 6 | 7 => 8, t => (t - 12) / 2 } }
 
-/// Writes a record. `old` is for schema formats below 4, which have no 0 and 1 without a body.
-pub fn encode(v: &[Cell], old: bool) -> Vec<u8> {
-    let (mut head, mut body) = (vec![], vec![]);
-    for c in v {
-        let t = match c {
-            Null => 0,
-            Int(i @ 0..=1) if !old => 8 + *i as u64,
-            Int(i) => {
-                let (t, n) = [(1, 1), (2, 2), (3, 3), (4, 4), (5, 6)].into_iter().find(|(_, n)| { let s = 64 - 8 * n; i << s >> s == *i }).unwrap_or((6, 8));
-                body.extend(&i.to_be_bytes()[8 - n as usize..]);
-                t
-            }
-            Real(f) => { body.extend(f.to_be_bytes()); 7 }
-            Text(s) => { body.extend_from_slice(s); 13 + 2 * s.len() as u64 }
-            Blob(b) => { body.extend_from_slice(b); 12 + 2 * b.len() as u64 }
-        };
-        put_varint(t, &mut head);
+/// The type of a value in a record, and how many bytes it takes there.
+#[inline]
+fn kind(c: &Cell, old: bool) -> (u64, usize) {
+    match c {
+        Null => (0, 0),
+        Int(i) => match *i {
+            0 | 1 if !old => (8 + *i as u64, 0),
+            -0x80..=0x7f => (1, 1), -0x8000..=0x7fff => (2, 2), -0x80_0000..=0x7f_ffff => (3, 3), -0x8000_0000..=0x7fff_ffff => (4, 4),
+            -0x8000_0000_0000..=0x7fff_ffff_ffff => (5, 6), _ => (6, 8),
+        },
+        Real(_) => (7, 8),
+        Text(s) => (13 + 2 * s.len() as u64, s.len()),
+        Blob(b) => (12 + 2 * b.len() as u64, b.len()),
     }
+}
+/// Writes a record. `old` is for schema formats below 4, which have no 0 and 1 without a body.
+pub fn encode(v: &[Cell], old: bool) -> Vec<u8> { let mut o = vec![]; encode_into(v, old, &mut o); o }
+/// The same, after what is in `out`.
+pub fn encode_into(v: &[Cell], old: bool, out: &mut Vec<u8>) {
+    let (mut head, mut body) = (0, 0);
+    for c in v { let (t, n) = kind(c, old); head += varint_len(t); body += n }
     // the header's length counts itself
-    let mut out = vec![];
-    let n = (1..10).find(|n| { let mut w = vec![]; put_varint((head.len() + n) as u64, &mut w); w.len() == *n }).expect("some length fits");
-    put_varint((head.len() + n) as u64, &mut out);
-    out.extend(head);
-    out.extend(body);
-    out
+    let head = (1..10).map(|n| head + n).find(|h| varint_len(*h as u64) == *h - head).expect("some length fits");
+    let at = out.len();
+    out.resize(at + head, 0);
+    out.reserve(body);
+    let mut i = at + put_varint(head as u64, &mut out[at..]);
+    for c in v {
+        let (t, n) = kind(c, old);
+        i += put_varint(t, &mut out[i..]);
+        match c { Null => {} Int(x) => out.extend_from_slice(&x.to_be_bytes()[8 - n..]), Real(f) => out.extend_from_slice(&f.to_be_bytes()), Text(s) | Blob(s) => out.extend_from_slice(s) }
+    }
+}
+
+/// A number that sorts like the value: if it is smaller than another's, so is the value. Equal
+/// numbers say nothing.
+#[inline]
+pub fn hint(c: &Cell, p: Part) -> u64 {
+    let n = match c { Null => 0, Int(i) => number(*i as f64), Real(f) => number(*f), Text(t) => word(t, 2, p.collation), Blob(b) => word(b, 3, Collation::Binary) };
+    if p.desc { !n } else { n }
+}
+#[inline]
+fn number(f: f64) -> u64 { let b = (f + 0.0).to_bits(); (if b >> 63 == 1 { !b } else { b | 1 << 63 }) >> 2 | 1 << 62 }
+fn word(t: &[u8], class: u64, c: Collation) -> u64 {
+    // a space may be one of those at the end, which do not count; so nothing from the first on does here
+    let t = if c == Collation::Rtrim { &t[..t.iter().take(8).position(|c| *c <= b' ').unwrap_or(t.len())] } else { t };
+    let mut w = [0; 8];
+    let n = t.len().min(8);
+    w[..n].copy_from_slice(&t[..n]);
+    if c == Collation::NoCase { w.make_ascii_lowercase() }
+    u64::from_be_bytes(w) >> 2 | class << 62
+}
+/// The same for the first column of a record. `cut`: the record goes on elsewhere.
+pub fn first_hint(b: &[u8], cut: bool, p: Part) -> Res<u64> {
+    let (head, k) = varint(b)?;
+    if head as usize <= k { return Ok(hint(&Null, p)) }
+    let (t, _) = varint(&b[k.min(b.len())..])?;
+    let n = size(t) as usize;
+    let Some(d) = b.get(head as usize..) else { return corrupt("a record's header is longer than the record") };
+    if n > d.len() && !(cut && t >= 12) { return corrupt("a value runs past its record") }
+    let d = &d[..n.min(d.len())];
+    Ok(match t {
+        t if t >= 12 => { let n = if t % 2 == 0 { word(d, 3, Collation::Binary) } else { word(d, 2, p.collation) }; if p.desc { !n } else { n } }
+        t => hint(&value(t, d), p),
+    })
 }
 
 /// Compares an integer with a float exactly.
@@ -177,9 +226,9 @@ mod tests {
     fn varints_and_records_come_back() {
         for s in 0..64 {
             for v in [1u64 << s, (1u64 << s) - 1, !0 >> s, !0 << s] {
-                let mut b = vec![];
-                put_varint(v, &mut b);
-                assert_eq!(varint(&b).unwrap(), (v, b.len()), "{v}");
+                let mut b = [0; 9];
+                let n = put_varint(v, &mut b);
+                assert_eq!((varint(&b).unwrap(), varint_len(v)), ((v, n), n), "{v}");
                 let c = vec![Int(v as i64), Null, Text(vec![b'x'; s].into()), Blob(vec![7; 2 * s].into()), Real(v as f64), Int(-(v as i64 >> 1))];
                 for old in [false, true] { assert_eq!(decode(&encode(&c, old)).unwrap(), c) }
             }
@@ -187,6 +236,19 @@ mod tests {
         let wide = vec![Int(5); 300];
         assert_eq!(decode(&encode(&wide, false)).unwrap(), wide);
         assert!(varint(&[255; 4]).is_err() && decode(&[9, 1]).is_err() && decode(&[2, 13 + 20]).is_err() && decode(&[]).is_err());
+    }
+    #[test]
+    fn hints_sort_like_values() {
+        let t = |s: &str| Text(s.as_bytes().into());
+        let mut v = vec![Null, t(""), t("a"), t("A"), t("a  "), t("a b"), t("abcdefgh"), t("abcdefghi"), t("ABCDEFGH z"), t("é"), Blob(vec![].into()), Blob(vec![0].into()), Blob(vec![255; 9].into()), Real(-0.0), Real(f64::INFINITY), Real(f64::NEG_INFINITY)];
+        for s in 0..64 { for d in [-1i64, 0, 1] { let i = (1i64 << s).wrapping_add(d); v.extend([Int(i), Int(i.wrapping_neg()), Real(i as f64), Real(i as f64 * 1.5), Real(1.0 / (i as f64 + 0.5))]) } }
+        for collation in [Collation::Binary, Collation::NoCase, Collation::Rtrim] { for desc in [false, true] {
+            let p = Part { collation, desc };
+            for a in &v {
+                assert_eq!(first_hint(&encode(&[a.clone(), Int(7)], false), false, p).unwrap(), hint(a, p), "{a:?}");
+                for b in &v { let (x, y) = (hint(a, p), hint(b, p)); let o = compare_keys(std::slice::from_ref(a), std::slice::from_ref(b), &[p]); assert!(x == y || x.cmp(&y) == o, "{a:?} {b:?} {p:?}") }
+            }
+        } }
     }
     #[test]
     fn numbers_compare_exactly() {

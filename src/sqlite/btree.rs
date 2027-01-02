@@ -1,23 +1,21 @@
 //! SQLite's b-trees. Tables keep their rows in the leaves, by row id. Indexes keep keys, each
 //! ending in a row id, in all nodes.
 //!
-//! Nodes are kept apart as cells while they are in use, and laid out as pages again on commit.
+//! A node in use has its cells in one buffer, in the order they came, and a list of where they
+//! are; it is laid out as a page again on commit. Beside them is a number for each cell that
+//! sorts like its key, so that most searches look at no cell at all.
 use super::pager::{be, put, File};
-use super::record::{compare_start, put_varint, varint, Cell, Part};
+use super::record::{compare_start, encode_into, first_hint, hint, put_varint, varint, Cell, Part};
 use super::{corrupt, Error, Res};
-use std::cmp::Ordering;
+use std::cell::{Cell as Flag, OnceCell};
 use std::rc::Rc;
 
-/// A cell without its left child, which stands beside it.
 #[derive(Clone)]
-pub(super) struct Item { left: u32, key: i64, raw: Bytes }
-/// Some bytes of a buffer that others may share, usually the page they came from.
-#[derive(Clone)]
-pub(super) struct Bytes { buf: Rc<[u8]>, at: u32, len: u32 }
-impl std::ops::Deref for Bytes { type Target = [u8]; #[inline] fn deref(&self) -> &[u8] { &self.buf[self.at as usize..(self.at + self.len) as usize] } }
-impl From<Vec<u8>> for Bytes { fn from(v: Vec<u8>) -> Bytes { Bytes { at: 0, len: v.len() as u32, buf: v.into() } } }
-#[derive(Clone)]
-pub(super) struct Node { table: bool, leaf: bool, items: Vec<Item>, /** the last child */ right: u32 }
+pub struct Node { table: bool, leaf: bool, /** the last child */ right: u32, room: u32, /** the cells, and what is left of old ones */ data: Vec<u8>, at: Vec<u32>, /** what the cells take on a page; `UNKNOWN` until it matters */ live: u32, keys: OnceCell<Vec<u64>>, /** searches so far, up to the one that makes `keys` */ asked: Flag<u8> }
+const UNKNOWN: u32 = u32::MAX;
+/// Where the parts of a cell are. `key` is the row id, `start` is past the left child.
+struct Raw { key: i64, start: usize, body: usize, len: usize, end: usize }
+impl Raw { fn spills(&self) -> bool { self.len > self.end - self.body } }
 
 /// How much of a payload of `n` bytes stays in the cell.
 fn local(n: u64, room: usize, table: bool) -> usize {
@@ -28,56 +26,60 @@ fn local(n: u64, room: usize, table: bool) -> usize {
     let k = min + (n - min) % (u - 4);
     if k <= max { k } else { min }
 }
+#[inline]
+fn order(rowid: i64) -> u64 { rowid as u64 ^ 1 << 63 }
 
 impl Node {
-    pub fn empty(table: bool, leaf: bool) -> Node { Node { table, leaf, items: vec![], right: 0 } }
-    fn read(buf: Rc<[u8]>, page: u32, room: usize) -> Res<Node> {
-        let b = &buf[..];
+    pub fn empty(table: bool, leaf: bool, room: usize) -> Node { Node { table, leaf, right: 0, room: room as u32, data: Vec::new(), at: Vec::new(), live: 0, keys: if table { OnceCell::from(Vec::new()) } else { OnceCell::new() }, asked: Flag::new(0) } }
+    pub fn read(data: Vec<u8>, page: u32, room: usize) -> Res<Node> {
+        let b = &data[..];
         let at = if page == 1 { 100 } else { 0 };
         let (table, leaf) = match b[at] { 2 => (false, false), 5 => (true, false), 10 => (false, true), 13 => (true, true), _ => return corrupt(format!("page {page} is not part of a b-tree")) };
-        let b = &b[..room];
         let n = u16::from_be_bytes([b[at + 3], b[at + 4]]) as usize;
         let head = at + if leaf { 8 } else { 12 };
         if head + 2 * n > room { return corrupt(format!("page {page} has too many cells")) }
-        let mut items = Vec::with_capacity(n);
-        for i in 0..n {
-            let p = u16::from_be_bytes([b[head + 2 * i], b[head + 2 * i + 1]]) as usize;
-            if p < head + 2 * n || p + 4 > room { return corrupt(format!("page {page} has a cell outside its space")) }
-            let (left, start) = if leaf { (0, p) } else { (be(b, p), p + 4) };
-            let mut q = start;
-            let (mut key, mut end) = (0, 0);
-            if !table || leaf {
-                let (len, k) = varint(&b[q..])?;
-                q += k;
-                if table { let (r, k) = varint(&b[q..])?; key = r as i64; q += k }
-                if len > 0x7fff_ffff { return corrupt("a payload is too long") }
-                let l = local(len, room, table);
-                end = q + l + if (l as u64) < len { 4 } else { 0 };
-            } else { let (r, k) = varint(&b[q..])?; key = r as i64; end = end.max(q + k) }
-            if end > room || end < start { return corrupt(format!("page {page} has a cell that runs past its end")) }
-            items.push(Item { left, key, raw: Bytes { buf: buf.clone(), at: start as u32, len: (end - start) as u32 } });
-        }
-        Ok(Node { table, leaf, items, right: if leaf { 0 } else { be(b, at + 8) } })
+        let list: Vec<u32> = b[head..head + 2 * n].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]]) as u32).collect();
+        if list.iter().any(|p| (*p as usize) < head + 2 * n || *p as usize + 4 > room) { return corrupt(format!("page {page} has a cell outside its space")) }
+        let right = if leaf { 0 } else { be(b, at + 8) };
+        let mut data = data;
+        data.truncate(room);
+        Ok(Node { table, leaf, right, room: room as u32, data, at: list, live: UNKNOWN, keys: OnceCell::new(), asked: Flag::new(0) })
     }
-    fn weigh(&self, i: &Item) -> usize { (i.raw.len() + if self.leaf { 0 } else { 4 }).max(4) + 2 }
-    fn used(&self) -> usize { self.items.iter().map(|i| self.weigh(i)).sum() }
+    pub fn len(&self) -> usize { self.at.len() }
+    #[inline]
+    fn raw(&self, i: usize) -> Res<Raw> {
+        let start = self.at[i] as usize + if self.leaf { 0 } else { 4 };
+        let d = &self.data[..];
+        let mut q = start;
+        if self.table && !self.leaf { let (r, k) = varint(&d[q..])?; return Ok(Raw { key: r as i64, start, body: q + k, len: 0, end: q + k }) }
+        let (len, k) = match d.get(q) { Some(c) if *c < 128 => (*c as u64, 1), _ => varint(&d[q.min(d.len())..])? };
+        q += k;
+        let mut key = 0;
+        if self.table { let (r, k) = varint(&d[q..])?; key = r as i64; q += k }
+        if len > 0x7fff_ffff { return corrupt("a payload is too long") }
+        let mut end = q + len as usize;
+        if end - q > self.room as usize / 6 { let l = local(len, self.room as usize, self.table); end = q + l + if (l as u64) < len { 4 } else { 0 } }
+        if end > d.len() { return corrupt("a cell runs past its page") }
+        Ok(Raw { key, start, body: q, len: len as usize, end })
+    }
+    fn weigh(&self, r: &Raw) -> u32 { ((r.end - r.start).max(if self.leaf { 4 } else { 0 }) + if self.leaf { 2 } else { 6 }) as u32 }
+    fn measure(&self) -> Res<u32> { if self.live != UNKNOWN { return Ok(self.live) } let mut n = 0; for i in 0..self.len() { n += self.weigh(&self.raw(i)?) } Ok(n) }
     /// Space for cells and their pointers.
-    fn space(&self, page: u32, room: usize) -> usize { room - if self.leaf { 8 } else { 12 } - if page == 1 { 100 } else { 0 } }
+    fn space(&self, page: u32) -> u32 { self.room - if self.leaf { 8 } else { 12 } - if page == 1 { 100 } else { 0 } }
     /// Lays the page out. `head` is the file's header, for page 1.
-    pub fn write(&self, size: usize, room: usize, head: Option<&[u8; 100]>) -> Res<Vec<u8>> {
+    pub fn write(&self, size: usize, head: Option<&[u8; 100]>) -> Res<Vec<u8>> {
         let mut b = vec![0; size];
         let at = if let Some(h) = head { b[..100].copy_from_slice(h); 100 } else { 0 };
         b[at] = match (self.table, self.leaf) { (false, false) => 2, (true, false) => 5, (false, true) => 10, (true, true) => 13 };
-        b[at + 3..at + 5].copy_from_slice(&(self.items.len() as u16).to_be_bytes());
+        b[at + 3..at + 5].copy_from_slice(&(self.len() as u16).to_be_bytes());
         let mut slot = at + 8;
         if !self.leaf { put(&mut b, slot, self.right); slot += 4 }
-        let mut end = room;
-        if self.used() > room - slot { return corrupt("a page overflowed while it was written") }
-        for i in &self.items {
-            end -= self.weigh(i) - 2;
-            let mut p = end;
-            if !self.leaf { put(&mut b, p, i.left); p += 4 }
-            b[p..p + i.raw.len()].copy_from_slice(&i.raw);
+        let mut end = self.room as usize;
+        if self.measure()? > self.space(if at > 0 { 1 } else { 2 }) { return corrupt("a page overflowed while it was written") }
+        for i in 0..self.len() {
+            let (p, r) = (self.at[i] as usize, self.raw(i)?);
+            end -= (r.end - p).max(4);
+            b[end..end + r.end - p].copy_from_slice(&self.data[p..r.end]);
             b[slot..slot + 2].copy_from_slice(&(end as u16).to_be_bytes());
             slot += 2;
         }
@@ -85,76 +87,108 @@ impl Node {
         b[at + 5..at + 7].copy_from_slice(&(end as u16).to_be_bytes());
         Ok(b)
     }
-    fn child(&self, i: usize) -> u32 { self.items.get(i).map_or(self.right, |x| x.left) }
-    fn set_child(&mut self, i: usize, p: u32) { match self.items.get_mut(i) { Some(x) => x.left = p, None => self.right = p } }
-    pub fn children(&self) -> Vec<u32> { if self.leaf { vec![] } else { (0..=self.items.len()).map(|i| self.child(i)).collect() } }
-    /// The payload's length, where it starts, and the first overflow page or 0.
-    fn payload(&self, i: &Item) -> Res<(usize, usize, u32)> {
-        let (n, mut q) = varint(&i.raw)?;
-        if self.table { q += varint(&i.raw[q..])?.1 }
-        // `read` and `cell` have made sure that `raw` is long enough
-        let over = n as usize > i.raw.len() - q;
-        Ok((n as usize, q, if over { be(&i.raw, i.raw.len() - 4) } else { 0 }))
+    fn left(&self, i: usize) -> u32 { be(&self.data, self.at[i] as usize) }
+    fn child(&self, i: usize) -> u32 { if i < self.at.len() { self.left(i) } else { self.right } }
+    fn set_child(&mut self, i: usize, p: u32) { if i < self.at.len() { let at = self.at[i] as usize; put(&mut self.data, at, p) } else { self.right = p } }
+    pub fn children(&self) -> Vec<u32> { if self.leaf { vec![] } else { (0..=self.len()).map(|i| self.child(i)).collect() } }
+    /// The first pages of the payloads that go on elsewhere.
+    pub fn chains(&self) -> Vec<u32> { if self.table && !self.leaf { return vec![] } (0..self.len()).filter_map(|i| self.chain(i).ok()).filter(|p| *p > 0).collect() }
+    fn chain(&self, i: usize) -> Res<u32> { let r = self.raw(i)?; Ok(if r.spills() && !(self.table && !self.leaf) { be(&self.data, r.end - 4) } else { 0 }) }
+    /// The row ids, or a number for each key that sorts like it: smaller ones are for smaller keys,
+    /// while equal ones say nothing.
+    fn keys(&self, part: Part) -> Res<&[u64]> {
+        if let Some(k) = self.keys.get() { return Ok(k) }
+        let mut v = Vec::with_capacity(self.len() + 8);
+        for i in 0..self.len() { let r = self.raw(i)?; v.push(if self.table { order(r.key) } else { first_hint(&self.data[r.body..r.end - if r.spills() { 4 } else { 0 }], r.spills(), part)? }) }
+        Ok(self.keys.get_or_init(|| v))
     }
-    pub fn chains(&self) -> Vec<u32> { if self.table && !self.leaf { vec![] } else { self.items.iter().filter_map(|i| self.payload(i).ok()).map(|p| p.2).filter(|p| *p > 0).collect() } }
+    /// The place of the first row with this id or a higher one.
+    #[inline]
+    fn row(&self, id: i64) -> Res<(usize, bool)> {
+        if self.keys.get().is_none() && self.asked.replace(1) == 0 {
+            let (mut a, mut b) = (0, self.len());
+            while a < b { let m = (a + b) / 2; if self.raw(m)?.key < id { a = m + 1 } else { b = m } }
+            return Ok((a, a < self.len() && self.raw(a)?.key == id));
+        }
+        let (k, id) = (self.keys(Part::default())?, order(id));
+        // mostly there is no gap between them
+        let i = match (k.first(), k.last()) { (Some(a), Some(b)) if *a <= id && id <= *b && b - a == k.len() as u64 - 1 => (id - a) as usize, (_, Some(b)) if *b < id => k.len(), _ => k.partition_point(|x| *x < id) };
+        Ok((i, k.get(i) == Some(&id)))
+    }
+    fn tidy(&mut self) {
+        let waste = self.data.len() + 2 * self.at.len() - (self.live as usize).min(self.data.len());
+        if waste < self.room as usize { return }
+        let mut d = Vec::with_capacity(self.room as usize * 2);
+        for i in 0..self.at.len() { if let Ok(r) = self.raw(i) { let p = self.at[i] as usize; self.at[i] = d.len() as u32; d.extend_from_slice(&self.data[p..r.end]) } }
+        self.data = d;
+    }
+    /// Puts a cell in place `i`, its bytes in pieces.
+    #[inline]
+    fn add(&mut self, i: usize, left: u32, key: u64, a: &[u8], b: &[u8]) {
+        let n = a.len() + b.len() + if self.leaf { 0 } else { 4 };
+        if self.data.len() + n > self.data.capacity() { self.tidy(); if self.data.capacity() == 0 { self.data.reserve(self.room as usize + 64) } }
+        let p = self.data.len() as u32;
+        if !self.leaf { self.data.extend_from_slice(&left.to_be_bytes()) }
+        self.data.extend_from_slice(a);
+        self.data.extend_from_slice(b);
+        if i == self.at.len() { self.at.push(p) } else { self.at.insert(i, p) }
+        if let Some(k) = self.keys.get_mut() { if i == k.len() { k.push(key) } else { k.insert(i, key) } }
+        self.live += n.max(4) as u32 + 2;
+    }
+    fn remove(&mut self, i: usize) -> Res<()> {
+        let w = self.weigh(&self.raw(i)?);
+        self.at.remove(i);
+        if let Some(k) = self.keys.get_mut() { k.remove(i); }
+        self.live -= w;
+        Ok(())
+    }
+    /// A cell of another node goes to the end of this one.
+    fn take(&mut self, n: &Node, i: usize, left: u32) -> Res<()> {
+        let r = n.raw(i)?;
+        let k = n.keys.get().map(|k| k[i]);
+        if k.is_none() && self.keys.get().is_some() && !n.table { self.keys.take(); }
+        self.add(self.len(), left, k.unwrap_or(if n.table { order(r.key) } else { 0 }), &n.data[r.start..r.end], &[]);
+        Ok(())
+    }
 }
 
 impl File {
-    /// Brings a b-tree page in.
-    pub(super) fn node(&mut self, p: u32) -> Res<&Rc<Node>> {
-        if !self.nodes.contains_key(&p) { let n = Node::read(self.raw(p)?.into(), p, self.room)?; self.nodes.insert(p, Rc::new(n)); }
-        Ok(&self.nodes[&p])
-    }
-    /// The same, to change it.
-    fn edit(&mut self, p: u32) -> Res<&mut Node> {
-        if !self.in_write() { return Err(Error::Unsupported("writing outside a write transaction")) }
-        self.node(p)?;
-        self.touched.insert(p);
-        Ok(Rc::make_mut(self.nodes.get_mut(&p).expect("just read")))
-    }
-    /// The whole payload of a cell.
-    fn whole(&mut self, p: u32, i: usize) -> Res<Vec<u8>> { let n = self.node(p)?.clone(); self.payload_of(&n, i) }
-    fn payload_of(&self, n: &Node, i: usize) -> Res<Vec<u8>> {
-        let room = self.room;
-        let (len, q, mut next) = n.payload(&n.items[i])?;
-        let raw = &n.items[i].raw;
-        if next == 0 { return Ok(raw[q..].to_vec()) }
-        let mut out = raw[q..raw.len() - 4].to_vec();
-        while out.len() < len {
-            if next == 0 { return corrupt("an overflow chain is too short") }
-            let b = self.raw(next)?;
-            let k = (len - out.len()).min(room - 4);
-            out.extend(&b[4..4 + k]);
-            next = be(&b, 0);
-        }
-        Ok(out)
-    }
-    fn cell(&mut self, table: bool, key: i64, data: &[u8]) -> Res<Item> {
+    /// A key's cell after its length: what fits of the payload, and the page where it goes on.
+    fn spill(&mut self, table: bool, data: &[u8]) -> Res<(usize, [u8; 4])> {
         if data.len() > 1_000_000_000 { return Err(Error::Unsupported("a row of more than 1 GB")) }
-        let mut raw = vec![];
-        put_varint(data.len() as u64, &mut raw);
-        if table { put_varint(key as u64, &mut raw) }
         let l = local(data.len() as u64, self.room, table);
-        raw.extend_from_slice(&data[..l]);
-        if l < data.len() {
-            let parts: Vec<&[u8]> = data[l..].chunks(self.room - 4).collect();
-            let pages = parts.iter().map(|_| self.take_page()).collect::<Res<Vec<u32>>>()?;
-            for (i, d) in parts.iter().enumerate() {
-                let mut b = vec![0; self.size];
-                put(&mut b, 0, pages.get(i + 1).copied().unwrap_or(0));
-                b[4..4 + d.len()].copy_from_slice(d);
-                self.plain.insert(pages[i], b);
-            }
-            raw.extend(pages[0].to_be_bytes());
+        let parts: Vec<&[u8]> = data[l..].chunks(self.room - 4).collect();
+        let pages = parts.iter().map(|_| self.take_page()).collect::<Res<Vec<u32>>>()?;
+        for (i, d) in parts.iter().enumerate() {
+            let mut b = vec![0; self.size];
+            put(&mut b, 0, pages.get(i + 1).copied().unwrap_or(0));
+            b[4..4 + d.len()].copy_from_slice(d);
+            self.set_plain(pages[i], b);
         }
-        Ok(Item { left: 0, key, raw: raw.into() })
+        Ok((l, pages[0].to_be_bytes()))
     }
     fn free_chain(&mut self, first: u32) -> Res<()> {
         let mut p = first;
         while p > 0 { let next = be(&self.raw(p)?, 0); self.free_page(p)?; p = next }
         Ok(())
     }
-    fn free_item(&mut self, p: u32, i: usize) -> Res<()> { let n = self.node(p)?; let c = n.payload(&n.items[i])?.2; self.free_chain(c) }
+    fn payload_of(&self, n: &Node, i: usize) -> Res<Vec<u8>> {
+        let r = n.raw(i)?;
+        if !r.spills() { return Ok(n.data[r.body..r.end].to_vec()) }
+        let mut out = n.data[r.body..r.end - 4].to_vec();
+        let mut next = be(&n.data, r.end - 4);
+        while out.len() < r.len {
+            if next == 0 { return corrupt("an overflow chain is too short") }
+            let b = self.raw(next)?;
+            let k = (r.len - out.len()).min(self.room - 4);
+            out.extend_from_slice(&b[4..4 + k]);
+            next = be(&b, 0);
+        }
+        Ok(out)
+    }
+    /// Shows the record or key of a cell to `f`.
+    #[inline]
+    fn show<T>(&self, n: &Node, i: usize, f: impl FnOnce(&[u8]) -> Res<T>) -> Res<T> { let r = n.raw(i)?; if r.spills() { f(&self.payload_of(n, i)?) } else { f(&n.data[r.body..r.end]) } }
 
     // ---- reading ----
 
@@ -164,76 +198,90 @@ impl File {
     pub fn scan_index(&mut self, root: u32, f: &mut dyn FnMut(&[u8]) -> Res<bool>) -> Res<()> { self.visit(root, false, &mut |_, r| f(r)) }
     fn visit(&mut self, root: u32, table: bool, f: &mut dyn FnMut(i64, &[u8]) -> Res<bool>) -> Res<()> {
         if self.count == 0 { return Ok(()) }
-        let mut stack = vec![(root, 0)];
+        let mut stack: Vec<(Rc<Node>, usize)> = vec![(self.node(root)?.clone(), 0)];
         let (mut seen, mut last) = (0u64, None);
-        while let Some((p, i)) = stack.pop() {
-            let most = self.count as u64;
-            let n = self.node(p)?;
-            if n.table != table { return corrupt(format!("page {p} belongs to the other kind of tree")) }
-            let (len, leaf) = (n.items.len(), n.leaf);
-            if i == 0 { seen += 1; if seen > most { return corrupt("a tree contains itself") } }
-            if leaf {
-                for i in 0..len {
-                    let key = self.node(p)?.items[i].key;
-                    if table && last.replace(key).is_some_and(|l| l >= key) { return corrupt(format!("row ids out of order on page {p}")) }
-                    let d = self.whole(p, i)?;
-                    if !f(key, &d)? { return Ok(()) }
+        while let Some((n, i)) = stack.pop() {
+            if n.table != table { return corrupt("a page belongs to the other kind of tree") }
+            if i == 0 { seen += 1; if seen > self.count as u64 { return corrupt("a tree contains itself") } }
+            if n.leaf {
+                for i in 0..n.len() {
+                    let key = if table { n.raw(i)?.key } else { 0 };
+                    if table && last.replace(key).is_some_and(|l| l >= key) { return corrupt("row ids out of order") }
+                    if !self.show(&n, i, |d| f(key, d))? { return Ok(()) }
                 }
                 continue;
             }
-            if !table && i > 0 { let d = self.whole(p, i - 1)?; if !f(0, &d)? { return Ok(()) } }
-            if i < len { stack.push((p, i + 1)) }
-            let c = self.node(p)?.child(i);
-            stack.push((c, 0));
+            if !table && i > 0 && !self.show(&n, i - 1, |d| f(0, d))? { return Ok(()) }
+            let c = n.child(i);
+            if i < n.len() { stack.push((n, i + 1)) }
+            stack.push((self.node(c)?.clone(), 0));
             if stack.len() > 64 { return corrupt("a tree is too deep") }
         }
         Ok(())
     }
     /// The way to the leaf for a row id: pages and places in them.
-    fn descend(&mut self, root: u32, key: i64) -> Res<(Vec<(u32, usize)>, bool)> {
-        let mut path = vec![];
+    fn descend(&mut self, root: u32, key: i64) -> Res<(Path, bool)> {
+        let mut path = Path::new();
         let mut p = root;
         loop {
-            if path.len() > 40 { return corrupt("a tree is too deep") }
             let n = self.node(p)?;
             if !n.table { return corrupt(format!("page {p} belongs to an index")) }
-            let i = n.items.partition_point(|x| x.key < key);
-            path.push((p, i));
-            if n.leaf { let hit = n.items.get(i).is_some_and(|x| x.key == key); return Ok((path, hit)) }
+            let (i, hit) = n.row(key)?;
+            path.push(p, i)?;
+            if n.leaf { return Ok((path, hit)) }
             p = n.child(i);
         }
     }
-    /// The same for an index key. It may be found before the leaf.
-    fn seek(&mut self, root: u32, key: &[Cell], parts: &[Part]) -> Res<(Vec<(u32, usize)>, bool)> {
-        // a key given whole is equal only to itself
-        let mut path = vec![];
+    /// The first place in a node whose key is not before `key`, or if `past` is after it; and whether it is equal.
+    #[inline]
+    fn place(&self, n: &Node, key: &[Cell], parts: &[Part], past: bool) -> Res<(usize, bool)> {
+        let (mut a, mut b, mut hit) = (0, n.len(), false);
+        if !key.is_empty() && (n.keys.get().is_some() || n.asked.replace(n.asked.get().saturating_add(1)) > 1) {
+            let (k, h) = { let p = parts.first().copied().unwrap_or_default(); (n.keys(p)?, hint(&key[0], p)) };
+            a = k.partition_point(|x| *x < h);
+            b = a + if k.get(a) != Some(&h) { 0 } else if k.get(a + 1) != Some(&h) { 1 } else { k[a..].partition_point(|x| *x == h) };
+        }
+        while a < b {
+            let m = (a + b) / 2;
+            let o = self.show(n, m, |d| compare_start(d, key, parts))?;
+            hit |= o.is_eq();
+            if o.is_lt() || (past && o.is_eq()) { a = m + 1 } else { b = m }
+        }
+        Ok((a, hit))
+    }
+    /// The way to an index key. It may be found before the leaf.
+    fn seek(&mut self, root: u32, key: &[Cell], parts: &[Part]) -> Res<(Path, bool)> {
+        let mut path = Path::new();
         let mut p = root;
         loop {
-            if path.len() > 40 { return corrupt("a tree is too deep") }
-            let n = self.node(p)?;
+            let n = self.node(p)?.clone();
             if n.table { return corrupt(format!("page {p} belongs to a table")) }
-            let (mut a, mut b, mut hit) = (0, n.items.len(), false);
-            while a < b {
-                let m = (a + b) / 2;
-                let n = self.node(p)?.clone();
-                match self.compare_item(&n, m, key, parts)? { Ordering::Less => a = m + 1, Ordering::Equal => { hit = true; a = m; break } Ordering::Greater => b = m }
-            }
-            path.push((p, a));
-            let n = self.node(p)?;
+            let (i, hit) = self.place(&n, key, parts, false)?;
+            path.push(p, i)?;
             if hit || n.leaf { return Ok((path, hit)) }
-            p = n.child(a);
+            p = n.child(i);
         }
     }
-    fn compare_item(&self, n: &Node, i: usize, key: &[Cell], parts: &[Part]) -> Res<Ordering> {
-        let (_, q, over) = n.payload(&n.items[i])?;
-        if over == 0 { compare_start(&n.items[i].raw[q..], key, parts) } else { compare_start(&self.payload_of(n, i)?, key, parts) }
+    /// Shows the record of a row to `f`, if it is there.
+    #[inline]
+    pub fn look_up<T>(&mut self, root: u32, rowid: i64, f: impl FnOnce(&[u8]) -> Res<T>) -> Res<Option<T>> {
+        if self.count == 0 { return Ok(None) }
+        let mut p = root;
+        for _ in 0..40 {
+            let n = self.node(p)?;
+            if !n.table { return corrupt(format!("page {p} belongs to an index")) }
+            let (i, hit) = n.row(rowid)?;
+            if !n.leaf { p = n.child(i); continue }
+            if !hit { return Ok(None) }
+            let r = n.raw(i)?;
+            if !r.spills() { return f(&n.data[r.body..r.end]).map(Some) }
+            let n = n.clone();
+            return f(&self.payload_of(&n, i)?).map(Some);
+        }
+        corrupt("a tree is too deep")
     }
-    pub fn get(&mut self, root: u32, rowid: i64) -> Res<Option<Vec<u8>>> {
-        let (path, hit) = self.descend(root, rowid)?;
-        let (p, i) = path[path.len() - 1];
-        if hit { self.whole(p, i).map(Some) } else { Ok(None) }
-    }
-    pub fn has(&mut self, root: u32, rowid: i64) -> Res<bool> { if self.count == 0 { return Ok(false) } Ok(self.descend(root, rowid)?.1) }
+    pub fn get(&mut self, root: u32, rowid: i64) -> Res<Option<Vec<u8>>> { self.look_up(root, rowid, |d| Ok(d.to_vec())) }
+    pub fn has(&mut self, root: u32, rowid: i64) -> Res<bool> { if self.count == 0 { return Ok(false) } if self.tail_of(root)?.is_some_and(|l| l < rowid) { return Ok(false) } Ok(self.descend(root, rowid)?.1) }
     /// How many rows or keys a tree has.
     pub fn count(&mut self, root: u32) -> Res<u64> {
         if self.count == 0 { return Ok(0) }
@@ -242,8 +290,8 @@ impl File {
             seen += 1;
             if seen > self.count { return corrupt("a tree contains itself") }
             let n = self.node(p)?;
-            if n.leaf || !n.table { sum += n.items.len() as u64 }
-            stack.extend(n.children());
+            if n.leaf || !n.table { sum += n.len() as u64 }
+            if !n.leaf { stack.extend((0..=n.len()).map(|i| n.child(i))) }
         }
         Ok(sum)
     }
@@ -251,26 +299,27 @@ impl File {
     pub fn about(&mut self, root: u32) -> Res<u64> {
         if self.count == 0 { return Ok(0) }
         let (mut p, mut k) = (root, 1u64);
-        for _ in 0..40 { let n = self.node(p)?; if n.leaf { return Ok(k.saturating_mul(n.items.len() as u64)) } k = k.saturating_mul(n.items.len() as u64 + 1); p = n.child(n.items.len() / 2) }
+        for _ in 0..40 { let n = self.node(p)?; if n.leaf { return Ok(k.saturating_mul(n.len() as u64)) } k = k.saturating_mul(n.len() as u64 + 1); p = n.child(n.len() / 2) }
         corrupt("a tree is too deep")
     }
+    /// The last row id of the table that was appended to last, if this is that one.
+    #[inline]
+    fn tail_of(&mut self, root: u32) -> Res<Option<i64>> { match self.tail { Some((r, p)) if r == root => { let n = self.node(p)?; if n.len() == 0 { return Ok(None) } Ok(Some(match n.keys.get() { Some(k) => (k[k.len() - 1] ^ 1 << 63) as i64, None => n.raw(n.len() - 1)?.key })) } _ => Ok(None) } }
     pub fn last_rowid(&mut self, root: u32) -> Res<Option<i64>> {
+        if let Some(l) = self.tail_of(root)? { return Ok(Some(l)) }
         let mut p = root;
-        for _ in 0..40 { let n = self.node(p)?; if n.leaf { return Ok(n.items.last().map(|i| i.key)) } p = n.right }
+        for _ in 0..40 { let n = self.node(p)?; if n.leaf { let l = n.len(); return if l == 0 { Ok(None) } else { n.raw(l - 1).map(|r| Some(r.key)) } } p = n.right }
         corrupt("a tree is too deep")
     }
 
     // ---- writing ----
 
-    pub(super) fn new_tree(&mut self, table: bool) -> Res<u32> {
-        let p = self.take_page()?;
-        self.nodes.insert(p, Rc::new(Node::empty(table, true)));
-        self.touched.insert(p);
-        Ok(p)
-    }
+    pub(super) fn new_tree(&mut self, table: bool) -> Res<u32> { self.new_node(Node::empty(table, true, self.room)) }
+    fn new_node(&mut self, n: Node) -> Res<u32> { let p = self.take_page()?; self.set_node(p, n); Ok(p) }
     /// Frees a whole tree, or all of it but the root.
     pub(super) fn drop_tree(&mut self, root: u32) -> Res<()> { self.clear(root)?; self.free_page(root) }
     pub fn clear(&mut self, root: u32) -> Res<()> {
+        self.tail = None;
         let (mut pages, mut i) = (vec![root], 0);
         while i < pages.len() {
             let n = self.node(pages[i])?;
@@ -281,96 +330,178 @@ impl File {
             if pages.len() > self.count as usize { return corrupt("a tree contains itself") }
             i += 1;
         }
+        let room = self.room;
         let n = self.edit(root)?;
-        *n = Node::empty(n.table, true);
+        *n = Node::empty(n.table, true, room);
         Ok(())
     }
+    /// For a change: brings the node in and finds out how full it is.
+    #[inline]
+    fn known(&mut self, p: u32) -> Res<&mut Node> { let n = self.edit(p)?; if n.live == UNKNOWN { n.live = n.measure()? } Ok(n) }
     /// Adds a row, or replaces the one with this id.
     pub fn insert(&mut self, root: u32, rowid: i64, record: &[u8]) -> Res<()> {
+        let mut head = [0u8; 18];
+        let k = put_varint(record.len() as u64, &mut head);
+        let k = k + put_varint(rowid as u64, &mut head[k..]);
+        let small = record.len() <= self.room - 35;
+        // a new last row, which is the usual case
+        if let (true, Some(l)) = (small, self.tail_of(root)?) { if l < rowid {
+            let p = self.tail.expect("just seen").1;
+            let n = self.known(p)?;
+            if n.live as usize + k + record.len() + 2 <= n.space(p) as usize { n.add(n.len(), 0, order(rowid), &head[..k], record); return Ok(()) }
+        } }
         let (path, hit) = self.descend(root, rowid)?;
-        let (p, i) = path[path.len() - 1];
-        self.edit(p)?;
-        if hit { self.free_item(p, i)? }
-        let c = self.cell(true, rowid, record)?;
-        let n = self.edit(p)?;
-        if hit { n.items[i] = c } else { n.items.insert(i, c) }
-        self.settle(&path)
+        let (p, i) = path.last();
+        if hit {
+            let n = self.known(p)?;
+            let r = n.raw(i)?;
+            if !r.spills() && small && r.end - r.start == k + record.len() {
+                n.data[r.start..r.start + k].copy_from_slice(&head[..k]);
+                n.data[r.start + k..r.end].copy_from_slice(record);
+                return Ok(());
+            }
+            let c = n.chain(i)?;
+            self.free_chain(c)?;
+            self.known(p)?.remove(i)?;
+        }
+        if small { self.known(p)?.add(i, 0, order(rowid), &head[..k], record) } else {
+            let (l, next) = self.spill(true, record)?;
+            let cell = [&head[..k], &record[..l]].concat();
+            self.known(p)?.add(i, 0, order(rowid), &cell, &next);
+        }
+        let n = self.node(p)?;
+        if n.live > n.space(p) { return self.settle(&path) }
+        // is it the last leaf?
+        if !hit && i + 1 == n.len() && path.v[..path.len - 1].iter().all(|(p, i)| self.node(*p).is_ok_and(|n| *i as usize == n.len())) { self.tail = Some((root, p)) }
+        Ok(())
     }
     pub fn delete(&mut self, root: u32, rowid: i64) -> Res<bool> {
         let (path, hit) = self.descend(root, rowid)?;
         if !hit { return Ok(false) }
-        let (p, i) = path[path.len() - 1];
-        self.edit(p)?;
-        self.free_item(p, i)?;
-        self.edit(p)?.items.remove(i);
-        self.settle(&path)?;
+        let (p, i) = path.last();
+        let n = self.known(p)?;
+        let c = n.chain(i)?;
+        n.remove(i)?;
+        if c > 0 { self.free_chain(c)? }
+        self.thin(p, &path)?;
         Ok(true)
     }
+    /// After something was taken out of a leaf.
+    fn thin(&mut self, p: u32, path: &Path) -> Res<()> { let n = self.node(p)?; if n.live < n.space(p) / 3 || n.len() == 0 { return self.settle(path) } Ok(()) }
     /// Adds a key, which ends in the row id, to an index. `false` if it is there already.
     pub fn insert_key(&mut self, root: u32, key: &[Cell], parts: &[Part]) -> Res<bool> {
         let (path, hit) = self.seek(root, key, parts)?;
         if hit { return Ok(false) }
-        let (p, i) = path[path.len() - 1];
-        self.edit(p)?;
-        let old = self.old_records();
-        let c = self.cell(false, 0, &super::encode(key, old))?;
-        self.edit(p)?.items.insert(i, c);
-        self.settle(&path)?;
+        let mut rec = std::mem::take(&mut self.scratch);
+        rec.clear();
+        encode_into(key, self.old_records(), &mut rec);
+        let (p, i) = path.last();
+        let h = key.first().map_or(0, |k| hint(k, parts.first().copied().unwrap_or_default()));
+        self.add_key(p, i, h, &rec)?;
+        self.scratch = rec;
+        let n = self.node(p)?;
+        if n.live > n.space(p) { self.settle(&path)? }
         Ok(true)
+    }
+    fn add_key(&mut self, p: u32, i: usize, h: u64, rec: &[u8]) -> Res<()> {
+        let mut head = [0u8; 9];
+        let k = put_varint(rec.len() as u64, &mut head);
+        if rec.len() <= local(rec.len() as u64, self.room, false) { self.known(p)?.add(i, 0, h, &head[..k], rec); return Ok(()) }
+        let (l, next) = self.spill(false, rec)?;
+        let cell = [&head[..k], &rec[..l]].concat();
+        self.known(p)?.add(i, 0, h, &cell, &next);
+        Ok(())
+    }
+    /// Fills an empty index with keys that come in order, each as a record and its number for searches.
+    pub fn fill_index<'k>(&mut self, root: u32, keys: impl Iterator<Item = (u64, &'k [u8])>) -> Res<()> {
+        let mut leaf = root;
+        for (h, rec) in keys {
+            let i = self.node(leaf)?.len();
+            self.add_key(leaf, i, h, rec)?;
+            let n = self.node(leaf)?;
+            if n.live <= n.space(leaf) { continue }
+            // down the right edge
+            let (mut path, mut p) = (Path::new(), root);
+            loop { let n = self.node(p)?; path.push(p, n.len())?; if n.leaf { break } p = n.right }
+            self.settle(&path)?;
+            leaf = root;
+            loop { let n = self.node(leaf)?; if n.leaf { break } leaf = n.right }
+        }
+        Ok(())
     }
     pub fn delete_key(&mut self, root: u32, key: &[Cell], parts: &[Part]) -> Res<bool> {
         let (mut path, hit) = self.seek(root, key, parts)?;
         if !hit { return Ok(false) }
-        let (p, i) = path[path.len() - 1];
-        self.edit(p)?;
-        self.free_item(p, i)?;
-        if self.node(p)?.leaf { self.edit(p)?.items.remove(i); self.settle(&path)?; return Ok(true) }
+        let (p, i) = path.last();
+        let n = self.known(p)?;
+        let (c, leaf, mut q) = (n.chain(i)?, n.leaf, n.child(i));
+        if c > 0 { self.free_chain(c)? }
+        if leaf { self.known(p)?.remove(i)?; self.thin(p, &path)?; return Ok(true) }
         // the key before it, which is in a leaf, takes its place
-        let mut q = self.node(p)?.child(i);
-        loop {
-            if path.len() > 40 { return corrupt("a tree is too deep") }
-            let n = self.node(q)?;
-            path.push((q, n.items.len()));
-            if n.leaf { break }
-            q = n.right;
-        }
-        let Some(mut x) = self.edit(q)?.items.pop() else { return corrupt(format!("page {q} is empty")) };
-        x.left = self.node(p)?.items[i].left;
-        self.edit(p)?.items[i] = x;
+        loop { let n = self.node(q)?; path.push(q, n.len())?; if n.leaf { break } q = n.right }
+        let n = self.node(q)?.clone();
+        if n.len() == 0 { return corrupt(format!("page {q} is empty")) }
+        let l = n.len() - 1;
+        let r = n.raw(l)?;
+        let to = self.known(p)?;
+        let left = to.left(i);
+        to.remove(i)?;
+        let h = match (n.keys.get(), to.keys.get().is_some()) { (Some(k), _) => k[l], (None, true) => { to.keys.take(); 0 } _ => 0 };
+        to.add(i, left, h, &n.data[r.start..r.end], &[]);
+        drop(n);
+        self.known(q)?.remove(l)?;
         self.settle(&path)?;
         Ok(true)
     }
     /// Makes every page on the way to the root neither too full nor too empty.
-    fn settle(&mut self, path: &[(u32, usize)]) -> Res<()> {
-        let room = self.room;
-        for d in (0..path.len()).rev() {
-            let p = path[d].0;
+    fn settle(&mut self, path: &Path) -> Res<()> {
+        if self.tail.is_some_and(|t| t.0 == path.v[0].0) { self.tail = None }
+        let all = path.all();
+        for d in (0..all.len()).rev() {
+            let (p, place) = all[d];
             let n = self.node(p)?;
-            let (used, space) = (n.used(), n.space(p, room));
+            let (used, space) = (n.measure()?, n.space(p));
             if d > 0 {
-                if used > space || used < space / 3 || n.items.is_empty() { self.spread(path[d - 1].0, path[d - 1].1)? }
+                if used <= space && used >= space / 3 && n.len() > 0 { continue }
+                let (up, at) = all[d - 1];
+                // a row added after all others: the page stays full, and the row starts the next one
+                if used > space && n.table && n.leaf && place + 1 == n.len() && n.len() > 1 && at == self.node(up)?.len() {
+                    let n = self.node(p)?.clone();
+                    let mut new = Node::empty(true, true, self.room);
+                    new.take(&n, place, 0)?;
+                    let key = n.raw(place - 1)?.key;
+                    drop(n);
+                    self.known(p)?.remove(place)?;
+                    let q = self.new_node(new)?;
+                    let mut b = [0; 9];
+                    let k = put_varint(key as u64, &mut b);
+                    let u = self.known(up)?;
+                    u.add(at, p, order(key), &b[..k], &[]);
+                    u.right = q;
+                    continue;
+                }
+                self.spread(up, at)?;
                 continue;
             }
             if used > space {
                 // the root keeps its page, so what it holds moves one level down
-                let n = self.node(p)?;
-                let (table, leaf) = (n.table, n.leaf);
-                let below = self.take_page()?;
-                let n = std::mem::replace(self.edit(p)?, Node { table, leaf: false, items: vec![], right: below });
-                debug_assert_eq!(n.leaf, leaf);
-                self.nodes.insert(below, Rc::new(n));
-                self.touched.insert(below);
+                let n = self.edit(p)?;
+                let mut top = Node::empty(n.table, false, n.room as usize);
+                let old = std::mem::replace(n, Node::empty(false, true, 0));
+                let below = self.new_node(old)?;
+                top.right = below;
+                *self.edit(p)? = top;
                 self.spread(p, 0)?;
             }
             // one child left: its contents move up, if they fit
             loop {
                 let n = self.node(p)?;
-                if n.leaf || !n.items.is_empty() { break }
+                if n.leaf || n.len() > 0 { break }
                 let c = n.right;
                 let k = self.node(c)?;
-                if k.used() > k.space(p, room) { break }
+                if k.measure()? > k.space(p) { break }
                 let k = (**k).clone();
-                *self.edit(p)? = k;
+                self.set_node(p, k);
                 self.free_page(c)?;
             }
         }
@@ -379,63 +510,69 @@ impl File {
     /// Shares the cells of child `i` of `parent` and its neighbours evenly among as many pages as
     /// they need.
     fn spread(&mut self, parent: u32, i: usize) -> Res<()> {
-        let kids = self.edit(parent)?.items.len();
+        let up = self.known(parent)?;
+        let kids = up.len();
         let a = i.saturating_sub(1).min(kids.saturating_sub(2));
         let b = (a + 2).min(kids);
-        let mut pages: Vec<u32> = { let n = self.node(parent)?; (a..=b).map(|k| n.child(k)).collect() };
-        let (table, leaf) = { let n = self.node(pages[0])?; (n.table, n.leaf) };
-        // all cells in order; but a table's leaves have every row, so what separates them goes
-        let between: Vec<Item> = self.edit(parent)?.items.drain(a..b).collect();
-        let (mut all, mut ends): (Vec<Item>, Vec<u32>) = (vec![], vec![]);
+        let mut pages: Vec<u32> = (a..=b).map(|k| up.child(k)).collect();
+        let mut old = vec![];
+        for p in &pages { old.push(self.node(*p)?.clone()) }
+        let (table, leaf) = (old[0].table, old[0].leaf);
+        if let Some(k) = old.iter().position(|n| n.table != table || n.leaf != leaf) { return corrupt(format!("page {} is at the wrong level", pages[k])) }
+        // what separates them stays in order with the rest; but a table's leaves have every row, so there it goes
+        let seps = self.node(parent)?.clone();
         let drop_between = table && leaf;
-        for (k, p) in pages.iter().enumerate() {
-            let n = self.edit(*p)?;
-            if n.table != table || n.leaf != leaf { return corrupt(format!("page {p} is at the wrong level")) }
-            all.append(&mut n.items);
-            ends.push(n.right);
-            // a separator takes its left neighbour's last child down with it
-            if let (Some(s), false) = (between.get(k), drop_between) { all.push(Item { left: ends[k], ..s.clone() }) }
-        }
-        let room = self.room;
-        let shape = Node { table, leaf, items: vec![], right: 0 };
-        let space = shape.space(2, room);
-        let w: Vec<usize> = all.iter().map(|x| shape.weigh(x)).collect();
-        let grows = i >= kids && all.len() > 1 && self.at_end(&w, space);
+        let mut all: Vec<(&Node, u32)> = vec![];
+        for (k, n) in old.iter().enumerate() { all.extend((0..n.len()).map(|i| (&**n, i as u32))); if k < b - a && !drop_between { all.push((&*seps, (a + k) as u32)) } }
+        let shape = Node::empty(table, leaf, self.room);
+        let space = shape.space(2) as usize;
+        let mut w = Vec::with_capacity(all.len());
+        for (n, i) in &all { let r = n.raw(*i as usize)?; w.push(shape.weigh(&r) as usize) }
+        let grows = i >= kids && all.len() > 1 && w.iter().sum::<usize>() > space * 2;
         let cuts = cut(&w, space, !drop_between, grows);
-        while pages.len() < cuts.len() { let p = self.take_page()?; self.nodes.insert(p, Rc::new(Node::empty(table, leaf))); self.touched.insert(p); pages.push(p) }
-        let mut from = all.into_iter();
-        let (mut at, mut seps) = (0, vec![]);
-        let count = cuts.len();
+        // the child to the left of a cell: a separator has the last child of the page before it
+        let left = |k: usize| -> u32 { let (n, i) = all[k]; if leaf { 0 } else if std::ptr::eq(n, &*seps) { old[i as usize - a].right } else { n.left(i as usize) } };
+        while pages.len() < cuts.len() { let p = self.new_node(Node::empty(table, leaf, self.room))?; pages.push(p) }
+        let last = old[old.len() - 1].right;
+        let (mut at, count) = (0, cuts.len());
+        let mut up: Vec<(u32, Vec<u8>, Option<u64>)> = vec![];
         for (k, end) in cuts.into_iter().enumerate() {
-            let items: Vec<Item> = from.by_ref().take(end - at).collect();
+            let mut n = Node::empty(table, leaf, self.room);
+            n.data.reserve(self.room + self.room / 2);
+            n.at.reserve(end - at + 16);
+            if all[at..end].iter().all(|(n, _)| n.keys.get().is_some()) { let _ = n.keys.set(Vec::with_capacity(end - at + 16)); }
+            for (j, (m, i)) in all[at..end].iter().enumerate() { n.take(m, *i as usize, left(at + j))? }
             at = end;
-            let p = pages[k];
-            let mut right = ends[ends.len() - 1];
             if k + 1 < count {
-                if drop_between {
-                    let key = items[items.len() - 1].key;
-                    let mut raw = vec![];
-                    put_varint(key as u64, &mut raw);
-                    seps.push(Item { left: p, key, raw: raw.into() });
-                } else {
-                    let s = from.next().expect("a cell to separate pages");
+                if drop_between { let key = all[end - 1].0.raw(all[end - 1].1 as usize)?.key; let mut b = [0; 9]; let l = put_varint(key as u64, &mut b); up.push((pages[k], b[..l].to_vec(), Some(order(key)))) } else {
+                    let (m, i) = all[end];
+                    let r = m.raw(i as usize)?;
+                    n.right = left(end);
+                    up.push((pages[k], m.data[r.start..r.end].to_vec(), m.keys.get().map(|k| k[i as usize])));
                     at += 1;
-                    right = s.left;
-                    seps.push(Item { left: p, ..s });
                 }
-            }
-            let n = self.edit(p)?;
-            n.items = items;
-            n.right = if leaf { 0 } else { right };
+            } else if !leaf { n.right = last }
+            self.set_node(pages[k], n);
         }
+        drop(all);
+        drop((seps, old));
         for p in pages.drain(count..).collect::<Vec<_>>() { self.free_page(p)? }
-        let n = self.edit(parent)?;
+        let n = self.known(parent)?;
+        for _ in a..b { n.remove(a)? }
         n.set_child(a, pages[count - 1]);
-        n.items.splice(a..a, seps);
+        for (k, (p, cell, key)) in up.iter().enumerate() { if key.is_none() { n.keys.take(); } n.add(a + k, *p, key.unwrap_or(0), cell, &[]) }
         Ok(())
     }
-    /// Is this an overflow by adding at the end, where full pages can stay full?
-    fn at_end(&self, w: &[usize], space: usize) -> bool { w.iter().sum::<usize>() > space * 2 }
+}
+
+/// The way down a tree: pages, and places in them.
+struct Path { v: [(u32, u32); 24], len: usize }
+impl Path {
+    fn new() -> Path { Path { v: [(0, 0); 24], len: 0 } }
+    #[inline]
+    fn push(&mut self, p: u32, i: usize) -> Res<()> { if self.len == 24 { return corrupt("a tree is too deep") } self.v[self.len] = (p, i as u32); self.len += 1; Ok(()) }
+    fn last(&self) -> (u32, usize) { let (p, i) = self.v[self.len - 1]; (p, i as usize) }
+    fn all(&self) -> Vec<(u32, usize)> { self.v[..self.len].iter().map(|(p, i)| (*p, *i as usize)).collect() }
 }
 
 /// A place in a tree. It keeps the nodes it is in as they were, so it is good for as long as
@@ -451,7 +588,7 @@ impl Cursor {
             self.push(f, p, 0)?;
             let l = self.at.len() - 1;
             let n = self.at[l].0.clone();
-            self.at[l].1 = n.items.len();
+            self.at[l].1 = n.len();
             if n.leaf { return self.prev_up() }
             p = n.right;
         }
@@ -459,7 +596,7 @@ impl Cursor {
     /// After the end of a leaf: on to the next item, which may be further up.
     fn settle(&mut self, f: &mut File) -> Res<()> {
         while let Some((n, i)) = self.at.last() {
-            if *i < n.items.len() {
+            if *i < n.len() {
                 if n.leaf || !n.table { return Ok(()) }
                 // a table's rows are all in the leaves
                 let (l, c) = (self.at.len() - 1, n.child(i + 1));
@@ -471,15 +608,16 @@ impl Cursor {
         Ok(())
     }
     fn prev_up(&mut self) -> Res<()> {
-        while let Some((n, i)) = self.at.last_mut() { if *i > 0 { *i -= 1; debug_assert!(n.leaf || !n.table || n.items.len() > *i); return Ok(()) } self.at.pop(); }
+        while let Some((_, i)) = self.at.last_mut() { if *i > 0 { *i -= 1; return Ok(()) } self.at.pop(); }
         Ok(())
     }
     pub fn first(&mut self, f: &mut File, root: u32) -> Res<()> { self.at.clear(); if f.count == 0 { return Ok(()) } self.left(f, root) }
     pub fn last(&mut self, f: &mut File, root: u32) -> Res<()> { self.at.clear(); if f.count == 0 { return Ok(()) } self.right(f, root) }
+    #[inline]
     pub fn next(&mut self, f: &mut File) -> Res<()> {
         let Some((n, i)) = self.at.last_mut() else { return Ok(()) };
         *i += 1;
-        if n.leaf { if *i < n.items.len() { return Ok(()) } return self.settle(f) }
+        if n.leaf { if *i < n.len() { return Ok(()) } return self.settle(f) }
         let c = n.child(*i);
         self.left(f, c)
     }
@@ -510,7 +648,7 @@ impl Cursor {
             let l = self.at.len() - 1;
             let n = self.at[l].0.clone();
             if !n.table { return corrupt(format!("page {p} belongs to an index")) }
-            let i = n.items.partition_point(|x| x.key < id);
+            let i = n.row(id)?.0;
             self.at[l].1 = i;
             if n.leaf { return self.settle(f) }
             p = n.child(i);
@@ -526,20 +664,22 @@ impl Cursor {
             let l = self.at.len() - 1;
             let n = self.at[l].0.clone();
             if n.table { return corrupt(format!("page {p} belongs to a table")) }
-            let (mut a, mut b) = (0, n.items.len());
-            while a < b { let m = (a + b) / 2; let o = f.compare_item(&n, m, key, parts)?; if o.is_lt() || (past && o.is_eq()) { a = m + 1 } else { b = m } }
+            let a = f.place(&n, key, parts, past)?.0;
             self.at[l].1 = a;
             if n.leaf { return self.settle(f) }
             p = n.child(a);
         }
     }
-    pub fn rowid(&self) -> i64 { self.at.last().map_or(0, |(n, i)| n.items[*i].key) }
+    pub fn rowid(&self) -> i64 { self.at.last().map_or(0, |(n, i)| n.raw(*i).map_or(0, |r| r.key)) }
     /// Looks at the record or key here.
     #[inline]
-    pub fn with<T>(&self, f: &File, g: impl FnOnce(&[u8]) -> Res<T>) -> Res<T> {
+    pub fn with<T>(&self, f: &File, g: impl FnOnce(&[u8]) -> Res<T>) -> Res<T> { let Some((n, i)) = self.at.last() else { return corrupt("a cursor is nowhere") }; f.show(n, *i, g) }
+    /// Looks at the row id and the record here.
+    #[inline]
+    pub fn row<T>(&self, f: &File, g: impl FnOnce(i64, &[u8]) -> Res<T>) -> Res<T> {
         let Some((n, i)) = self.at.last() else { return corrupt("a cursor is nowhere") };
-        let (_, q, over) = n.payload(&n.items[*i])?;
-        if over == 0 { g(&n.items[*i].raw[q..]) } else { g(&f.payload_of(n, *i)?) }
+        let r = n.raw(*i)?;
+        if r.spills() { g(r.key, &f.payload_of(n, *i)?) } else { g(r.key, &n.data[r.body..r.end]) }
     }
 }
 impl Default for Cursor { fn default() -> Self { Self::new() } }

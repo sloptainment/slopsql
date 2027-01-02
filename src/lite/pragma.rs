@@ -149,15 +149,15 @@ impl Conn {
         let full = format!("pragma_{n}");
         if let Some(t) = TABLES.iter().find(|t| t.0 == full) {
             let names = t.1.iter().filter(|c| !c.1).map(|c| c.0.to_string()).collect::<Vec<_>>();
-            return self.turn(None, |c| { let mut rows = c.facts(n, db.as_deref(), v.as_deref())?; for r in &mut rows { r.truncate(names.len()) } Ok(Outcome { names, rows: rows.into_iter().map(Row::from).collect(), is_query: true }) });
+            return self.turn(|c| { let mut rows = c.facts(n, db.as_deref(), v.as_deref())?; for r in &mut rows { r.truncate(names.len()) } Ok(Outcome { names, rows: rows.into_iter().map(Row::from).collect(), is_query: true }) });
         }
         let i = db.as_ref().map_or(Ok(0), |d| self.db(d))?;
         match n {
             "user_version" | "application_id" | "schema_version" => {
                 let at = match n { "user_version" => 60, "application_id" => 68, _ => 40 };
                 match v {
-                    None => self.turn(None, |c| one(Int(c.dbs[i].file.field(at) as i32 as i64))),
-                    Some(v) => self.turn(None, |c| { c.writing(i)?; let s = c.dbs[i].file.snapshot(); c.undo.push(super::Undo::All(i, Box::new(s))); c.dbs[i].file.set_field(at, to_int(&text(&v)) as i32 as u32); none() }),
+                    None => self.turn(|c| one(Int(c.dbs[i].file.field(at) as i32 as i64))),
+                    Some(v) => self.turn(|c| { c.writing(i)?; c.dbs[i].file.set_field(at, to_int(&text(&v)) as i32 as u32); none() }),
                 }
             }
             "foreign_keys" => { if let Some(v) = v { if !self.tx { self.foreign_keys = on(&v) } return none() } one(int(self.foreign_keys)) }
@@ -168,14 +168,14 @@ impl Conn {
             "case_sensitive_like" => { if let Some(v) = v { self.world.case = on(&v) } none() }
             "busy_timeout" => { if let Some(v) = v { self.set_patience(std::time::Duration::from_millis(to_int(&text(&v)).max(0) as u64)) } Ok(Outcome { names: vec!["timeout".into()], rows: vec![Row::from([Int(self.dbs[0].file.patience.as_millis() as i64)])], is_query: true }) }
             "encoding" => { if v.is_some() { return none() } one(text("UTF-8")) }
-            "page_size" => { if let Some(v) = v { self.dbs[i].file.set_page_size(to_int(&text(&v)).max(0) as usize); return none() } self.turn(None, |c| one(Int(c.dbs[i].file.page_size() as i64))) }
-            "page_count" => self.turn(None, |c| one(Int(c.dbs[i].file.page_count() as i64))),
-            "freelist_count" => self.turn(None, |c| one(Int(c.dbs[i].file.field(36) as i64))),
-            "data_version" => self.turn(None, |c| one(Int(c.dbs[i].file.field(24) as i64))),
-            "auto_vacuum" => { if v.is_some() { return none() } self.turn(None, |c| one(Int(match (c.dbs[i].file.field(52), c.dbs[i].file.field(64)) { (0, _) => 0, (_, 0) => 1, _ => 2 }))) }
+            "page_size" => { if let Some(v) = v { self.dbs[i].file.set_page_size(to_int(&text(&v)).max(0) as usize); return none() } self.turn(|c| one(Int(c.dbs[i].file.page_size() as i64))) }
+            "page_count" => self.turn(|c| one(Int(c.dbs[i].file.page_count() as i64))),
+            "freelist_count" => self.turn(|c| one(Int(c.dbs[i].file.field(36) as i64))),
+            "data_version" => self.turn(|c| one(Int(c.dbs[i].file.field(24) as i64))),
+            "auto_vacuum" => { if v.is_some() { return none() } self.turn(|c| one(Int(match (c.dbs[i].file.field(52), c.dbs[i].file.field(64)) { (0, _) => 0, (_, 0) => 1, _ => 2 }))) }
             "journal_mode" => {
                 // commits go through a rollback journal; a file marked for WAL keeps its mark
-                let wal = self.turn(None, |c| Ok(c.dbs[i].file.is_wal()))?;
+                let wal = self.turn(|c| Ok(c.dbs[i].file.is_wal()))?;
                 one(text(if self.dbs[i].file.in_memory() { "memory" } else if wal { "wal" } else { "delete" }))
             }
             "synchronous" => { if v.is_some() { return none() } one(Int(2)) }

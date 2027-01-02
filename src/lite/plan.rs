@@ -4,7 +4,7 @@ use super::func::{self, Agg};
 use super::schema::*;
 use super::value::*;
 use super::{fail, Conn, Res};
-use crate::sqlite::{Cell, Collation, Part};
+use crate::sqlite::{Cell, Collation};
 use std::cell::{Cell as Flag, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;

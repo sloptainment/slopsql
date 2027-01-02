@@ -7,6 +7,8 @@ use std::collections::HashSet;
 /// What functions may ask of the connection.
 pub struct World { pub changes: i64, pub total: i64, pub last: i64, pub now: i64, pub seed: u64, pub case: bool }
 impl World {
+    /// The time in milliseconds since 1970, which stays the same for all of a statement.
+    fn now(&mut self) -> i64 { if self.now == 0 { self.now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_millis() as i64) } self.now }
     pub fn random(&mut self) -> i64 { let mut x = self.seed; x ^= x << 13; x ^= x >> 7; x ^= x << 17; self.seed = x; x.wrapping_mul(0x2545_f491_4f6c_dd1d) as i64 }
 }
 
@@ -142,7 +144,7 @@ pub fn call(name: &str, a: &[Cell], json: &[bool], coll: Collation, w: &mut Worl
         "ceil" | "ceiling" | "floor" | "trunc" => match to_num(&a[0]) { Null => Null, Int(i) => Int(i), n => { if let Text(t) = &a[0] { if !read_number(t).1 { return Ok(Null) } } let f = to_real(&n); Real(match name { "floor" => f.floor(), "trunc" => f.trunc(), _ => f.ceil() }) } },
         "atan2" | "mod" | "pow" | "power" => if a.iter().any(|c| matches!(c, Null)) { Null } else { let (x, y) = (to_real(&a[0]), to_real(&a[1])); let r = match name { "atan2" => x.atan2(y), "mod" => x % y, _ => x.powf(y) }; if r.is_nan() { Null } else { Real(r) } },
         "pi" => Real(std::f64::consts::PI),
-        _ => match date::call(name, a, w.now) { Some(c) => c, None => match json::call(name, a, json) { Some(r) => r?, None => return Err(format!("no such function: {name}")) } },
+        _ => match date::call(name, a, w.now()) { Some(c) => c, None => match json::call(name, a, json) { Some(r) => r?, None => return Err(format!("no such function: {name}")) } },
     })
 }
 fn like_case(p: &str, s: &str, esc: Option<char>) -> bool {
