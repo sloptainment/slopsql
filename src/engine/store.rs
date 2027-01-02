@@ -263,23 +263,28 @@ impl Loader {
     }
 }
 
+/// The payload of a whole record that starts here.
+fn record_at(b: &[u8], p: usize) -> Option<&[u8]> {
+    let h = b.get(p..p + HEAD)?;
+    let word = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
+    if crc(&h[..8]) != word(8) { return None }
+    let n = usize::try_from(u64::from_le_bytes(h[..8].try_into().unwrap())).ok()?;
+    let body = b.get(p + HEAD..(p + HEAD).checked_add(n)?)?;
+    (crc(body) == word(12)).then_some(body)
+}
 /// Splits the file into payloads. Returns them and the length of the good part.
 fn records(b: &[u8]) -> Res<(Vec<&[u8]>, usize)> {
     let (mut p, mut out) = (HEAD, vec![]);
     while p < b.len() {
         let Some(h) = b.get(p..p + HEAD) else { break };
         let word = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
-        if crc(&h[..8]) != word(8) {
-            // some file systems extend a file with zeros before the data arrives
-            if b[p..].iter().all(|x| *x == 0) { break }
-            return corrupt(format!("bad record at byte {p}"));
-        }
+        // A bad record with a good one after it is damage. At the end it is a commit that the power
+        // cut short: a file may have grown before the data arrived, or only parts of it did
+        let bad = || if (p + 1..b.len()).any(|q| record_at(b, q).is_some()) { corrupt(format!("bad record at byte {p}")) } else { Ok(()) };
+        if crc(&h[..8]) != word(8) { bad()?; break }
         let n = u64::from_le_bytes(h[..8].try_into().unwrap()) as usize;
         let Some(body) = (p + HEAD).checked_add(n).and_then(|e| b.get(p + HEAD..e)) else { break };
-        if crc(body) != word(12) {
-            if p + HEAD + n == b.len() { break }
-            return corrupt(format!("bad record at byte {p}"));
-        }
+        if crc(body) != word(12) { bad()?; break }
         out.push(body);
         p += HEAD + n;
     }

@@ -39,4 +39,8 @@ jobs:
           ./target/release/torture journals 1000 1
           ./target/release/torture files 200 1
           ./target/release/deep 1024
+          ./target/release/own sql 60 1
+          ./target/release/own power 40 1
+          ./target/release/own faults 150 1
+          ./target/release/own files 1000 1
           ./target/release/same -q sql/*.sql | tail -1

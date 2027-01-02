@@ -143,8 +143,8 @@ fn damage_is_reported() {
         std::fs::write(t.db(), &bad).unwrap();
         match Engine::open(t.db()) {
             Err(e) => { assert!(e.code == "XX001" || (i < 16 && e.code == "58030"), "byte {i}: {e:?}"); assert!(std::fs::read(t.db()).unwrap() == bad, "a refused file is left alone") }
-            // a damaged last commit (its checksum is at +12) looks the same as an unfinished one
-            Ok(mut e) => { assert!(i >= last + 12, "byte {i}"); assert!(e.dropped > 0); assert_eq!(dump(&mut e), states[states.len() - 2].1) }
+            // a damaged last commit looks the same as one that a power cut left unfinished
+            Ok(mut e) => { assert!(i >= last, "byte {i}"); assert!(e.dropped > 0); assert_eq!(dump(&mut e), states[states.len() - 2].1) }
         }
     }
     std::fs::write(t.db(), "CREATE TABLE t (a INTEGER);").unwrap();

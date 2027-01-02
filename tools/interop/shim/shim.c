@@ -107,3 +107,10 @@ int unlink(const char *p) {
   if (mine(p) && !r) note('U', p, 0, 0, 0);
   return r;
 }
+static int named(const char *a, const char *b) {
+  if (mine(a) && fails()) { errno = EIO; return -1; }
+  int r = syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, b, 0);
+  if (mine(a) && !r) { note('R', a, 0, b, strlen(b)); for (int i = 0; i < 1024; i++) if (!strcmp(names[i], a)) strncpy(names[i], b, 511); }
+  return r;
+}
+int rename(const char *a, const char *b) { return named(a, b); }
