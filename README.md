@@ -182,7 +182,7 @@ It goes away when the database is closed.
 The same work as above, on a file each and in memory, answers compared and the files checked
 with `PRAGMA integrity_check`:
 
-|  | slopsql | SQLite | ratio | slopsql | SQLite | ratio |
+| | slopsql, file | SQLite, file | ratio | slopsql, memory | SQLite, memory | ratio |
 |---|--:|--:|--:|--:|--:|--:|
 | insert 10000 rows, one statement | 4.17 ms | 5.32 ms | 1.3x faster | 3.20 ms | 4.23 ms | 1.3x faster |
 | insert 200000 rows, one statement | 107.65 ms | 183.37 ms | 1.7x faster | 97.29 ms | 156.67 ms | 1.6x faster |
