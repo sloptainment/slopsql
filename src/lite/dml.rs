@@ -5,7 +5,7 @@ use super::plan::*;
 use super::schema::*;
 use super::value::*;
 use super::{fail, parse, Conn, Err, Fault, Kind, Prog, Res};
-use crate::sqlite::{compare_start, decode, encode, encode_into, Cell, Collation, Cursor};
+use crate::sqlite::{compare_start, decode, encode, encode_into, Cell, Collation, Cursor, Node};
 use std::rc::Rc;
 
 /// Which row of a table.
@@ -21,7 +21,7 @@ pub struct InsertPlan { to: Target, or: Option<Conflict>, from: Option<Sel>, /**
 struct UpsertPlan { /** the row id, or an index, or any */ on: Option<Option<usize>>, any: bool, set: Option<(Vec<(usize, X)>, Option<X>)> }
 pub struct ChangePlan { to: Target, or: Option<Conflict>, source: Core_, order: Vec<Sort>, limit: Option<X>, offset: Option<X>, /** `None` deletes; the last column is the row id */ set: Option<Vec<(usize, X)>>, /** evaluated while the source is read */ early: bool, ret: Option<Ret>, width: usize, lean: Option<Lean> }
 /// How to change rows one by one with no more than what the change is about.
-struct Lean { /** for each place in the record: the column, if its old value is needed */ need: Vec<(usize, bool)>, /** for each place: the column, if it is set */ put: Vec<Option<usize>>, /** the columns set */ cols: Vec<usize>, /** the indexes that this may change */ touch: Vec<usize>, /** while the table is being read */ stream: bool, /** foreign keys have no part in it */ free: bool }
+struct Lean { /** for each place in the record: the column, if its old value is needed */ need: Vec<(usize, bool)>, /** for each place: the column, if it is set */ put: Vec<Option<usize>>, /** the columns set */ cols: Vec<usize>, /** is there anything that they must obey? */ rules: bool, /** the indexes that this may change */ touch: Vec<usize>, /** while the table is being read */ stream: bool, /** foreign keys have no part in it */ free: bool }
 struct Ret { out: Vec<X>, names: Vec<String> }
 impl InsertPlan { pub fn ret_names(&self) -> Vec<String> { self.ret.as_ref().map_or(vec![], |r| r.names.clone()) } pub fn db(&self) -> usize { self.to.t.db } }
 impl ChangePlan { pub fn ret_names(&self) -> Vec<String> { self.ret.as_ref().map_or(vec![], |r| r.names.clone()) } pub fn db(&self) -> usize { self.to.t.db } }
@@ -212,6 +212,7 @@ impl Planner<'_> {
             need: t.stored.iter().map(|c| if need[*c] && Some(*c) != t.alias { (*c, t.cols[*c].aff == Aff::Real) } else { (usize::MAX, false) }).collect(),
             put: t.stored.iter().map(|c| cols.contains(c).then_some(*c)).collect(),
             free: self.c.pointing(t).is_empty() && t.fks.iter().all(|f| set.is_none() || f.cols.iter().all(|c| !cols.contains(c))),
+            rules: t.strict || !to.checks.is_empty() || cols.iter().any(|c| t.cols[*c].not_null.is_some()),
             cols, touch, stream,
         })
     }
@@ -220,7 +221,7 @@ impl Planner<'_> {
 }
 
 /// What becomes of a row: nothing, another record, or nothing is left.
-enum Act { Keep, Put, Drop }
+enum Act { Keep, Put, Drop, /** the same with other numbers in `poke` */ Poke }
 /// An INSERT on its way.
 struct Adding { done: i64, given: Vec<Vec<Cell>>, /** a missing parent has to be found before the row goes in, as there is no way back */ early: bool, keys: Vec<Cell> }
 /// What became of a row that was to be added.
@@ -500,7 +501,7 @@ impl Run<'_> {
         rec.clear();
         let found = self.c.dbs[t.db].file.look_up(t.root, id, |d| { rec.extend_from_slice(d); Ok(()) })?;
         let r = if found.is_none() { Ok(Some(Act::Keep)) } else { self.work_out(p, l, id, &rec, &mut out) };
-        let r = r.and_then(|r| Ok(Some(match r { None => return Ok(None), Some(Act::Keep) => false, Some(Act::Put) => { self.c.dbs[t.db].file.insert(t.root, id, &out)?; true } Some(Act::Drop) => { self.c.dbs[t.db].file.delete(t.root, id)?; true } })));
+        let r = r.and_then(|r| Ok(Some(match r { None => return Ok(None), Some(Act::Keep) => false, Some(Act::Put) => { self.c.dbs[t.db].file.insert(t.root, id, &out)?; true } Some(Act::Poke) => { for (at, b, n) in &self.poke { rec[*at..at + n].copy_from_slice(&b[..*n]) } self.c.dbs[t.db].file.insert(t.root, id, &rec)?; true } Some(Act::Drop) => { self.c.dbs[t.db].file.delete(t.root, id)?; true } })));
         (self.rec, self.out) = (rec, out);
         r
     }
@@ -524,7 +525,7 @@ impl Run<'_> {
         };
         for (c, _) in &l.need { if *c != usize::MAX { self.regs[to.new + c] = self.regs[to.old + c].clone() } }
         for (c, x) in set { let v = self.eval(x)?; self.regs[to.new + c] = apply(v, t.cols[*c].aff) }
-        if !self.check(to, p.or, Some(&l.cols))? { return Ok(Some(Act::Keep)) }
+        if l.rules && !self.check(to, p.or, Some(&l.cols))? { return Ok(Some(Act::Keep)) }
         if !l.touch.is_empty() {
             let (mut a, mut b) = std::mem::take(&mut self.spare);
             for i in &l.touch {
@@ -536,8 +537,12 @@ impl Run<'_> {
             }
             self.spare = (a, b);
         }
-        out.clear();
         let (regs, old) = (&self.regs, self.c.dbs[t.db].file.old_records());
+        // mostly the new values fit where the old ones are
+        self.poke.clear();
+        for (at, c) in l.put.iter().enumerate().filter_map(|(i, c)| c.map(|c| (self.lay2[i], c))) { match crate::sqlite::same_room(&regs[to.new + c], at.0, old) { Some((b, n)) => self.poke.push((at.1 as usize, b, n)), None => { self.poke.clear(); break } } }
+        if !self.poke.is_empty() { self.wrote(t); return Ok(Some(Act::Poke)) }
+        out.clear();
         crate::sqlite::patch(rec, &self.lay2[..n], |i| l.put[i].map(|c| &regs[to.new + c]), old, out);
         self.wrote(t);
         Ok(Some(Act::Put))
@@ -569,36 +574,41 @@ impl Run<'_> {
                 cur.seek_row(&mut self.c.dbs[t.db].file, t.root, last + 1)?;
                 continue;
             }
-            let mut new = n.another();
-            let (mut changed, mut long, mut last, mut end, mut count) = (false, vec![], 0, false, 0);
-            for i in 0..n.len() {
+            let (mut new, mut gone, mut long, mut end, mut count): (Option<Node>, Vec<usize>, Vec<(i64, Vec<u8>)>, bool, i64) = (None, vec![], vec![], false, 0);
+            let last = if n.len() == 0 { break } else { n.id(n.len() - 1)? };
+            for i in from..n.len() {
                 let Some((id, rec)) = n.cell(i)? else { return fail("a row came apart") };
-                last = id;
-                if i < from || end || hi.is_some_and(|h| id > h) { end |= i >= from; new.push(id, rec); continue }
-                let mut pass = true;
-                if first > 0 {
+                if hi.is_some_and(|h| id > h) { end = true; break }
+                if first > 0 || !bare {
                     open.clear();
                     let k = crate::sqlite::layout(rec, &mut lay)?;
-                    pass = Self::passes(lv, &with, false, rec, &lay[..k], &mut open);
-                    if pass && (!bare || !open.is_empty()) { Self::unpack(&mut self.regs[lv.base..], &lv.slots, rec, &lay[..k]); self.complete(lv, &lv.slots, &t, k.min(lv.slots.len()), id)?; pass = self.settle_open(lv, &open)? }
-                } else if !bare { self.complete(lv, &lv.slots, &t, 0, id)? }
-                if !bare { for x in lv.on.iter().chain(&lv.tests) { if pass && !self.holds(x)? { pass = false } } }
-                if !pass { new.push(id, rec); continue }
-                match self.work_out(p, l, id, rec, &mut out)? {
-                    Some(Act::Keep) => { new.push(id, rec); continue }
-                    Some(Act::Drop) => {}
-                    Some(Act::Put) if !new.too_long(out.len()) => new.push(id, &out),
-                    Some(Act::Put) => { new.push(id, rec); long.push((id, out.clone())) }
-                    None => { new.push(id, rec); long.push((id, vec![])) }
+                    if !Self::passes(lv, &with, false, rec, &lay[..k], &mut open) { continue }
+                    if !bare || !open.is_empty() {
+                        Self::unpack(&mut self.regs[lv.base..], &lv.slots, rec, &lay[..k]);
+                        self.complete(lv, &lv.slots, &t, k.min(lv.slots.len()), id)?;
+                        let mut pass = self.settle_open(lv, &open)?;
+                        for x in lv.on.iter().chain(&lv.tests) { if pass && !self.holds(x)? { pass = false } }
+                        if !pass { continue }
+                    }
                 }
-                changed = true;
+                let act = self.work_out(p, l, id, rec, &mut out)?;
+                match act {
+                    Some(Act::Keep) => continue,
+                    Some(Act::Drop) => gone.push(i),
+                    Some(Act::Poke) => { let d = match &mut new { Some(d) => d, d => d.insert(n.draft()?) }; for (at, b, k) in &self.poke { d.poke(i, *at, &b[..*k])? } }
+                    Some(Act::Put) if !n.too_long(out.len()) => match &mut new { Some(d) => d, d => d.insert(n.draft()?) }.swap(i, &out)?,
+                    Some(Act::Put) => long.push((id, out.clone())),
+                    None => long.push((id, vec![])),
+                }
                 count += 1;
             }
-            if !changed { if end { break } cur.next_leaf(&mut self.c.dbs[t.db].file)?; continue }
+            if count == 0 { if end { break } cur.next_leaf(&mut self.c.dbs[t.db].file)?; continue }
             self.count_many(done, count);
+            if !gone.is_empty() && new.is_none() { new = Some(n.draft()?) }
+            if let Some(d) = &mut new { d.without(&gone)? }
             let f = &mut self.c.dbs[t.db].file;
             let shape = f.shape;
-            f.put_leaf(t.root, last, new)?;
+            if let Some(d) = new { f.put_leaf(t.root, last, d)? }
             for (id, r) in long {
                 if !r.is_empty() { self.c.dbs[t.db].file.insert(t.root, id, &r)?; continue }
                 // a row from before a column was added

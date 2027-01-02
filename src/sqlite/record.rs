@@ -186,6 +186,29 @@ fn start(head: usize, body: usize, out: &mut Vec<u8>) -> usize {
     out.resize(at + head, 0);
     at + put_varint(head as u64, &mut out[at..])
 }
+/// The bytes of a number in a record, if they take as much room there as what has this type.
+#[inline]
+pub fn same_room(c: &Cell, t: u64, old: bool) -> Option<([u8; 8], usize)> {
+    let (k, n) = kind(c, old);
+    if k != t || n == 0 { return None }
+    let mut b = [0; 8];
+    match c { Int(x) => b[..n].copy_from_slice(&x.to_be_bytes()[8 - n..]), Real(f) => b = f.to_be_bytes(), _ => return None }
+    Some((b, n))
+}
+/// What a column of a new record is made of.
+pub enum From<'c> { Column(usize), Value(&'c Cell) }
+/// Writes a record with columns of another one and values.
+pub fn compose<'c>(b: &[u8], lay: &[(u64, u32)], of: impl Iterator<Item = From<'c>> + Clone, old: bool, out: &mut Vec<u8>) {
+    let (mut head, mut size) = (0, 0);
+    for f in of.clone() { let (t, n) = match f { From::Column(i) => lay.get(i).map_or((0, 0), |l| (l.0, length(l.0))), From::Value(c) => kind(c, old) }; head += varint_len(t); size += n }
+    let mut at = start(head, size, out);
+    for f in of {
+        match f {
+            From::Column(i) => if let Some(l) = lay.get(i) { at += put_varint(l.0, &mut out[at..]); out.extend_from_slice(body(b, *l)) } else { at += put_varint(0, &mut out[at..]) },
+            From::Value(c) => { let (t, n) = kind(c, old); at += put_varint(t, &mut out[at..]); match c { Null => {} Int(x) => out.extend_from_slice(&x.to_be_bytes()[8 - n..]), Real(f) => out.extend_from_slice(&f.to_be_bytes()), Text(s) | Blob(s) => out.extend_from_slice(s) } }
+        }
+    }
+}
 /// Writes a record that is another but for some columns. `lay` is from `layout`, for all of them.
 pub fn patch<'c>(b: &[u8], lay: &[(u64, u32)], new: impl Fn(usize) -> Option<&'c Cell>, old: bool, out: &mut Vec<u8>) {
     let (mut head, mut size) = (0, 0);

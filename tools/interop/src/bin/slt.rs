@@ -25,7 +25,7 @@ fn slop(e: &mut Engine, sql: &str) -> Result<Vec<Vec<String>>, String> {
     }
 }
 fn mine(c: &mut Conn, sql: &str) -> Result<Vec<Vec<String>>, String> {
-    let o = c.query(sql, &[]).map_err(|e| e.message)?;
+    let o = c.query(sql, &[]).map_err(|e| e.message.clone())?;
     Ok(o.rows.iter().map(|r| r.iter().map(|c| match c { Cell::Null => "NULL".into(), Cell::Int(i) => num(*i as f64), Cell::Real(f) => num(*f), Cell::Text(t) => String::from_utf8_lossy(t).into_owned(), Cell::Blob(b) => format!("{b:?}") }).collect()).collect())
 }
 fn run() {

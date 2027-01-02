@@ -48,7 +48,7 @@ struct Db { name: String, file: File, schema: Rc<Schema>, /** the cookie and the
 pub struct Outcome { pub names: Vec<String>, pub rows: Vec<Row>, /** does it return rows, even if none? */ pub is_query: bool }
 
 enum Kind { Select(Sel), Insert(Box<dml::InsertPlan>), Change(Box<dml::ChangePlan>) }
-struct Prog { /** could it fail halfway, with something written? */ careful: bool, kind: Kind, regs: usize, plans: Vec<Rc<CtePlan>>, names: Vec<String>, writes: Option<usize>, gen: u64 }
+struct Prog { /** does it look at the schema table? */ schema: bool, /** could it fail halfway, with something written? */ careful: bool, kind: Kind, regs: usize, plans: Vec<Rc<CtePlan>>, names: Vec<String>, writes: Option<usize>, gen: u64 }
 
 /// A savepoint: its name, how many marks each database had if it was being written, how much was put off, and whether it began the transaction.
 struct Save { name: String, marks: Vec<Option<usize>>, later: usize, began: bool }
@@ -235,7 +235,8 @@ impl Conn {
             _ => return fail("not a statement about rows"),
         };
         let careful = match &kind { Kind::Select(_) => false, Kind::Insert(i) => p.c.insert_careful(i), Kind::Change(c) => p.c.change_careful(c) };
-        Ok(Prog { careful, kind, regs: p.regs, plans: std::mem::take(&mut p.cte_log), names, writes, gen })
+        let schema = p.looked_at.iter().any(|t| t.1 == 1);
+        Ok(Prog { schema, careful, kind, regs: p.regs, plans: std::mem::take(&mut p.cte_log), names, writes, gen })
     }
     fn data(&mut self, s: &Stmt, sql: &str, text: &str, binds: &[Cell]) -> Res<Outcome> {
         let p = Rc::new(self.compile(s, sql, None, 0, false, None)?);

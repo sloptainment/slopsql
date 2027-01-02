@@ -70,7 +70,7 @@ impl Conn {
                 self.writing(db)?;
                 let mut sql = format!("CREATE TABLE {}", rest(&c.name));
                 let query = c.query.take();
-                let mut rows = vec![];
+                let (mut rows, mut plan) = (vec![], None);
                 if let Some(q) = &query {
                     let p = self.compile(&Stmt::Select(q.clone()), text, None, 0, false, None)?;
                     let super::Kind::Select(s) = &p.kind else { unreachable!() };
@@ -81,9 +81,10 @@ impl Conn {
                     let cols: Vec<String> = names.iter().zip(&s.meta).map(|(n, m)| { let n = if plain(n) { n.clone() } else { quoted(n) }; let t = ty(m); if t.is_empty() { n } else { format!("{n} {t}") } }).collect();
                     let long = cols.iter().map(|c| c.len() + 2).sum::<usize>() > 50;
                     sql = format!("CREATE TABLE {}({}{}{})", if plain(&c.name) { c.name.clone() } else { quoted(&c.name) }, if long { "\n  " } else { "" }, cols.join(if long { ",\n  " } else { "," }), if long { "\n" } else { "" });
-                    self.start(&p, vec![], Rc::from([]), &mut |_, r| { rows.push(super::Row::from(r)); Ok(true) })?;
+                    if p.schema { self.start(&p, vec![], Rc::from([]), &mut |_, r| { rows.push(super::Row::from(r)); Ok(true) })?; }
                     let Ok(parse::Parsed { stmt: Some(Stmt::CreateTable(d)), .. }) = parse::statement(&sql, 0) else { return fail("cannot make a table of this") };
                     c = d;
+                    if !p.schema { plan = Some(p) }
                 }
                 let t = table(&c, &sql, db, 0, &|_| 0)?;
                 // generated columns, CHECKs and the like must make sense now
@@ -93,8 +94,13 @@ impl Conn {
                 for ix in &t.indexes { f.create("index", &ix.name, &c.name, None)?; }
                 if t.auto && !self.dbs[db].schema.tables.contains_key("sqlite_sequence") { self.dbs[db].file.create("table", "sqlite_sequence", "sqlite_sequence", Some("CREATE TABLE sqlite_sequence(name,seq)"))?; }
                 let aff: Vec<Aff> = t.cols.iter().map(|c| c.aff).collect();
-                let mut rec = vec![];
-                for (i, r) in rows.iter().enumerate() { let v: Vec<Cell> = r.iter().zip(&aff).map(|(c, a)| apply(c.clone(), *a)).collect(); rec.clear(); crate::sqlite::encode_into(v.iter(), false, &mut rec); self.dbs[db].file.insert(root, i as i64 + 1, &rec)? }
+                let (mut rec, mut id) = (vec![], 0);
+                let mut add = |c: &mut Conn, r: &[Cell]| { let v: Vec<Cell> = r.iter().zip(&aff).map(|(c, a)| apply(c.clone(), *a)).collect(); rec.clear(); crate::sqlite::encode_into(v.iter(), false, &mut rec); id += 1; c.dbs[db].file.insert(root, id, &rec) };
+                for r in rows { add(self, &r)? }
+                if let Some(super::Prog { kind: super::Kind::Select(s), regs, plans, .. }) = plan {
+                    let (mut run, mut n) = (super::Run::new(self, regs, Rc::from([]), plans), 0);
+                    if !run.records(&s, &aff, &mut |run, rec| { n += 1; run.c.dbs[db].file.insert(root, n, rec).map_err(Into::into) })? { run.select(&s, &mut |run, r| { add(run.c, r)?; Ok(true) })? }
+                }
                 self.reload(db)?;
             }
             Stmt::CreateIndex(c) => {
@@ -243,7 +249,8 @@ impl Conn {
             Ok(true)
         })?;
         let full = |a: &(u64, u64, usize, usize, bool), b: &(u64, u64, usize, usize, bool), n: usize| { let k = |x: &(u64, u64, usize, usize, bool)| decode(&all[x.2..x.3]).unwrap_or_default(); let (a, b) = (k(a), k(b)); crate::sqlite::compare_keys(&a[..n.min(a.len())], &b[..n.min(b.len())], &ix.parts) };
-        keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| if a.4 && b.4 && a.1 != b.1 { a.1.cmp(&b.1) } else { full(a, b, usize::MAX) }));
+// with two whole numbers in front, and the second the row id, nothing else needs a look
+        if keys.iter().all(|k| k.4) && ix.cols.len() == 2 && matches!(ix.cols[1].0, Key::Rowid) && { keys.sort_unstable_by_key(|k| (k.0 as u128) << 64 | k.1 as u128); keys.is_sorted_by(|a, b| (a.0, a.1) < (b.0, b.1)) } {} else { keys.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| if a.4 && b.4 && a.1 != b.1 { a.1.cmp(&b.1) } else { full(a, b, usize::MAX) })) }
         if ix.unique.is_some() { if let Some(_w) = keys.windows(2).find(|w| w[0].0 == w[1].0 && full(&w[0], &w[1], ix.own).is_eq() && !decode(&all[w[0].2..w[0].3]).unwrap_or_default()[..ix.own].iter().any(|c| matches!(c, Null))) { let c: Vec<String> = ix.cols[..ix.own].iter().filter_map(|k| if let Key::Col(i) = k.0 { Some(format!("{}.{}", t.name, t.cols[i].name)) } else { None }).collect(); return Err(super::Fault { code: 2067, message: format!("UNIQUE constraint failed: {}", if c.len() < ix.own { format!("index '{}'", ix.name) } else { c.join(", ") }), how: None }.into()) } }
         self.dbs[db].file.fill_index(ix.root, keys.iter().map(|k| (k.0, &all[k.2..k.3])))?;
         Ok(())

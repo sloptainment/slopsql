@@ -164,15 +164,31 @@ impl Node {
     /// Is no part of any row elsewhere?
     pub fn in_one_piece(&self) -> Res<bool> { for i in 0..self.len() { if self.raw(i)?.spills() { return Ok(false) } } Ok(true) }
     pub fn id(&self, i: usize) -> Res<i64> { self.raw(i).map(|r| r.key) }
-    /// An empty leaf, to take rows like those in this one.
-    pub fn another(&self) -> Node { let mut n = Node::empty(true, true, self.room as usize); n.data.reserve(self.room as usize * 3 / 2); n.at.reserve(self.len() + 8); let _ = n.keys.set(Vec::with_capacity(self.len() + 8)); n }
-    /// Adds a row after the others.
+    /// A copy of this leaf to change.
+    pub fn draft(&self) -> Res<Node> { let mut n = Node { table: self.table, leaf: self.leaf, right: self.right, room: self.room, data: Vec::with_capacity(self.data.len().max(self.room as usize * 2)), at: self.at.clone(), live: self.measure()?, keys: self.keys.clone(), asked: Flag::new(1) }; n.data.extend_from_slice(&self.data); Ok(n) }
+    /// Overwrites part of the record of a row, which begins at `from` in it.
     #[inline]
-    pub fn push(&mut self, id: i64, rec: &[u8]) {
+    pub fn poke(&mut self, i: usize, from: usize, b: &[u8]) -> Res<()> { let r = self.raw(i)?; self.data[r.body + from..r.body + from + b.len()].copy_from_slice(b); Ok(()) }
+    /// Another record for a row.
+    pub fn swap(&mut self, i: usize, rec: &[u8]) -> Res<()> {
+        let r = self.raw(i)?;
+        self.live -= self.weigh(&r);
         let mut head = [0u8; 18];
         let k = put_varint(rec.len() as u64, &mut head);
-        let k = k + put_varint(id as u64, &mut head[k..]);
-        self.add(self.len(), 0, order(id), &head[..k], rec);
+        let k = k + put_varint(r.key as u64, &mut head[k..]);
+        self.at[i] = self.data.len() as u32;
+        self.data.extend_from_slice(&head[..k]);
+        self.data.extend_from_slice(rec);
+        self.live += (k + rec.len()).max(4) as u32 + 2;
+        Ok(())
+    }
+    /// Takes out the rows in these places, which are in order.
+    pub fn without(&mut self, gone: &[usize]) -> Res<()> {
+        for i in gone { self.live -= self.weigh(&self.raw(*i)?) }
+        fn cut<T: Copy>(v: &mut Vec<T>, gone: &[usize]) { let Some(&first) = gone.first() else { return }; let (mut to, mut g) = (first, gone.iter().peekable()); for i in first..v.len() { if g.peek() == Some(&&i) { g.next(); } else { v[to] = v[i]; to += 1 } } v.truncate(to) }
+        cut(&mut self.at, gone);
+        if let Some(k) = self.keys.get_mut() { cut(k, gone) }
+        Ok(())
     }
     /// Is a record this long too long to stay in one piece?
     pub fn too_long(&self, n: usize) -> bool { n > self.room as usize - 35 }

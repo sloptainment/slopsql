@@ -16,7 +16,7 @@ type Go<'s> = &'s mut dyn FnMut(&mut Run) -> Res<bool>;
 type Map<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<crate::earley::Fx>>;
 
 /// Everything one statement needs while it runs.
-pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, partners: HashMap<usize, HashSet<usize>>, pub lay: Vec<(u64, u32)>, open: Vec<u32>, /** buffers */ pub lay2: Vec<(u64, u32)>, pub rec: Vec<u8>, pub out: Vec<u8>, pub spare: (Vec<Cell>, Vec<Cell>) }
+pub struct Run<'c> { pub c: &'c mut Conn, pub regs: Vec<Cell>, pub binds: Rc<[Cell]>, pub plans: Vec<Rc<CtePlan>>, ctes: Map<usize, Rc<Vec<Row>>>, subs: Map<usize, Rc<Vec<Row>>>, sets: Map<usize, Rc<(HashSet<Vec<u8>>, bool)>>, hashes: Map<usize, Rc<Hash>>, depth: usize, /** sources that are queries and were read before */ seen: HashSet<usize>, /** the statement writes, so what a query gives once has to be kept from the start */ pub changing: bool, partners: HashMap<usize, HashSet<usize>>, pub lay: Vec<(u64, u32)>, open: Vec<u32>, /** new numbers for a record: where, and their bytes */ pub poke: Vec<(usize, [u8; 8], usize)>, /** buffers */ pub lay2: Vec<(u64, u32)>, pub rec: Vec<u8>, pub out: Vec<u8>, pub spare: (Vec<Cell>, Vec<Cell>) }
 struct Hash { /** the table it is from */ table: Option<(usize, u32)>, rows: Vec<Row>, index: HashMap<Vec<u8>, Vec<u32>> }
 
 pub fn sort_cmp(a: &Cell, b: &Cell, desc: bool, first: bool, c: Collation) -> Ordering {
@@ -28,7 +28,7 @@ fn logic(b: Option<bool>) -> Cell { b.map_or(Null, int) }
 pub fn as_rowid(c: &Cell) -> Option<i64> { match soften(c.clone(), Some(Aff::Numeric)) { Int(i) => Some(i), Real(f) => whole(f), _ => None } }
 
 impl<'c> Run<'c> {
-    pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { Run { c, regs: vec![Null; regs], binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, partners: HashMap::new(), lay: vec![], open: vec![], lay2: vec![], rec: vec![], out: vec![], spare: Default::default() } }
+    pub fn new(c: &'c mut Conn, regs: usize, binds: Rc<[Cell]>, plans: Vec<Rc<CtePlan>>) -> Run<'c> { Run { c, regs: vec![Null; regs], binds, plans, ctes: Map::default(), subs: Map::default(), sets: Map::default(), hashes: Map::default(), depth: 0, seen: HashSet::new(), changing: false, partners: HashMap::new(), lay: vec![], open: vec![], poke: vec![], lay2: vec![], rec: vec![], out: vec![], spare: Default::default() } }
 
     // ---- expressions ----
 
@@ -572,6 +572,53 @@ impl<'c> Run<'c> {
     }
     #[allow(clippy::type_complexity)]
     pub fn bounds(&mut self, l: &Level) -> Res<Option<(Option<i64>, Option<i64>)>> { if let Access::RowidRange(lo, hi, _) = &l.access { self.edges(lo, hi) } else { Ok(Some((None, None))) } }
+    /// If a query only takes columns out of a table, hands over records made straight from those
+    /// of the table. `false`: it is not such a query.
+    pub fn records(&mut self, s: &Sel, aff: &[Aff], f: &mut dyn FnMut(&mut Run, &[u8]) -> Res<()>) -> Res<bool> {
+        let Body::Core(c) = &s.body else { return Ok(false) };
+        let [l] = &c.levels[..] else { return Ok(false) };
+        let Source::Table(t) = &l.src else { return Ok(false) };
+        if c.group.is_some() || !c.wins.is_empty() || c.distinct || !c.extra.is_empty() || !s.order.is_empty() || s.limit.is_some() || s.offset.is_some() || c.values.is_some() || t.clustered.is_some() || t.generated() || l.left || l.right || !matches!(l.access, Access::Scan(false)) { return Ok(false) }
+        // where each column is: a place in the record, or the row id
+        let mut from = vec![];
+        for (x, a) in c.out.iter().zip(aff) {
+            let X::Reg(r) = x else { return Ok(false) };
+            let Some(k) = r.checked_sub(l.base).filter(|k| *k <= l.width) else { return Ok(false) };
+            if k == l.width || Some(k) == t.alias { from.push(None) } else { let Some(p) = t.stored.iter().position(|c| *c == k).filter(|_| t.cols[k].aff == *a) else { return Ok(false) }; from.push(Some(p)) }
+        }
+        for x in &c.pre { if !self.holds(x)? { return Ok(true) } }
+        let (with, n) = (self.quick(l)?, t.stored.len());
+        let (mut cur, mut lay, mut open, mut out) = (Cursor::new(), vec![(0, 0); n], vec![], vec![]);
+        cur.first(&mut self.c.dbs[t.db].file, t.root)?;
+        let old = self.c.dbs[t.db].file.old_records();
+        while let Some((leaf, _)) = cur.leaf() {
+            for i in 0..leaf.len() {
+                let id = leaf.id(i)?;
+                let whole;
+                let rec = match leaf.cell(i)? { Some(r) => r.1, None => { whole = self.c.dbs[t.db].file.get(t.root, id)?.unwrap_or_default(); &whole } };
+                let k = layout(rec, &mut lay)?;
+                open.clear();
+                if !Self::passes(l, &with, self.c.world.case, rec, &lay[..k], &mut open) { continue }
+                if !open.is_empty() || !l.tests.is_empty() || !l.on.is_empty() || k < n {
+                    Self::unpack(&mut self.regs[l.base..], &l.slots, rec, &lay[..k.min(l.slots.len())]);
+                    self.complete(l, &l.slots, t, k.min(l.slots.len()), id)?;
+                    if !self.settle_open(l, &open)? { continue }
+                    let mut pass = true;
+                    for x in l.on.iter().chain(&l.tests) { if pass && !self.holds(x)? { pass = false } }
+                    if !pass { continue }
+                }
+                out.clear();
+                if k < n { let v: Vec<Cell> = c.out.iter().map(|x| self.eval(x)).collect::<Res<_>>()?; crate::sqlite::encode_into(v.iter(), false, &mut out) } else {
+                    let rowid = Int(id);
+                    let _ = old;
+                    crate::sqlite::compose(rec, &lay, from.iter().map(|p| match p { Some(p) => crate::sqlite::Piece::Column(*p), None => crate::sqlite::Piece::Value(&rowid) }), false, &mut out);
+                }
+                f(self, &out)?;
+            }
+            cur.next_leaf(&mut self.c.dbs[t.db].file)?;
+        }
+        Ok(true)
+    }
     fn read_table(&mut self, l: &Level, t: &Rc<Table>, f: Go) -> Res<bool> {
         match &l.access {
             Access::Scan(rev) => self.walk(l, &l.slots, t, None, None, *rev, f),
