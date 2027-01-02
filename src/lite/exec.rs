@@ -61,7 +61,7 @@ impl<'c> Run<'c> {
     }
     /// The value of sums and the like of integers. `None` if it is anything else.
     #[inline]
-    fn whole(&self, x: &X) -> Option<i64> {
+    pub fn whole(&self, x: &X) -> Option<i64> {
         match x {
             X::Reg(r) => if let Int(i) = self.regs[*r] { Some(i) } else { None },
             X::Lit(Int(i)) => Some(*i),
@@ -389,6 +389,11 @@ impl<'c> Run<'c> {
         if let Access::Hash(keys) = &l.access { return self.read_hash(l, keys, f) }
         match &l.src {
             Source::Table(t) => self.read_table(l, t, f),
+            Source::Cte(id) if !self.ctes.contains_key(id) && self.seen.insert(usize::MAX - id) && self.plans.iter().any(|p| p.id == *id && p.chain().is_some()) => {
+                let p = self.plans.iter().find(|p| p.id == *id).cloned().expect("just seen");
+                let (b, w, mut i) = (l.base, l.width, 0);
+                self.follow(&p, &mut |run, r| { i += 1; run.regs[b..b + w].clone_from_slice(r); run.to_reals(l); run.regs[b + w] = Int(i); f(run) })
+            }
             _ => {
                 // one source that is a query can hand over its rows as they come
                 let rows = match self.stored(l)? { Some(r) => r, None => {
@@ -412,10 +417,33 @@ impl<'c> Run<'c> {
             Source::Table(_) => unreachable!(),
         }))
     }
+    /// A recursive query whose steps only look at the row before: each row goes to `sink`, and then leads to others.
+    fn follow(&mut self, p: &CtePlan, sink: Sink) -> Res<bool> {
+        let (c, l) = p.chain().expect("checked");
+        let mut queue = std::collections::VecDeque::new();
+        for (_, c) in &p.first { self.core(c, &mut |_, r| { queue.extend(r.iter().cloned()); Ok(true) })?; }
+        let mut row = vec![Null; l.width];
+        'rows: while !queue.is_empty() {
+            for (x, v) in row.iter_mut().zip(queue.drain(..l.width)) { *x = v }
+            if !sink(self, &row)? { return Ok(false) }
+            self.regs[l.base..l.base + l.width].swap_with_slice(&mut row);
+            self.to_reals(l);
+            self.regs[l.base + l.width] = Int(1);
+            for x in c.pre.iter().chain(&l.on).chain(&l.tests) { if !self.holds(x)? { continue 'rows } }
+            for x in &c.out { let v = self.eval(x)?; queue.push_back(v) }
+        }
+        Ok(true)
+    }
     fn cte(&mut self, id: usize) -> Res<Rc<Vec<Row>>> {
         if let Some(r) = self.ctes.get(&id) { return Ok(r.clone()) }
         let Some(p) = self.plans.iter().find(|p| p.id == id).cloned() else { return fail("a WITH query has no plan") };
         let mut out: Vec<Row> = vec![];
+        if p.chain().is_some() {
+            self.follow(&p, &mut |_, r| { out.push(r.into()); if out.len() > 100_000_000 { return fail("a recursive query made too many rows") } Ok(true) })?;
+            let r = Rc::new(out);
+            self.ctes.insert(id, r.clone());
+            return Ok(r);
+        }
         for (_, c) in &p.first { self.core(c, &mut |_, r| { out.push(r.into()); Ok(true) })?; }
         if !p.step.is_empty() {
             let all = p.step.iter().all(|s| s.0 == Compound::UnionAll);
@@ -654,13 +682,16 @@ impl<'c> Run<'c> {
         let (with, n) = (self.quick(l)?, t.stored.len());
         let (mut cur, mut lay, mut open, mut out) = (Cursor::new(), vec![(0, 0); n], vec![], vec![]);
         cur.first(&mut self.c.dbs[t.db].file, t.root)?;
-        let old = self.c.dbs[t.db].file.old_records();
+        // columns that stay beside each other are copied together
+        let mut runs: Vec<Option<(usize, usize)>> = vec![];
+        for p in &from { match (p, runs.last_mut()) { (Some(p), Some(Some((_, y)))) if *y == *p => *y += 1, (Some(p), _) => runs.push(Some((*p, p + 1))), (None, _) => runs.push(None) } }
+        let bare = l.quick.is_empty() && l.tests.is_empty() && l.on.is_empty();
         while let Some((leaf, _)) = cur.leaf() {
             for i in 0..leaf.len() {
-                let id = leaf.id(i)?;
-                let whole;
-                let rec = match leaf.cell(i)? { Some(r) => r.1, None => { whole = self.c.dbs[t.db].file.get(t.root, id)?.unwrap_or_default(); &whole } };
+                let (id, whole);
+                let rec = match leaf.cell(i)? { Some(r) => { id = r.0; r.1 } None => { id = leaf.id(i)?; whole = self.c.dbs[t.db].file.get(t.root, id)?.unwrap_or_default(); &whole } };
                 let k = layout(rec, &mut lay)?;
+                if bare && k == n { out.clear(); if crate::sqlite::copy_runs(rec, &lay, &runs, id, &mut out) { f(self, &out)?; continue } }
                 open.clear();
                 if !Self::passes(l, &with, self.c.world.case, rec, &lay[..k], &mut open) { continue }
                 if !open.is_empty() || !l.tests.is_empty() || !l.on.is_empty() || k < n {
@@ -674,7 +705,6 @@ impl<'c> Run<'c> {
                 out.clear();
                 if k < n { let v: Vec<Cell> = c.out.iter().map(|x| self.eval(x)).collect::<Res<_>>()?; crate::sqlite::encode_into(v.iter(), false, &mut out) } else {
                     let rowid = Int(id);
-                    let _ = old;
                     crate::sqlite::compose(rec, &lay, from.iter().map(|p| match p { Some(p) => crate::sqlite::Piece::Column(*p), None => crate::sqlite::Piece::Value(&rowid) }), false, &mut out);
                 }
                 f(self, &out)?;
@@ -991,6 +1021,101 @@ impl Sorter {
     }
 }
 
+/// What a query takes out of each row, if it does nothing but look rows up by key: a place in the record, and whether it holds floats.
+#[derive(Debug, Clone, Copy)]
+pub enum Take { Id, Col(usize, bool) }
+impl Level {
+    /// Is this the condition that gave the row id the row was looked up by?
+    pub fn found_by(&self, x: &X, alias: Option<usize>) -> bool {
+        let (Access::Rowid(id), X::Cmp(Op::Eq, a, b, ..)) = (&self.access, x) else { return false };
+        let is_id = |x: &X| matches!(x, X::Reg(r) if *r == self.base + self.width || alias.is_some_and(|a| *r == self.base + a));
+        let same = |x: &X| match (x, id) { (X::Bind(a), X::Bind(b)) => a == b, (X::Lit(Int(a)), X::Lit(Int(b))) => a == b, _ => false };
+        is_id(a) && same(b) || is_id(b) && same(a)
+    }
+}
+impl Sel {
+    pub fn takes(&self) -> Option<Box<[Take]>> {
+        let Body::Core(c) = &self.body else { return None };
+        let [l] = &c.levels[..] else { return None };
+        let Source::Table(t) = &l.src else { return None };
+        let ready = |x: &X| matches!(x, X::Bind(_) | X::Lit(_));
+        let by_key = match &l.access { Access::Rowid(x) => ready(x), Access::Index { eq, lo: None, hi: None, rev: false, covers: false, .. } => eq.iter().all(|p| matches!(p, Probe::One(x, ..) if ready(x))), _ => false };
+        if !by_key || t.clustered.is_some() || !self.order.is_empty() || self.limit.is_some() || self.offset.is_some() || c.values.is_some() || c.group.is_some() || !c.wins.is_empty() || c.distinct || !c.pre.is_empty() || !c.extra.is_empty() || l.left || l.right || !l.on.is_empty() || !l.tests.iter().all(|x| l.found_by(x, t.alias)) || !l.made.is_empty() || !l.quick.iter().all(|q| ready(&q.with)) { return None }
+        c.out.iter().map(|x| {
+            let X::Reg(r) = x else { return None };
+            let c = r.checked_sub(l.base).filter(|c| *c <= l.width)?;
+            if c == l.width || Some(c) == t.alias { return Some(Take::Id) }
+            t.stored.iter().position(|s| *s == c).map(|p| Take::Col(p, t.cols[c].aff == Aff::Real))
+        }).collect()
+    }
+}
+/// Looks rows up by key and makes them straight from their records. `false`: this needs the long way after all.
+pub fn look_up(c: &mut Conn, s: &Sel, take: &[Take], binds: &[Cell], out: &mut Vec<Row>) -> Res<bool> {
+    let Body::Core(core) = &s.body else { return Ok(false) };
+    let l = &core.levels[0];
+    let Source::Table(t) = &l.src else { return Ok(false) };
+    let get = |x: &X| match x { X::Bind(i) => binds.get(*i).cloned().unwrap_or(Null), X::Lit(c) => c.clone(), _ => Null };
+    let with: Vec<Cell> = l.quick.iter().map(|q| soften(get(&q.with), q.aff)).collect();
+    let most = take.iter().map(|t| if let Take::Col(p, _) = t { p + 1 } else { 0 }).chain(l.quick.iter().map(|q| q.at + 1)).max().unwrap_or(0);
+    if most > 64 { return Ok(false) }
+    let (mut lay, mut open, case) = ([(0, 0); 64], vec![], c.world.case);
+    // a row, if it passes; or nothing if that takes more than its record
+    let mut make = |id: i64, d: &[u8]| -> crate::sqlite::Res<Option<Option<Row>>> {
+        let n = layout(d, &mut lay[..most])?;
+        if n < most { return Ok(None) }
+        if !with.is_empty() { let y = Run::passes(l, &with, case, d, &lay[..n], &mut open); if !y { return Ok(Some(None)) } if !open.is_empty() { return Ok(None) } }
+        Ok(Some(Some(take.iter().map(|t| match t {
+            Take::Id => Int(id),
+            Take::Col(p, real) => { let d = body(d, lay[*p]); match whole_number(lay[*p].0, d) { Some(i) => if *real { Real(i as f64) } else { Int(i) }, None => value(lay[*p].0, d) } }
+        }).collect())))
+    };
+    let file = &mut c.dbs[t.db].file;
+    match &l.access {
+        Access::Rowid(x) => {
+            let Some(id) = (match get(x) { Int(i) => Some(i), c => as_rowid(&c) }) else { return Ok(true) };
+            match file.look_up(t.root, id, |d| make(id, d))? { None | Some(Some(None)) => {} Some(None) => return Ok(false), Some(Some(Some(r))) => out.push(r) }
+            Ok(true)
+        }
+        Access::Index { ix, eq, .. } => {
+            let mut key = Vec::with_capacity(eq.len());
+            for p in eq { let Probe::One(x, a, null) = p else { return Ok(false) }; let v = soften(get(x), *a); if matches!(v, Null) && !null { return Ok(true) } key.push(v) }
+            let mut cur = Cursor::new();
+            cur.seek_key(file, ix.root, &key, &ix.parts, false)?;
+            let (mut ids, mut places): (Vec<i64>, Vec<_>) = (Vec::with_capacity(32), Vec::with_capacity(32));
+            while cur.valid() {
+                let Some((node, mut i, end)) = cur.stretch(&key, &ix.parts)? else { out.clear(); return Ok(false) };
+                let more = end == node.len() || !node.is_leaf() && end > i;
+                while i < end {
+                    let to = end.min(i + 32);
+                    ids.clear();
+                    for k in i..to { ids.push(file.see(&node, k, last)?.unwrap_or(0)) }
+                    i = to;
+                    file.look_up_all(t.root, &ids, &mut places)?;
+                    for (id, p) in ids.iter().zip(&places) {
+                        let Some((n, k)) = p else { return Err(Fault { code: 11, message: format!("database disk image is malformed: index {} has a row that is not in the table", ix.name), how: None }.into()) };
+                        match file.see(n, *k, |d| make(*id, d))? { None => { out.clear(); return Ok(false) } Some(Some(r)) => out.push(r), Some(None) => {} }
+                    }
+                }
+                if !more { break }
+                cur.skip_to(end - 1);
+                cur.next(file)?;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+impl CtePlan {
+    /// The step of a recursive query, if it is only about one row at a time and says the same each time.
+    fn chain(&self) -> Option<(&Core_, &Level)> {
+        let [(Compound::UnionAll, c)] = &self.step[..] else { return None };
+        let [l] = &c.levels[..] else { return None };
+        let plain = matches!(l.src, Source::Cte(id) if id == self.id) && matches!(l.access, Access::Scan(_)) && !l.left && !l.right && c.values.is_none() && c.group.is_none() && c.wins.is_empty() && !c.distinct && self.order.is_empty() && self.limit.is_none() && self.offset.is_none();
+        (plain && !c.out.iter().chain(&c.pre).chain(&l.tests).chain(&l.on).any(shaky)).then_some((c, l))
+    }
+}
+
 /// Is a query about rows with certain keys, and nothing is read whole?
 pub fn few(c: &Core_) -> bool { c.values.is_none() && !c.levels.is_empty() && c.levels.iter().all(|l| match &l.access { Access::Rowid(_) => true, Access::Index { eq, .. } => !eq.is_empty(), _ => false }) }
 impl Sel { pub fn short(&self) -> bool { matches!(&self.body, Body::Core(c) if few(c)) } }
@@ -1006,7 +1131,7 @@ fn digits<'b>(c: &Cell, b: &'b mut [u8; 20]) -> Option<&'b [u8]> {
 pub fn binary(op: Op, a: &Cell, b: &Cell) -> Cell {
     if matches!(a, Null) || matches!(b, Null) { return Null }
     match op {
-        Op::Concat => { let (mut p, mut q) = ([0; 20], [0; 20]); let (x, y) = (digits(a, &mut p), digits(b, &mut q)); let (x, y) = (match x { Some(x) => x.into(), None => bytes(a) }, match y { Some(y) => y.into(), None => bytes(b) }); let mut v = Vec::with_capacity(x.len() + y.len()); v.extend_from_slice(&x); v.extend_from_slice(&y); Text(v.into()) }
+        Op::Concat => { let (mut p, mut q) = ([0; 20], [0; 20]); let (x, y) = (digits(a, &mut p), digits(b, &mut q)); let (x, y) = (match x { Some(x) => x.into(), None => bytes(a) }, match y { Some(y) => y.into(), None => bytes(b) }); if x.len() + y.len() <= 64 { let mut v = [0; 64]; v[..x.len()].copy_from_slice(&x); v[x.len()..x.len() + y.len()].copy_from_slice(&y); return Text(v[..x.len() + y.len()].into()) } let mut v = Vec::with_capacity(x.len() + y.len()); v.extend_from_slice(&x); v.extend_from_slice(&y); Text(v.into()) }
         Op::BitAnd | Op::BitOr | Op::Shl | Op::Shr => {
             let (x, mut n) = (to_int(a), to_int(b));
             Int(match op { Op::BitAnd => x & n, Op::BitOr => x | n, _ => { let mut left = op == Op::Shl; if n < 0 { left = !left; n = n.saturating_neg() } if n >= 64 { if left || x >= 0 { 0 } else { -1 } } else if left { ((x as u64) << n) as i64 } else { x >> n } } })

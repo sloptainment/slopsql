@@ -167,6 +167,28 @@ pub fn encode(v: &[Cell], old: bool) -> Vec<u8> { let mut o = vec![]; encode_int
 /// The same, after what is in `out`.
 #[inline]
 pub fn encode_into<'c>(v: impl Iterator<Item = &'c Cell> + Clone, old: bool, out: &mut Vec<u8>) {
+    // mostly every type takes one byte, and there are not too many
+    let (at, mut n, mut size, mut short) = (out.len(), 0, 0, true);
+    let mut types = [0u8; 64];
+    for c in v.clone() { let (t, k) = kind(c, old); if t > 127 || n > 62 { short = false; break } types[n] = t as u8; n += 1; size += k }
+    if short {
+        out.resize(at + 1 + n + size + 8, 0);
+        let b = &mut out[at..];
+        b[0] = n as u8 + 1;
+        b[1..=n].copy_from_slice(&types[..n]);
+        let mut i = n + 1;
+        for (c, t) in v.zip(&types) {
+            match c {
+                Null => {}
+                // what is past the end of a number is written over, or cut off at the end
+                Int(x) => { let k = SIZES[*t as usize] as usize; if k > 0 { b[i..i + 8].copy_from_slice(&(x << (64 - 8 * k)).to_be_bytes()); i += k } }
+                Real(f) => { b[i..i + 8].copy_from_slice(&f.to_be_bytes()); i += 8 }
+                Text(s) | Blob(s) => { b[i..i + s.len()].copy_from_slice(s); i += s.len() }
+            }
+        }
+        out.truncate(at + 1 + n + size);
+        return;
+    }
     let (mut head, mut body) = (0, 0);
     for c in v.clone() { let (t, n) = kind(c, old); head += varint_len(t); body += n }
     let mut i = start(head, body, out);
@@ -208,6 +230,50 @@ pub fn compose<'c>(b: &[u8], lay: &[(u64, u32)], of: impl Iterator<Item = From<'
             From::Value(c) => { let (t, n) = kind(c, old); at += put_varint(t, &mut out[at..]); match c { Null => {} Int(x) => out.extend_from_slice(&x.to_be_bytes()[8 - n..]), Real(f) => out.extend_from_slice(&f.to_be_bytes()), Text(s) | Blob(s) => out.extend_from_slice(s) } }
         }
     }
+}
+/// The type of a column and where it begins.
+#[inline]
+pub fn find_column(b: &[u8], col: usize) -> Res<Option<(u64, usize)>> {
+    let (head, mut i) = match b.first() { Some(c) if *c < 128 => (*c as usize, 1), _ => { let (h, k) = varint(b)?; (h as usize, k) } };
+    let mut at = head;
+    for c in 0.. {
+        if i >= head || i >= b.len() { return Ok(None) }
+        let t = if b[i] < 128 { i += 1; b[i - 1] as u64 } else { let (t, k) = varint(&b[i..])?; i += k; t };
+        if c == col { return if at + length(t) > b.len() { corrupt("a value runs past its record") } else { Ok(Some((t, at))) } }
+        at += length(t);
+    }
+    Ok(None)
+}
+/// Writes a record made of the row id, where a run is `None`, and of columns from one to another of a
+/// record. `false` if that is not a simple one; `lay` is from `layout`, for all of its columns.
+#[inline]
+pub fn copy_runs(b: &[u8], lay: &[(u64, u32)], runs: &[Option<(usize, usize)>], id: i64, out: &mut Vec<u8>) -> bool {
+    // is every type one byte?
+    if b.first().is_none_or(|h| *h as usize != lay.len() + 1) || lay.len() > 120 { return false }
+    let rowid = Int(id);
+    let (t, k) = kind(&rowid, false);
+    let end = |i: usize| lay[i].1 as usize + length(lay[i].0);
+    let (mut head, mut size) = (1, 0);
+    for r in runs { match r { None => { head += 1; size += k } Some((x, y)) => { head += y - x; size += end(y - 1) - lay[*x].1 as usize } } }
+    if head > 127 { return false }
+    let at = out.len();
+    out.resize(at + head + size, 0);
+    let o = &mut out[at..];
+    o[0] = head as u8;
+    let (mut h, mut p) = (1, head);
+    for r in runs {
+        match r {
+            None => { o[h] = t as u8; h += 1; o[p..p + k].copy_from_slice(&id.to_be_bytes()[8 - k..]); p += k }
+            Some((x, y)) => {
+                o[h..h + y - x].copy_from_slice(&b[1 + x..1 + y]);
+                h += y - x;
+                let d = &b[lay[*x].1 as usize..end(y - 1)];
+                o[p..p + d.len()].copy_from_slice(d);
+                p += d.len();
+            }
+        }
+    }
+    true
 }
 /// Writes a record that is another but for some columns. `lay` is from `layout`, for all of them.
 pub fn patch<'c>(b: &[u8], lay: &[(u64, u32)], new: impl Fn(usize) -> Option<&'c Cell>, old: bool, out: &mut Vec<u8>) {

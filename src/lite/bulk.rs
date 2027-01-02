@@ -12,8 +12,12 @@ pub struct One { pub key: Vec<Cell>, pub accs: Vec<Acc>, pub late: Vec<Vec<(Vec<
 /// Where a value is in a record: a column, or the row id.
 #[derive(Clone, Copy, PartialEq)]
 enum At { Col(usize), Id }
+/// The registers of a source: where they start, how many there are, and the column for each place in its records.
+#[derive(Clone, Copy)]
+pub struct Where<'s> { pub base: usize, pub width: usize, pub slots: &'s [(usize, bool)] }
+impl Level { pub fn there(&self) -> Where<'_> { Where { base: self.base, width: self.width, slots: &self.slots } } }
 /// Where a register of a source is in its records.
-fn place(l: &Level, t: &schema::Table, index: Option<usize>, x: &X) -> Option<At> {
+fn place(l: Where, t: &schema::Table, index: Option<usize>, x: &X) -> Option<At> {
     let X::Reg(r) = x else { return None };
     let c = r.checked_sub(l.base).filter(|c| *c <= l.width)?;
     if c == l.width || Some(c) == t.alias { return Some(index.map_or(At::Id, At::Col)) }
@@ -28,7 +32,7 @@ impl Bar {
         let Source::Table(t) = &l.src else { return None };
         if t.clustered.is_some() || l.left || l.right || c.group.is_some() || !c.wins.is_empty() || c.distinct || !l.on.is_empty() || !l.tests.is_empty() || !matches!(l.access, Access::Scan(false) | Access::RowidRange(_, _, false)) { return None }
         if !c.out.iter().chain(&c.extra).all(|x| matches!(x, X::Reg(_) | X::Lit(_))) { return None }
-        Some(Bar { level: l.id, at: place(l, t, None, c.out.iter().chain(&c.extra).nth(x)?)?, desc, last: None, cols: [vec![]], ids: vec![] })
+        Some(Bar { level: l.id, at: place(l.there(), t, None, c.out.iter().chain(&c.extra).nth(x)?)?, desc, last: None, cols: [vec![]], ids: vec![] })
     }
     /// Reads the column out of a page. `false`: it does not only hold whole numbers.
     pub fn read(&mut self, n: &Node, a: usize, b: usize) -> Res<bool> {
@@ -42,6 +46,102 @@ impl Bar {
         let v = if self.at == At::Id { &self.ids } else { &self.cols[0] };
         let Some(w) = self.last else { return k };
         k + if self.desc { v[k..].iter().position(|x| *x >= w) } else { v[k..].iter().position(|x| *x <= w) }.unwrap_or(v.len() - k)
+    }
+}
+/// Whole numbers for each row of a page, or one for all of them.
+enum Nums<'d> { One(i64), Some(&'d [i64]), Many(Vec<i64>) }
+impl Nums<'_> { fn at(&self, i: usize) -> i64 { match self { Nums::One(x) => *x, Nums::Some(v) => v[i], Nums::Many(v) => v[i] } } }
+/// Columns read from a page, to work out expressions for all rows at once.
+#[derive(Default)]
+pub struct Sheet { /** which registers are which columns; the row id is the one past them */ regs: Vec<(usize, usize)>, pub want: Vec<usize>, pub cols: Vec<Vec<i64>>, pub ids: Vec<i64> }
+impl Sheet {
+    /// What it takes to work these out. `None`: they are not that simple.
+    pub fn plan(l: Where, t: &schema::Table, index: Option<usize>, all: &[&X]) -> Option<Sheet> {
+        let mut regs: Vec<(usize, At)> = vec![];
+        let mut ok = true;
+        for x in all {
+            walk(x, &mut |x| match x {
+                X::Reg(r) => match place(l, t, index, x) { Some(a) => if !regs.iter().any(|q| q.0 == *r) { regs.push((*r, a)) }, None => ok = false },
+                X::Lit(Int(_)) | X::Bind(_) | X::And(..) | X::Or(..) | X::Bin(Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Rem | Op::BitAnd | Op::BitOr, ..) => {}
+                X::Cmp(Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge, _, _, aff, _) if *aff != Some(Aff::Text) => {}
+                _ => ok = false,
+            });
+        }
+        if !ok { return None }
+        let mut want: Vec<usize> = regs.iter().filter_map(|q| if let At::Col(c) = q.1 { Some(c) } else { None }).collect();
+        want.sort_unstable();
+        want.dedup();
+        let regs = regs.iter().map(|(r, a)| (*r, match a { At::Col(c) => want.binary_search(c).expect("listed"), At::Id => want.len() })).collect();
+        Some(Sheet { regs, cols: vec![vec![]; want.len()], want, ids: vec![] })
+    }
+    /// Reads the rows from `a` to `b`. `false`: not all of it is whole numbers.
+    pub fn read(&mut self, n: &Node, a: usize, b: usize) -> Res<bool> {
+        for c in &mut self.cols { c.clear() }
+        self.ids.clear();
+        let ids = self.regs.iter().any(|r| r.1 == self.want.len());
+        Ok(n.pull(a..b, &self.want, &mut self.cols, ids.then_some(&mut self.ids))?)
+    }
+    /// Works an expression out for `n` rows. `None`: something did not fit, or had no value.
+    fn calc<'s>(&'s self, x: &X, binds: &[Cell], n: usize) -> Option<Nums<'s>> {
+        let two = |a: &X, b: &X, f: &dyn Fn(&[i64], &[i64], &mut [i64]) -> bool| -> Option<Nums<'s>> {
+            let (a, b) = (self.calc(a, binds, n)?, self.calc(b, binds, n)?);
+            let (mut p, mut q, mut out) = ([0; 64], [0; 64], vec![0; n]);
+            let mut fine = true;
+            for (k, o) in out.chunks_mut(64).enumerate() {
+                let (i, m) = (k * 64, o.len());
+                for (v, w) in [(&a, &mut p), (&b, &mut q)] { match v { Nums::One(x) => if k == 0 { w.fill(*x) }, Nums::Some(v) => w[..m].copy_from_slice(&v[i..i + m]), Nums::Many(v) => w[..m].copy_from_slice(&v[i..i + m]) } }
+                fine &= f(&p[..m], &q[..m], o);
+            }
+            fine.then_some(Nums::Many(out))
+        };
+        macro_rules! each { ($a:expr, $b:expr, $f:expr) => { two($a, $b, &|p, q, o| { for ((x, y), z) in p.iter().zip(q).zip(o) { *z = $f(*x, *y) } true }) } }
+        macro_rules! over { ($a:expr, $b:expr, $f:ident) => { two($a, $b, &|p, q, o| { let mut bad = false; for ((x, y), z) in p.iter().zip(q).zip(o) { let (v, b) = x.$f(*y); *z = v; bad |= b } !bad }) } }
+        match x {
+            X::Lit(Int(i)) => Some(Nums::One(*i)),
+            X::Bind(i) => if let Some(Int(i)) = binds.get(*i) { Some(Nums::One(*i)) } else { None },
+            X::Reg(r) => { let k = self.regs.iter().find(|q| q.0 == *r)?.1; Some(Nums::Some(if k == self.want.len() { &self.ids } else { &self.cols[k] })) }
+            X::Bin(Op::Add, a, b) => over!(a, b, overflowing_add),
+            X::Bin(Op::Sub, a, b) => over!(a, b, overflowing_sub),
+            X::Bin(Op::Mul, a, b) => over!(a, b, overflowing_mul),
+            X::Bin(op @ (Op::Div | Op::Rem), a, b) => {
+                let rem = *op == Op::Rem;
+                two(a, b, &|p, q, o| {
+                    // by one power of two, as `id % 2` often is
+                    if rem && q[0] > 0 && q[0] & (q[0] - 1) == 0 && q.iter().all(|y| *y == q[0]) { let m = q[0] - 1; for (x, z) in p.iter().zip(o) { let s = x >> 63; *z = ((x ^ s) - s & m ^ s) - s } return true }
+                    for ((x, y), z) in p.iter().zip(q).zip(o) { if *y == 0 || (*x == i64::MIN && *y == -1) { return false } *z = if (x | y) as u64 >> 32 == 0 { if rem { (*x as u32 % *y as u32) as i64 } else { (*x as u32 / *y as u32) as i64 } } else if rem { x % y } else { x / y } }
+                    true
+                })
+            }
+            X::Bin(Op::BitAnd, a, b) => each!(a, b, |x: i64, y: i64| x & y),
+            X::Bin(Op::BitOr, a, b) => each!(a, b, |x: i64, y: i64| x | y),
+            X::And(a, b) => each!(a, b, |x: i64, y: i64| (x != 0 && y != 0) as i64),
+            X::Or(a, b) => each!(a, b, |x: i64, y: i64| (x != 0 || y != 0) as i64),
+            X::Cmp(op, a, b, ..) => match op {
+                Op::Eq => each!(a, b, |x: i64, y: i64| (x == y) as i64), Op::Ne => each!(a, b, |x: i64, y: i64| (x != y) as i64),
+                Op::Lt => each!(a, b, |x: i64, y: i64| (x < y) as i64), Op::Le => each!(a, b, |x: i64, y: i64| (x <= y) as i64),
+                Op::Gt => each!(a, b, |x: i64, y: i64| (x > y) as i64), _ => each!(a, b, |x: i64, y: i64| (x >= y) as i64),
+            },
+            _ => None,
+        }
+    }
+    /// The rows out of `n` that pass all tests. `false`: that takes looking at each.
+    pub fn pick(&self, tests: &[&X], binds: &[Cell], n: usize, out: &mut Vec<u32>) -> bool {
+        out.clear();
+        out.extend(0..n as u32);
+        for x in tests {
+            let Some(v) = self.calc(x, binds, n) else { return false };
+            let (mut k, m) = (0, out.len());
+            for j in 0..m { let i = out[j]; out[k] = i; k += (v.at(i as usize) != 0) as usize }
+            out.truncate(k);
+        }
+        true
+    }
+    /// An expression for all `n` rows.
+    pub fn values(&self, x: &X, binds: &[Cell], n: usize, out: &mut Vec<i64>) -> bool {
+        let Some(v) = self.calc(x, binds, n) else { return false };
+        out.clear();
+        match v { Nums::One(x) => out.resize(n, x), Nums::Some(v) => out.extend_from_slice(v), Nums::Many(v) => *out = v }
+        true
     }
 }
 /// How the pages are to be read.
@@ -58,7 +158,7 @@ impl Groups {
         let Source::Table(t) = &l.src else { return };
         if t.clustered.is_some() || l.left || l.right || !l.on.is_empty() || !l.tests.is_empty() || !l.made.is_empty() || g.first || g.keys.len() > 1 { return }
         let index = if let Access::Index { ix, covers, .. } = &l.access { if !covers { return } Some(ix.cols.len() - 1) } else if matches!(l.access, Access::Scan(false) | Access::RowidRange(_, _, false)) { None } else { return };
-        let at = |x: &X| place(l, t, index, x);
+        let at = |x: &X| place(l.there(), t, index, x);
         let key = match g.keys.first() { Some(k) => match at(k) { Some(k) => Some(k), None => return }, None => None };
         // only the key itself may be wanted from the rows
         if !c.keep.iter().all(|r| at(&X::Reg(*r)).is_some_and(|a| Some(a) == key)) { return }

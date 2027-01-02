@@ -53,7 +53,7 @@ pub struct Outcome { pub names: Rc<[String]>, pub rows: Vec<Row>, /** does it re
 pub struct Statement { sql: Rc<str>, prog: Option<Rc<Prog>> }
 
 enum Kind { Select(Sel), Insert(Box<dml::InsertPlan>), Change(Box<dml::ChangePlan>) }
-struct Prog { /** does it look at the schema table? */ schema: bool, /** could it fail halfway, with something written? */ careful: bool, kind: Kind, regs: usize, plans: Vec<Rc<CtePlan>>, names: Rc<[String]>, writes: Option<usize>, gen: u64 }
+struct Prog { /** does it look at the schema table? */ schema: bool, /** could it fail halfway, with something written? */ careful: bool, kind: Kind, regs: usize, plans: Vec<Rc<CtePlan>>, names: Rc<[String]>, writes: Option<usize>, gen: u64, /** for queries that only look rows up */ takes: Option<Box<[exec::Take]>> }
 
 /// A savepoint: its name, how many marks each database had if it was being written, how much was put off, and whether it began the transaction.
 struct Save { name: String, marks: Vec<Option<usize>>, later: usize, began: bool }
@@ -263,7 +263,8 @@ impl Conn {
         };
         let careful = match &kind { Kind::Select(_) => false, Kind::Insert(i) => p.c.insert_careful(i), Kind::Change(c) => p.c.change_careful(c) };
         let schema = p.looked_at.iter().any(|t| t.1 == 1);
-        Ok(Prog { schema, careful, kind, regs: p.regs, plans: std::mem::take(&mut p.cte_log), names: names.into(), writes, gen })
+        let takes = if let Kind::Select(s) = &kind { s.takes() } else { None };
+        Ok(Prog { takes, schema, careful, kind, regs: p.regs, plans: std::mem::take(&mut p.cte_log), names: names.into(), writes, gen })
     }
     fn data(&mut self, s: &Stmt, sql: &str, text: &str, binds: &[Cell]) -> Res<Outcome> {
         let p = Rc::new(self.compile(s, sql, None, 0, false, None)?);
@@ -276,6 +277,7 @@ impl Conn {
     fn ready(&mut self, p: &Prog) -> Res<()> { self.careful = p.careful; if let Some(d) = p.writes { self.writing(d)? } Ok(()) }
     fn run(&mut self, p: &Prog, binds: &[Cell]) -> Res<Outcome> {
         let mut o = Outcome { names: p.names.clone(), rows: vec![], is_query: !p.names.is_empty() };
+        if let (Some(t), Kind::Select(s)) = (&p.takes, &p.kind) { if exec::look_up(self, s, t, binds, &mut o.rows)? { return Ok(o) } }
         let n = self.start(p, vec![], binds.into(), &mut |_, r| { o.rows.push(r.into()); Ok(true) }).inspect_err(|e| if !matches!(p.kind, Kind::Select(_)) && !matches!(e.how, Some(Conflict::Fail)) { self.world.changes = 0 })?;
         if !matches!(p.kind, Kind::Select(_)) { self.world.changes = n; }
         Ok(o)

@@ -153,7 +153,7 @@ fn explicit(e: &Expr) -> Option<&str> {
 /// Is it never true if all of these registers are NULL?
 fn drops(x: &X, r: &std::ops::Range<usize>) -> bool { match x { X::And(a, b) => drops(a, r) || drops(b, r), X::Or(a, b) => drops(a, r) && drops(b, r), X::Null(true, a) => nullish(a, r), x => nullish(x, r) } }
 /// Could it give another answer next time, or none at all?
-fn shaky(x: &X) -> bool { let mut y = false; walk(x, &mut |x| match x { X::Fn(n, ..) => y |= !func::steady(n), X::Sub(s, _) | X::Exists(s) | X::InSel(_, _, s, _) => y |= !s.steady, X::Raise(..) => y = true, _ => {} }); y }
+pub fn shaky(x: &X) -> bool { let mut y = false; walk(x, &mut |x| match x { X::Fn(n, ..) => y |= !func::steady(n), X::Sub(s, _) | X::Exists(s) | X::InSel(_, _, s, _) => y |= !s.steady, X::Raise(..) => y = true, _ => {} }); y }
 
 fn err<T>(m: impl Into<String>) -> Res<T> { fail(m) }
 

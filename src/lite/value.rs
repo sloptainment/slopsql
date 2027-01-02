@@ -77,7 +77,11 @@ pub fn to_int(c: &Cell) -> i64 {
 pub fn truth(c: &Cell) -> Option<bool> { match c { Null => None, Int(i) => Some(*i != 0), Real(f) => Some(*f != 0.0), c => Some(to_real(c) != 0.0) } }
 
 /// Converts a value as a column of this affinity does when it is stored.
+#[inline(always)]
 pub fn apply(c: Cell, a: Aff) -> Cell {
+    match (a, &c) { (_, Null) | (Aff::Numeric | Aff::Integer | Aff::Blob, Int(_)) | (Aff::Text | Aff::Blob, Text(_)) => c, _ => apply_(c, a) }
+}
+fn apply_(c: Cell, a: Aff) -> Cell {
     match (a, &c) {
         (Aff::Text, Int(_) | Real(_)) => to_text(&c),
         (Aff::Numeric | Aff::Integer, Real(f)) => whole(*f).map_or(c, Int),

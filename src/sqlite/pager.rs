@@ -200,6 +200,9 @@ impl File {
         s.used = true;
         match &s.page { Page::Tree(n) => Ok(n), _ => unreachable!() }
     }
+    /// A b-tree page that is in memory.
+    #[inline]
+    pub(super) fn peek(&self, p: u32) -> Option<&Rc<Node>> { match self.pages.get(p) { Some(Slot { page: Page::Tree(n), .. }) => Some(n), _ => None } }
     #[cold]
     fn bring(&mut self, p: u32) -> Res<()> {
         let n = Node::read(Rc::unwrap_or_clone(self.raw(p)?), p, self.room)?;

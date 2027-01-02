@@ -99,7 +99,8 @@ impl Conn {
                 for r in rows { add(self, &r)? }
                 if let Some(super::Prog { kind: super::Kind::Select(s), regs, plans, .. }) = plan {
                     let (mut run, mut n) = (super::Run::new(self, regs, Rc::from([]), plans), 0);
-                    if !run.records(&s, &aff, &mut |run, rec| { n += 1; run.c.dbs[db].file.insert(root, n, rec).map_err(Into::into) })? { run.select(&s, &mut |run, r| { add(run.c, r)?; Ok(true) })? }
+                    let mut fill = run.c.dbs[db].file.fill();
+                    if run.records(&s, &aff, &mut |run, rec| { n += 1; run.c.dbs[db].file.fill_row(&mut fill, n, rec).map_err(Into::into) })? { run.c.dbs[db].file.filled(root, fill)? } else { run.select(&s, &mut |run, r| { add(run.c, r)?; Ok(true) })? }
                 }
                 self.reload(db)?;
             }

@@ -1,5 +1,6 @@
 //! INSERT, UPDATE and DELETE: constraints, conflicts, triggers and foreign keys.
 use super::ast::*;
+use super::bulk::{Sheet, Where};
 use super::exec::{as_rowid, Run, Sink};
 use super::plan::*;
 use super::schema::*;
@@ -17,7 +18,7 @@ pub struct Due { child: Rc<Table>, fk: usize, vals: Vec<Cell> }
 struct Keys { cols: Vec<X>, filter: Option<X> }
 /// What it takes to write to a table. `new` and `old` are where its rows go in the registers.
 pub struct Target { t: Rc<Table>, new: usize, old: usize, made: Vec<(usize, X)>, defaults: Vec<Option<X>>, checks: Vec<(String, X)>, new_keys: Vec<Keys>, old_keys: Vec<Keys>, /** reads a whole row into `old` */ whole: Level, /** no unique index, and rows have ids */ open: bool, /** for each foreign key: the table it refers to by row id */ elders: Vec<Option<u32>> }
-pub struct InsertPlan { to: Target, or: Option<Conflict>, from: Option<Sel>, /** for each column, its place in the source */ places: Vec<Option<usize>>, rowid: Option<usize>, upserts: Vec<UpsertPlan>, excluded: usize, ret: Option<Ret>, /** the source does not read the table, so rows can go in as they come */ stream: bool }
+pub struct InsertPlan { to: Target, or: Option<Conflict>, from: Option<Sel>, /** for each column, its place in the source */ places: Vec<Option<usize>>, rowid: Option<usize>, upserts: Vec<UpsertPlan>, excluded: usize, ret: Option<Ret>, /** the source does not read the table, so rows can go in as they come */ stream: bool, /** nothing about the table needs more than the values themselves */ direct: bool }
 struct UpsertPlan { /** the row id, or an index, or any */ on: Option<Option<usize>>, any: bool, set: Option<(Vec<(usize, X)>, Option<X>)> }
 pub struct ChangePlan { to: Target, or: Option<Conflict>, source: Core_, order: Vec<Sort>, limit: Option<X>, offset: Option<X>, /** `None` deletes; the last column is the row id */ set: Option<Vec<(usize, X)>>, /** evaluated while the source is read */ early: bool, ret: Option<Ret>, width: usize, lean: Option<Lean> }
 /// How to change rows one by one with no more than what the change is about.
@@ -136,7 +137,10 @@ impl Planner<'_> {
             upserts.push(UpsertPlan { on, any, set });
         }
         let ret = self.ret(&i.ret, &t, to.new, i.alias.as_ref(), frame)?;
-        Ok(InsertPlan { to, or: i.or, from, places, rowid, upserts, excluded, ret, stream })
+        let t = &to.t;
+        let direct = to.open && upserts.is_empty() && ret.is_none() && !t.auto && !t.strict && t.triggers.is_empty() && to.made.is_empty() && !t.generated() && to.checks.is_empty() && rowid.is_none() && places.iter().all(|p| p.is_some())
+            && to.new_keys.iter().all(|k| k.filter.is_none() && k.cols.iter().all(|x| matches!(x, X::Reg(_))));
+        Ok(InsertPlan { to, or: i.or, from, places, rowid, upserts, excluded, ret, stream, direct })
     }
     fn assigns(&mut self, a: &[Assign], t: &Table, s: &Scope) -> Res<Vec<(usize, X)>> {
         let mut out: Vec<(usize, X)> = vec![];
@@ -226,6 +230,9 @@ enum Act { Keep, Put, Drop, /** the same with other numbers in `poke` */ Poke }
 struct Adding { done: i64, given: Vec<Vec<Cell>>, /** a missing parent has to be found before the row goes in, as there is no way back */ early: bool, keys: Vec<Cell> }
 /// What became of a row that was to be added.
 enum Added { Yes, Skipped }
+
+/// Do all its foreign keys refer to row ids?
+fn to_elders(to: &Target) -> bool { to.elders.iter().all(|e| e.is_some()) }
 
 impl Run<'_> {
     // ---- storage, with a way back ----
@@ -424,7 +431,41 @@ impl Run<'_> {
         for g in st.given { sink(self, &g)?; }
         Ok(st.done)
     }
+    /// Adds a row whose values can go in as they are. `false`: it needs the long way.
+    fn insert_direct(&mut self, p: &InsertPlan, r: &[Cell], st: &mut Adding) -> Res<bool> {
+        let to = &p.to;
+        let t = &*to.t;
+        let value = |c: usize| &r[p.places[c].expect("checked")];
+        for (i, c) in t.cols.iter().enumerate() {
+            let fits = match (value(i), c.aff) { (Null, _) => c.not_null.is_none() && Some(i) != t.alias, (Int(_), a) => !matches!(a, Aff::Text | Aff::Real), (Text(_), a) => matches!(a, Aff::Text | Aff::Blob), (Real(_), a) => matches!(a, Aff::Real | Aff::Blob), (Blob(_), _) => true };
+            if !fits { return Ok(false) }
+        }
+        let id = match t.alias { Some(a) => match value(a) { Int(i) => *i, _ => return Ok(false) }, None => self.next_rowid(t)? };
+        let f = &mut self.c.dbs[t.db].file;
+        // a missing parent takes more than this
+        if self.c.foreign_keys { for (k, root) in t.fks.iter().zip(&to.elders) { match value(k.cols[0]) { Null => {} Int(i) => if !f.has(root.expect("checked"), *i)? { return Ok(false) }, _ => return Ok(false) } } }
+        let rec = &mut self.b.rec;
+        rec.clear();
+        encode_into(t.stored.iter().map(|c| if Some(*c) == t.alias { &Null } else { value(*c) }), f.old_records(), rec);
+        let new = f.insert_new(t.root, id, rec);
+        self.c.loose |= st.early && !matches!(new, Ok(false));
+        if !new? { return Ok(false) }
+        if !t.indexes.is_empty() {
+            let keys = &mut st.keys;
+            keys.clear();
+            for k in &to.new_keys { for x in &k.cols { let X::Reg(r) = x else { unreachable!() }; let c = r - to.new; keys.push(if c == t.cols.len() { Int(id) } else { value(c).clone() }) } }
+            let (mut rest, mut what) = (&keys[..], [(0, &[][..], &[][..]); 8]);
+            for (many, ks) in t.indexes.chunks(8).zip(to.new_keys.chunks(8)) {
+                for ((ix, k), w) in many.iter().zip(ks).zip(&mut what) { let (a, b) = rest.split_at(k.cols.len()); *w = (ix.root, a, &ix.parts); rest = b }
+                self.c.dbs[t.db].file.insert_keys(&what[..many.len()])?;
+            }
+        }
+        self.c.world.last = id;
+        self.count(&mut st.done);
+        Ok(true)
+    }
     fn insert_row(&mut self, p: &InsertPlan, r: &[Cell], st: &mut Adding) -> Res<()> {
+        if p.direct && (!self.c.foreign_keys || to_elders(&p.to)) && self.insert_direct(p, r, st)? { return Ok(()) }
         let to = &p.to;
         let t = &*to.t;
         let n = t.cols.len();
@@ -526,15 +567,39 @@ impl Run<'_> {
         let to = &p.to;
         let t = &*to.t;
         let n = t.stored.len();
+        // with no index to change, a row that goes needs no look
+        if p.set.is_none() && l.touch.is_empty() { self.c.loose |= !self.c.careful; return Ok(Some(Act::Drop)) }
         if self.b.lay2.len() < n { self.b.lay2.resize(n, (0, 0)) }
         if crate::sqlite::layout(rec, &mut self.b.lay2[..n])? < n { return Ok(None) }
         Self::unpack(&mut self.regs[to.old..], &l.need, rec, &self.b.lay2[..n]);
         for r in std::iter::once(t.cols.len()).chain(t.alias) { self.regs[to.old + r] = Int(id); self.regs[to.new + r] = Int(id) }
+        // one column that gets another whole number of the same size
+        if let (Some([(c, x)]), true) = (p.set.as_deref(), l.touch.is_empty() && to.checks.is_empty() && !t.strict && !matches!(t.cols.get(p.set.as_ref().map_or(0, |s| s[0].0)).map(|c| c.aff), None | Some(Aff::Text | Aff::Real))) {
+            if let Some(v) = self.whole(x) {
+                let k = l.put.iter().position(|p| *p == Some(*c)).expect("it is set");
+                let at = self.b.lay2[k];
+                if let Some((b, w)) = crate::sqlite::same_room(&Int(v), at.0, self.c.dbs[t.db].file.old_records()) {
+                    self.c.loose |= !self.c.careful;
+                    self.b.poke.clear();
+                    self.b.poke.push((at.1 as usize, b, w));
+                    self.wrote(t);
+                    return Ok(Some(Act::Poke));
+                }
+            }
+        }
         let Some(set) = &p.set else {
             self.c.loose |= !self.c.careful;
             if l.touch.is_empty() { return Ok(Some(Act::Drop)) }
             let mut a = std::mem::take(&mut self.b.spare.0);
-            for i in &l.touch { if self.keys_into(&to.old_keys[*i], &mut a)? { let ix = &t.indexes[*i]; self.c.dbs[t.db].file.delete_key(ix.root, &a, &ix.parts)?; } }
+            if l.touch.iter().all(|i| { let k = &to.old_keys[*i]; k.filter.is_none() && k.cols.iter().all(|x| matches!(x, X::Reg(_))) }) {
+                a.clear();
+                for i in &l.touch { for x in &to.old_keys[*i].cols { if let X::Reg(r) = x { a.push(self.regs[*r].clone()) } } }
+                let (mut rest, mut what) = (&a[..], [(0, &[][..], &[][..]); 8]);
+                for many in l.touch.chunks(8) {
+                    for (i, w) in many.iter().zip(&mut what) { let (x, y) = rest.split_at(to.old_keys[*i].cols.len()); let ix = &t.indexes[*i]; *w = (ix.root, x, &ix.parts); rest = y }
+                    self.c.dbs[t.db].file.delete_keys(&what[..many.len()])?;
+                }
+            } else { for i in &l.touch { if self.keys_into(&to.old_keys[*i], &mut a)? { let ix = &t.indexes[*i]; self.c.dbs[t.db].file.delete_key(ix.root, &a, &ix.parts)?; } } }
             self.b.spare.0 = a;
             return Ok(Some(Act::Drop));
         };
@@ -577,7 +642,60 @@ impl Run<'_> {
         let mut lay = vec![(0, 0); first];
         let bare = lv.on.is_empty() && lv.tests.is_empty();
         { let f = &mut self.c.dbs[t.db].file; match lo { Some(a) => cur.seek_row(f, t.root, a)?, None => cur.first(f, t.root)? } }
+        // what can be worked out for whole pages
+        let tests: Vec<&X> = lv.quick.iter().map(|q| &q.all).chain(&lv.on).chain(&lv.tests).collect();
+        let one = match p.set.as_deref() { None => Some(None), Some([(c, x)]) if *c < t.cols.len() && p.to.checks.is_empty() && !t.strict && !matches!(t.cols[*c].aff, Aff::Text | Aff::Real) => Some(Some((t.stored.iter().position(|s| s == c), x))), _ => None };
+        let mut sheet = match &one {
+            Some(what) if l.touch.is_empty() && t.clustered.is_none() && lv.made.is_empty() => {
+                // values are worked out from the row as it was, which has registers of its own
+                let slots: Vec<(usize, bool)> = t.stored.iter().map(|c| (*c, false)).collect();
+                let seen = Where { base: p.to.old, width: t.cols.len(), slots: &slots };
+                Sheet::plan(lv.there(), &t, None, &tests).and_then(|a| match what { Some((Some(at), x)) => Some((a, Some((*at, *x, Sheet::plan(seen, &t, None, &[x])?)))), Some(_) => None, None => Some((a, None)) })
+            }
+            _ => None,
+        };
+        let (mut picked, mut values, mut rest) = (vec![], vec![], vec![]);
         while let Some((n, from)) = cur.leaf() {
+            if let Some((see, set)) = &mut sheet {
+                let to = match hi { Some(h) => n.upto(h)?, None => n.len() };
+                let m = to.saturating_sub(from);
+                if m > 3 && see.read(&n, from, to)? && see.pick(&tests, &self.binds, m, &mut picked) && match set { Some((_, x, s)) => picked.is_empty() || s.read(&n, from, to)? && s.values(x, &self.binds, m, &mut values), None => true } {
+                    let last = n.id(n.len() - 1)?;
+                    let f = &mut self.c.dbs[t.db].file;
+                    let shape = f.shape;
+                    rest.clear();
+                    if !picked.is_empty() {
+                        self.c.loose |= !self.c.careful;
+                        let mut d = n.draft()?;
+                        match set {
+                            Some((at, _, _)) => d.put_ints(*at, from, &picked, &values, f.old_records(), &mut rest)?,
+                            None => { let gone: Vec<usize> = picked.iter().map(|k| from + *k as usize).collect(); d.without(&gone)? }
+                        }
+                        // those that need another size
+                        for k in &rest {
+                            let i = from + *k as usize;
+                            let (Some((id, rec)), Some((at, _, _))) = (n.cell(i)?, &*set) else { rest.clear(); rest.push(u32::MAX); break };
+                            let lay = &mut self.b.lay2;
+                            if lay.len() < t.stored.len() { lay.resize(t.stored.len(), (0, 0)) }
+                            let w = crate::sqlite::layout(rec, &mut lay[..t.stored.len()])?;
+                            let v = Int(values[*k as usize]);
+                            out.clear();
+                            crate::sqlite::patch(rec, &lay[..w], |c| (c == *at).then_some(&v), f.old_records(), &mut out);
+                            if w <= *at || d.too_long(out.len()) { rest.clear(); rest.push(u32::MAX); break }
+                            let _ = id;
+                            d.swap(i, &out)?;
+                        }
+                        // something in this page is not that simple after all
+                        if rest.first() != Some(&u32::MAX) { f.put_leaf(t.root, last, d)?; self.wrote(&t); self.count_many(done, picked.len() as i64) }
+                    }
+                    if rest.first() != Some(&u32::MAX) {
+                        if to < n.len() || last == i64::MAX { break }
+                        let f = &mut self.c.dbs[t.db].file;
+                        if f.shape == shape { cur.next_leaf(f)? } else { cur.seek_row(f, t.root, last + 1)? }
+                        continue;
+                    }
+                }
+            }
             if !n.in_one_piece()? {
                 let mut last = 0;
                 for i in from..n.len() {
@@ -695,11 +813,9 @@ impl Run<'_> {
             for ix in &t.indexes { f.clear(ix.root)? }
             return Ok(n);
         }
-        let sel = Sel { names: vec![String::new(); c.out.len()], meta: vec![], body: Body::Values(vec![]), order: vec![], limit: None, offset: None };
-        let _ = sel;
         if let Some(l) = p.lean.as_ref().filter(|l| l.free || !self.c.foreign_keys) {
             let mut done = 0;
-            if l.stream && !matches!(p.source.levels[0].access, Access::Rowid(_)) && !self.c.world.case { self.sweep(p, l, &mut done)? } else if let (true, Access::Rowid(x), true) = (l.stream, &p.source.levels[0].access, { let l = &p.source.levels[0]; p.source.pre.is_empty() && l.on.is_empty() && l.tests.is_empty() && l.quick.is_empty() }) {
+            if l.stream && !matches!(p.source.levels[0].access, Access::Rowid(_)) && !self.c.world.case { self.sweep(p, l, &mut done)? } else if let (true, Access::Rowid(x), true) = (l.stream, &p.source.levels[0].access, { let l = &p.source.levels[0]; p.source.pre.is_empty() && l.on.is_empty() && l.tests.iter().all(|x| l.found_by(x, t.alias)) && l.quick.is_empty() }) {
                 let v = self.eval(x)?;
                 if let Some(id) = super::exec::as_rowid(&v) { self.lean_one(p, l, id, &mut done)? }
             } else if l.stream { self.plain_core(&p.source, &mut |run, r| { run.lean_one(p, l, to_int(&r[0]), &mut done)?; Ok(true) })?; } else { self.gather(p, &mut rows)?; for r in &rows { self.lean_one(p, l, to_int(&r[0]), &mut done)? } }
@@ -858,7 +974,7 @@ impl Conn {
     pub(super) fn change_careful(&self, p: &ChangePlan) -> bool {
         let t = &p.to.t;
         let one = matches!(&p.source.levels[..], [l] if matches!(l.access, Access::Rowid(_)));
-        !(one && self.plain(t, p.or) && self.pointing(t).is_empty() && (p.set.is_none() || t.fks.is_empty()))
+        !(one && self.plain(t, p.or) && (p.lean.as_ref().is_some_and(|l| l.free) || self.pointing(t).is_empty() && (p.set.is_none() || t.fks.is_empty())))
     }
     /// Foreign keys that refer to a table.
     fn pointing(&self, t: &Table) -> Vec<(Rc<Table>, usize)> { let s = &self.dbs[t.db].schema; s.names.iter().filter_map(|n| s.tables.get(n)).flat_map(|c| c.fks.iter().enumerate().filter(|(_, f)| same(&f.f.table, &t.name)).map(|(i, _)| (c.clone(), i))).collect() }
