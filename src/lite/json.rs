@@ -174,16 +174,16 @@ fn edit(j: &mut J, p: &[Step], new: Option<&J>, add: bool, replace: bool) {
     let Some((s, rest)) = p.split_first() else { if let (Some(n), true) = (new, replace) { *j = n.clone() } return };
     // what stands where nothing is yet
     let blank = || match rest.first() { None => J::Null, Some(Step::Key(_)) => J::Obj(vec![]), Some(_) => J::Arr(vec![]) };
-    let make = |rest: &[Step]| { let mut x = blank(); edit(&mut x, rest, new, true, true); x };
+    let make = |rest: &[Step]| { let mut x = blank(); edit(&mut x, rest, new, true, true); (rest.is_empty() || x != blank()).then_some(x) };
     match (s, j) {
         (Step::Key(k), J::Obj(v)) => match v.iter().position(|x| *x.0 == **k) {
             Some(i) if rest.is_empty() && new.is_none() => { v.remove(i); }
             Some(i) => edit(&mut v[i].1, rest, new, add, replace),
-            None => if add && new.is_some() { v.push((k.clone().into(), make(rest))) },
+            None => if add && new.is_some() { if let Some(x) = make(rest) { v.push((k.clone().into(), x)) } },
         },
         (Step::At(_) | Step::Back(_), J::Arr(v)) => {
             let i = match s { Step::At(i) => *i, Step::Back(i) => match v.len().checked_sub(*i) { Some(i) => i, None => return }, _ => return };
-            if i < v.len() { if rest.is_empty() && new.is_none() { v.remove(i); } else { edit(&mut v[i], rest, new, add, replace) } } else if i == v.len() && add && new.is_some() { v.push(make(rest)) }
+            if i < v.len() { if rest.is_empty() && new.is_none() { v.remove(i); } else { edit(&mut v[i], rest, new, add, replace) } } else if i == v.len() && add && new.is_some() { if let Some(x) = make(rest) { v.push(x) } }
         }
         _ => {}
     }

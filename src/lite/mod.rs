@@ -37,7 +37,7 @@ pub struct Fault { pub code: i32, pub message: String, /** what else it does, fr
 impl std::fmt::Display for Err { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.message) } }
 impl std::error::Error for Err {}
 #[cold]
-fn fail<T>(m: impl Into<String>) -> Res<T> { Err(Fault { code: 1, message: m.into(), how: None }.into()) }
+fn fail<T>(m: impl Into<String>) -> Res<T> { let message = m.into(); Err(Fault { code: if message == "string or blob too big" { 18 } else { 1 }, message, how: None }.into()) }
 impl std::convert::From<sqlite::Error> for Err {
     fn from(e: sqlite::Error) -> Err { Fault { code: match &e { sqlite::Error::Busy => 5, sqlite::Error::Corrupt(_) => 11, sqlite::Error::Stranger => 26, sqlite::Error::Unsupported(_) => 1, sqlite::Error::Io(_) => 10 }, message: e.to_string(), how: None }.into() }
 }

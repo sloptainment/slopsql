@@ -173,7 +173,7 @@ impl Conn {
                         if low.starts_with("sqlite_") && low != "sqlite_stat1" { return fail(format!("table {} may not be dropped", t.name)) }
                         self.writing(t.db)?;
                         // rows that point to it must be dealt with as if its rows were deleted
-                        if self.foreign_keys && t.view.is_none() && self.referenced(&t) { let n = self.dbs[t.db].name.clone(); let triggers = t.triggers.len(); let _ = triggers; self.inner(&format!("DELETE FROM {}.{}", quoted(&n), quoted(&t.name)), t.db, &[])?; self.settle_due()? }
+                        if self.foreign_keys && t.view.is_none() && self.referenced(&t) { let n = self.dbs[t.db].name.clone(); let triggers = t.triggers.len(); let _ = triggers; match self.inner(&format!("DELETE FROM {}.{}", quoted(&n), quoted(&t.name)), t.db, &[]) { Err(e) if e.message.starts_with("foreign key mismatch") => {} r => { r?; } } self.settle_due()? }
                         let auto = self.dbs[t.db].schema.tables.get("sqlite_sequence").map(|s| s.root);
                         let f = &mut self.dbs[t.db].file;
                         for e in f.schema()? { if same(&e.table, &t.name) { f.drop_entry(&e)? } }
@@ -432,8 +432,9 @@ impl Conn {
                 let rows = self.dbs[db].file.count(t.root)? > 0;
                 let default = c.cons.iter().find_map(|k| if let ColCon::Default(e) = &k.1 { Some(e) } else { None });
                 let null = default.is_none_or(|e| matches!(e.k, Ex::Lit(Null)));
+                if rows && !null && self.foreign_keys && c.cons.iter().any(|k| matches!(k.1, ColCon::References(..))) { return fail("Cannot add a REFERENCES column with non-NULL default value") }
                 if rows && null && c.cons.iter().any(|k| matches!(k.1, ColCon::NotNull(_))) && !c.cons.iter().any(|k| matches!(k.1, ColCon::Generated(..))) { return fail("Cannot add a NOT NULL column with default value NULL") }
-                if rows && default.is_some_and(|e| matches!(&e.k, Ex::Call(_)) || !matches!(&e.k, Ex::Lit(_) | Ex::Un(..))) { return fail("Cannot add a column with non-constant default") }
+                if rows && default.is_some_and(|e| matches!(&e.k, Ex::Call(_)) || !(matches!(&e.k, Ex::Lit(_) | Ex::Un(..)) || matches!(&e.k, Ex::Id(n, false) if n.len() == 1 && (same(&n[0], "true") || same(&n[0], "false"))))) { return fail("Cannot add a column with non-constant default") }
                 let (p, n) = pieces(&t.sql);
                 let Some(end) = n.checked_sub(1).and_then(|i| p.get(i)).map(|p| p.1) else { return fail("cannot read the table's definition") };
                 let new = format!("{}, {sql}{}", t.sql[..end].trim_end(), &t.sql[end..]);

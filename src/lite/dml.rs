@@ -921,7 +921,12 @@ impl Run<'_> {
                 if let Some(id) = as_rowid(v) { if self.c.dbs[to.t.db].file.has(root, id)? { continue } }
             }
             let vals: Vec<Cell> = f.cols.iter().map(|c| self.regs[to.new + c].clone()).collect();
-            if vals.iter().any(|v| matches!(v, Null)) { continue }
+            if vals.iter().any(|v| matches!(v, Null)) {
+                // it needs no parent, but there must be something that could be one
+                let Some(p) = self.c.dbs[to.t.db].schema.tables.get(&f.f.table.to_lowercase()).cloned() else { return fail(format!("no such table: main.{}", f.f.table)) };
+                self.c.refs(&to.t, f, &p)?;
+                continue;
+            }
             let d = Due { child: to.t.clone(), fk: i, vals };
             if !self.c.has_parent(&d)? { self.c.owe(d) }
         }
@@ -939,7 +944,12 @@ impl Run<'_> {
         if !self.c.foreign_keys { return Ok(()) }
         for (child, i) in self.c.pointing(&to.t) {
             let f = &child.fks[i];
-            let refs = self.c.refs(&child, f, &to.t)?;
+            let refs = match self.c.refs(&child, f, &to.t) {
+                Ok(r) => r,
+                // nothing that it names has changed, so it does not matter that it makes no sense
+                Err(_) if update && (if f.f.refs.is_empty() { to.t.pk() } else { f.f.refs.iter().filter_map(|n| to.t.col(n)).collect() }).iter().all(|c| self.regs[to.old + c] == self.regs[to.new + c]) => continue,
+                Err(e) => return Err(e),
+            };
             let old: Vec<Cell> = refs.iter().map(|c| self.regs[to.old + c].clone()).collect();
             if old.iter().any(|v| matches!(v, Null)) { continue }
             let new: Vec<Cell> = refs.iter().map(|c| self.regs[to.new + c].clone()).collect();
