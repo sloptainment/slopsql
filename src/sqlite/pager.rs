@@ -283,12 +283,12 @@ impl File {
     fn look(&mut self) -> Res<()> {
         let len = self.disk().metadata()?.len();
         if len == 0 { if self.seen.is_some() || self.count > 0 { self.forget() } self.count = 0; self.head = [0; 100]; return Ok(()) }
-        if len < 512 { return corrupt("the file is shorter than a page") }
+        if len < 512 { return Err(Error::Stranger) }
         let mut h = [0; 100];
         read_at(self.disk(), &mut h, 0)?;
         if self.seen == Some(h) { return Ok(()) }
         self.forget();
-        if h[..16] != *MAGIC { return corrupt("the file is not a database") }
+        if h[..16] != *MAGIC { return Err(Error::Stranger) }
         let size = match u16::from_be_bytes([h[16], h[17]]) as usize { 1 => 65536, n => n };
         if !size.is_power_of_two() || size < 512 || size - (h[20] as usize) < 480 || h[21..24] != [64, 32, 32] { return corrupt("the header has impossible sizes") }
         if h[19] > 2 { return Err(Error::Unsupported("a file made by a newer SQLite")) }

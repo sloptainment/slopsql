@@ -2,11 +2,12 @@
 
 A SQL dialect: all of SQL:2023 (ISO/IEC 9075:2023, every part), plus PostgreSQL syntax.
 
-Written in Rust with no dependencies. It does three things:
+Written in Rust with no dependencies. It does four things:
 
 - **validates** SQL and gives you a syntax tree (all of the dialect);
 - **checks names and types** against your tables (most of it);
-- **runs** SQL (the everyday part, listed below), in memory or saved to a file.
+- **runs** SQL (the everyday part, listed below), in memory or saved to a file;
+- **reads and writes SQLite databases** in place, with SQLite's own SQL.
 
 Neither grammar was retyped by hand. The ANSI side runs ISO's own published BNF, and the
 PostgreSQL side is generated from PostgreSQL 18's `gram.y`.
@@ -26,6 +27,8 @@ slopsql check --strict file.sql        # SQL:2023 and nothing else
 slopsql check --catalog file.sql       # also check names and types against the file's own tables
 slopsql run file.sql                   # execute; with no file, a prompt
 slopsql run --db my.db file.sql        # the same, keeping the data in my.db
+slopsql run --db app.sqlite file.sql   # an existing SQLite file: SQLite's SQL, same file
+slopsql run --sqlite --db new.db f.sql # makes a SQLite file
 slopsql tree file.sql                  # syntax tree (--full for every production)
 slopsql check --as prepared q.sql      # allows ? parameters
 slopsql check --as module m.sql        # SQL-client modules
@@ -39,6 +42,10 @@ let (statements, errors) = slopsql::check_script(sql, slopsql::Dialect::Slop);
 
 let mut db = slopsql::engine::Engine::new();   // or Engine::open("my.db")?
 let results = db.execute("CREATE TABLE t (a INTEGER); INSERT INTO t VALUES (1); TABLE t;")?;
+
+let mut db = slopsql::lite::Conn::open("app.sqlite")?;   // a SQLite file, SQLite's SQL
+let mut find = db.prepare("SELECT name FROM users WHERE id = ?")?;
+let answer = db.run_prepared(&mut find, &[slopsql::sqlite::Cell::Int(7)])?;
 ```
 
 ## The engine
@@ -82,38 +89,44 @@ statement does not abort its transaction.
 ### Compared with SQLite
 
 Same SQL text, same data (10,000 customers, 200,000 orders), one thread, in memory unless noted,
-answers checked to be equal. Measured on a 2.8 GHz Xeon with SQLite 3.55.0. Both get
-plain SQL text every time; SQLite parses it, slopsql usually reuses an earlier parse (see below).
+answers checked to be equal. Measured on a 2.8 GHz Xeon with SQLite 3.55.0 from the `rusqlite`
+crate, both built with optimization, slopsql also with link-time optimization. Times under a
+microsecond or so vary by a tenth from run to run, and those with a disk by more.
 
 | | slopsql | SQLite | ratio | fresh parse |
 |---|--:|--:|--:|--:|
-| insert 10000 rows, one statement | 10.48 ms | 4.17 ms | 2.5x slower | 1.16 ms |
-| insert 200000 rows, one statement | 309.16 ms | 153.77 ms | 2.0x slower | 1.79 ms |
-| create an index | 55.46 ms | 54.77 ms | 1.0x slower | 200.4 us |
-| create a second index | 61.88 ms | 65.06 ms | 1.1x faster | 296.4 us |
-| count rows | 6.0 us | 11.6 us | 1.9x faster | 163.1 us |
-| filter without an index, then sum | 6.73 ms | 6.73 ms | 1.0x slower | 659.7 us |
-| text search (LIKE) | 25.23 ms | 12.24 ms | 2.1x slower | 332.3 us |
-| range on an index (1%) | 145.0 us | 111.4 us | 1.3x slower | 644.6 us |
-| group by | 24.39 ms | 20.02 ms | 1.2x slower | 820.7 us |
-| join everything, then group | 118.66 ms | 95.72 ms | 1.2x slower | 1.14 ms |
-| join through an index | 250.8 us | 319.4 us | 1.3x faster | 1.09 ms |
-| correlated EXISTS | 40.56 ms | 80.60 ms | 2.0x faster | 940.9 us |
-| top 10 without an index | 7.30 ms | 12.57 ms | 1.7x faster | 658.7 us |
-| top 10 from an index | 13.5 us | 6.4 us | 2.1x slower | 639.8 us |
-| highest value from an index | 7.0 us | 2.7 us | 2.6x slower | 261.6 us |
-| window function | 140.60 ms | 235.03 ms | 1.7x faster | 953.2 us |
-| sort everything | 376.98 ms | 355.06 ms | 1.1x slower | 911.5 us |
-| copy a table | 37.20 ms | 34.45 ms | 1.1x slower | 163.0 us |
-| update every row | 136.05 ms | 28.36 ms | 4.8x slower | 201.4 us |
-| delete half the rows | 50.22 ms | 17.05 ms | 2.9x slower | 232.6 us |
-| select by primary key, each | 10.9 us | 4.0 us | 2.8x slower | 190.3 us |
-| select by index, each | 20.0 us | 14.9 us | 1.3x slower | 388.2 us |
-| insert, each | 17.9 us | 5.3 us | 3.4x slower | 417.5 us |
-| update by key, each | 24.6 us | 5.0 us | 4.9x slower | 298.0 us |
-| delete by key, each | 15.2 us | 4.1 us | 3.7x slower | 165.0 us |
-| insert and commit to disk, each (SQLite WAL) | 125.3 us | 162.7 us | 1.3x faster |  |
-| insert and commit to disk, each (SQLite DELETE) | 125.3 us | 569.2 us | 4.5x faster |  |
+| insert 10000 rows, one statement | 4.61 ms | 4.12 ms | 1.1x slower | 716.5 us |
+| insert 200000 rows, one statement | 121.66 ms | 154.90 ms | 1.3x faster | 1.24 ms |
+| create an index | 14.77 ms | 55.53 ms | 3.8x faster | 105.3 us |
+| create a second index | 14.74 ms | 64.64 ms | 4.4x faster | 143.3 us |
+| count rows | 0.5 us | 11.6 us | 25.4x faster | 97.5 us |
+| filter without an index, then sum | 2.64 ms | 6.76 ms | 2.6x faster | 325.4 us |
+| text search (LIKE) | 7.07 ms | 12.13 ms | 1.7x faster | 185.2 us |
+| range on an index (1%) | 71.2 us | 111.8 us | 1.6x faster | 390.7 us |
+| group by | 8.46 ms | 19.78 ms | 2.3x faster | 430.3 us |
+| join everything, then group | 18.12 ms | 94.23 ms | 5.2x faster | 754.7 us |
+| join through an index | 143.6 us | 343.9 us | 2.4x faster | 724.3 us |
+| correlated EXISTS | 17.18 ms | 81.01 ms | 4.7x faster | 549.9 us |
+| top 10 without an index | 3.88 ms | 12.52 ms | 3.2x faster | 343.1 us |
+| top 10 from an index | 2.9 us | 5.9 us | 2.0x faster | 363.0 us |
+| highest value from an index | 0.9 us | 2.6 us | 3.0x faster | 146.1 us |
+| window function | 84.01 ms | 232.74 ms | 2.8x faster | 579.2 us |
+| sort everything | 167.69 ms | 363.92 ms | 2.2x faster | 566.4 us |
+| copy a table | 25.29 ms | 32.38 ms | 1.3x faster | 105.1 us |
+| update every row | 10.68 ms | 26.98 ms | 2.5x faster | 112.6 us |
+| delete half the rows | 11.74 ms | 15.42 ms | 1.3x faster | 137.7 us |
+| select by primary key, each | 1.2 us | 4.3 us | 3.6x faster | 118.7 us |
+| select by index, each | 6.3 us | 13.8 us | 2.2x faster | 193.1 us |
+| insert, each | 3.2 us | 5.2 us | 1.7x faster | 215.4 us |
+| update by key, each | 2.0 us | 5.2 us | 2.5x faster | 163.5 us |
+| delete by key, each | 2.1 us | 3.7 us | 1.8x faster | 97.9 us |
+| prepared: select by primary key, each | 1.0 us | 1.1 us | 1.0x faster |  |
+| prepared: select by index, each | 5.9 us | 10.4 us | 1.8x faster |  |
+| prepared: insert, each | 2.0 us | 2.7 us | 1.4x faster |  |
+| prepared: update by key, each | 1.8 us | 2.3 us | 1.3x faster |  |
+| prepared: delete by key, each | 2.1 us | 2.1 us | 1.0x faster |  |
+| insert and commit to disk, each (SQLite WAL) | 104.6 us | 194.6 us | 1.9x faster |  |
+| insert and commit to disk, each (SQLite DELETE) | 104.6 us | 493.9 us | 4.7x faster |  |
 
 "Fresh parse" is what a statement costs extra the first time. The parser interprets ISO's grammar
 directly, which takes 0.2 to 1 ms, so parses are reused: statements that differ only in numbers,
@@ -127,15 +140,95 @@ customers):
 
 | join | slopsql best order | slopsql worst order | SQLite best | SQLite worst |
 |---|--:|--:|--:|--:|
-| one customer's items, 4 tables | 0.11 ms | 0.14 ms | 0.03 ms | 0.04 ms |
-| one customer by name, 3 tables | 0.10 ms | 0.15 ms | 33.77 ms | 34.42 ms |
-| one region, one product, 5 tables | 0.24 ms | 0.32 ms | 31.78 ms | 32.55 ms |
-| everything, 3 tables | 67.68 ms | 73.64 ms | 39.99 ms | 40.91 ms |
+| one customer's items, 4 tables | 0.03 ms | 0.04 ms | 0.03 ms | 0.05 ms |
+| one customer by name, 3 tables | 0.05 ms | 0.07 ms | 33.57 ms | 34.20 ms |
+| one region, one product, 5 tables | 0.10 ms | 0.13 ms | 31.94 ms | 32.66 ms |
+| everything, 3 tables | 14.05 ms | 15.67 ms | 40.46 ms | 40.93 ms |
 
 To repeat it: `cd tools/bench && cargo run --release`, and the same with `--bin joins`.
 `tools/compare_joins.py` checks random joins against PostgreSQL, and `tools/compare_writes.py` random
 writes, many of them failing. `tools/compare_builds.py` checks that
 queries give the same rows with and without indexes.
+
+## SQLite files
+
+`slopsql::lite` opens a SQLite database file, reads and writes it in place, and follows SQLite's
+rules instead of ANSI's: its types, its comparisons, its errors. Nothing is converted. SQLite can
+open the file before, after and between, and while slopsql has it open: both use the same locks and
+the same rollback journal. No SQLite code is in it; the bundled SQLite is only in `tools/`, to compare with.
+
+**What is there:** tables with and without row ids, `STRICT`, generated columns, every kind of index,
+views, triggers, foreign keys, upserts, `RETURNING`, all joins, window functions, recursive `WITH`,
+JSON, dates, `ALTER TABLE`, `VACUUM`, `ATTACH`, savepoints, most `PRAGMA`s.
+
+**What is not:**
+
+- virtual tables, so no FTS5 or R-tree, and no extensions or functions of your own;
+- writing UTF-16 databases, and encrypted ones;
+- WAL mode together with other open connections: a file in WAL mode works when slopsql has it alone;
+- a commit to several attached files at once is not atomic if the machine stops in the middle;
+- indexes for `LIKE`, `OR` across several indexes, and `ANALYZE`, which is accepted and does nothing;
+- where SQLite leaves an order open (rows without `ORDER BY`, which row stands for a group), the
+  choice can differ;
+- `libsqlite3` itself: programs written for SQLite's C functions cannot use this yet.
+
+**Commits** wait for the disk as SQLite's do by default (`PRAGMA synchronous` works). Between commits
+an empty `-journal` file stays beside the database, which SQLite takes for none.
+
+### Speed
+
+The same work as above, on a file each and in memory, answers compared and the files checked
+with `PRAGMA integrity_check`:
+
+| | slopsql, file | SQLite, file | ratio | slopsql, memory | SQLite, memory | ratio |
+|---|--:|--:|--:|--:|--:|--:|
+| insert 10000 rows, one statement | 4.17 ms | 5.21 ms | 1.3x faster | 3.06 ms | 4.31 ms | 1.4x faster |
+| insert 200000 rows, one statement | 103.61 ms | 180.64 ms | 1.7x faster | 97.60 ms | 155.98 ms | 1.6x faster |
+| create an index | 39.11 ms | 59.82 ms | 1.5x faster | 39.14 ms | 56.73 ms | 1.4x faster |
+| create a second index | 45.09 ms | 70.09 ms | 1.6x faster | 41.81 ms | 64.36 ms | 1.5x faster |
+| count rows | 12.0 us | 293.6 us | 24.4x faster | 8.2 us | 11.4 us | 1.4x faster |
+| filter without an index, then sum | 2.70 ms | 7.23 ms | 2.7x faster | 2.79 ms | 6.70 ms | 2.4x faster |
+| text search (LIKE) | 5.27 ms | 13.52 ms | 2.6x faster | 5.09 ms | 12.41 ms | 2.4x faster |
+| range on an index (1%) | 46.4 us | 115.7 us | 2.5x faster | 37.5 us | 111.9 us | 3.0x faster |
+| group by | 9.74 ms | 20.08 ms | 2.1x faster | 9.70 ms | 19.43 ms | 2.0x faster |
+| join everything, then group | 50.06 ms | 98.48 ms | 2.0x faster | 51.36 ms | 95.25 ms | 1.9x faster |
+| join through an index | 120.3 us | 230.5 us | 1.9x faster | 108.4 us | 230.6 us | 2.1x faster |
+| correlated EXISTS | 40.83 ms | 173.82 ms | 4.3x faster | 42.08 ms | 79.99 ms | 1.9x faster |
+| top 10 without an index | 2.60 ms | 13.21 ms | 5.1x faster | 2.62 ms | 12.82 ms | 4.9x faster |
+| top 10 from an index | 5.5 us | 7.8 us | 1.4x faster | 2.4 us | 5.0 us | 2.1x faster |
+| highest value from an index | 4.1 us | 5.5 us | 1.4x faster | 0.7 us | 2.7 us | 3.7x faster |
+| window function | 98.29 ms | 335.60 ms | 3.4x faster | 100.52 ms | 234.11 ms | 2.3x faster |
+| sort everything | 136.80 ms | 359.87 ms | 2.6x faster | 137.95 ms | 358.27 ms | 2.6x faster |
+| copy a table | 21.67 ms | 42.89 ms | 2.0x faster | 13.93 ms | 33.50 ms | 2.4x faster |
+| update every row | 22.64 ms | 43.37 ms | 1.9x faster | 9.91 ms | 27.40 ms | 2.8x faster |
+| delete half the rows | 18.71 ms | 30.15 ms | 1.6x faster | 8.29 ms | 13.29 ms | 1.6x faster |
+| select by primary key, each | 4.5 us | 7.2 us | 1.6x faster | 1.0 us | 3.7 us | 3.7x faster |
+| select by index, each | 10.1 us | 16.2 us | 1.6x faster | 6.1 us | 12.1 us | 2.0x faster |
+| insert, each | 2.6 us | 9.1 us | 3.5x faster | 3.6 us | 5.4 us | 1.5x faster |
+| update by key, each | 2.1 us | 9.3 us | 4.3x faster | 2.7 us | 5.3 us | 2.0x faster |
+| delete by key, each | 2.0 us | 7.2 us | 3.6x faster | 2.3 us | 3.6 us | 1.6x faster |
+| prepared: select by primary key, each | 0.6 us | 1.2 us | 1.9x faster | 0.6 us | 0.9 us | 1.3x faster |
+| prepared: select by index, each | 5.0 us | 8.4 us | 1.7x faster | 5.0 us | 8.2 us | 1.6x faster |
+| prepared: insert, each | 1.8 us | 6.4 us | 3.6x faster | 2.0 us | 2.7 us | 1.4x faster |
+| prepared: update by key, each | 1.7 us | 10.6 us | 6.2x faster | 1.8 us | 2.1 us | 1.2x faster |
+| prepared: delete by key, each | 1.8 us | 5.5 us | 3.0x faster | 2.0 us | 2.2 us | 1.1x faster |
+| insert and commit to disk, each | 475.4 us | 560.6 us | 1.2x faster |  |  |  |
+
+"Each" lines send a new text every time. Like the statements above, those that differ only in their
+values share a plan (`src/lite/shape.rs`). To repeat it: `cd tools/bench && cargo run --release --bin files`,
+with `memory` for the other half.
+
+### How it is checked
+
+All in `tools/interop`, against SQLite 3.55.0:
+
+- `slt`: SQLite's own [logic tests](https://sqlite.org/sqllogictest/). Of a sample of 46,071 statements, 46,070 agree; the other one is two
+  statements in one call, which the test expects to be refused.
+- `duel`: random databases and queries, every answer, error and table compared. Differences are in about
+  one database of 1,000, nearly all about an order that SQLite leaves open.
+- `shapes`: statements that share a plan, with awkward values.
+- `interop`: both take turns on the same files, write at the same time, get killed in the middle of
+  commits, and read files with random damage.
 
 ## How a statement is judged
 

@@ -38,7 +38,7 @@ impl std::error::Error for Err {}
 #[cold]
 fn fail<T>(m: impl Into<String>) -> Res<T> { Err(Fault { code: 1, message: m.into(), how: None }.into()) }
 impl std::convert::From<sqlite::Error> for Err {
-    fn from(e: sqlite::Error) -> Err { Fault { code: match &e { sqlite::Error::Busy => 5, sqlite::Error::Corrupt(_) => 11, sqlite::Error::Unsupported(_) => 1, sqlite::Error::Io(_) => 10 }, message: e.to_string(), how: None }.into() }
+    fn from(e: sqlite::Error) -> Err { Fault { code: match &e { sqlite::Error::Busy => 5, sqlite::Error::Corrupt(_) => 11, sqlite::Error::Stranger => 26, sqlite::Error::Unsupported(_) => 1, sqlite::Error::Io(_) => 10 }, message: e.to_string(), how: None }.into() }
 }
 
 /// Is this CREATE TABLE … WITHOUT ROWID?

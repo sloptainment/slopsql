@@ -21,6 +21,8 @@ pub enum Error {
     Busy,
     /// the file is not a valid database
     Corrupt(String),
+    /// the file is something else
+    Stranger,
     /// valid, but more than this can do
     Unsupported(&'static str),
     Io(std::io::Error),
@@ -29,7 +31,7 @@ impl From<std::io::Error> for Error { fn from(e: std::io::Error) -> Self { Error
 impl std::error::Error for Error {}
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self { Error::Busy => f.write_str("database is locked"), Error::Corrupt(m) => write!(f, "database disk image is malformed: {m}"), Error::Unsupported(m) => write!(f, "{m} is not supported yet"), Error::Io(e) => e.fmt(f) }
+        match self { Error::Busy => f.write_str("database is locked"), Error::Corrupt(m) => write!(f, "database disk image is malformed: {m}"), Error::Stranger => f.write_str("file is not a database"), Error::Unsupported(m) => write!(f, "{m} is not supported yet"), Error::Io(e) => e.fmt(f) }
     }
 }
 fn corrupt<T>(m: impl Into<String>) -> Res<T> { Err(Error::Corrupt(m.into())) }
